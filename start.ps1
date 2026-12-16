@@ -1,0 +1,137 @@
+<#
+.SYNOPSIS
+  Menjalankan HyperV Web Manager di Windows dengan hak Administrator.
+
+.DESCRIPTION
+  - Mode normal (default): meminta elevasi UAC bila belum Administrator, membuka
+    firewall masuk (profil Private & Domain) untuk port yang dipakai, lalu
+    menjalankan server Node.js di jendela ini.
+  - Mode demo (-Demo): menjalankan data VM tiruan tanpa elevasi dan tanpa firewall.
+
+.PARAMETER Port
+  Port HTTP yang dipakai. Default: nilai di config.json, atau 8787.
+
+.PARAMETER BindAddress
+  Alamat bind server. Default: 0.0.0.0 (bisa diakses dari jaringan LAN).
+  Gunakan 127.0.0.1 bila hanya ingin diakses dari komputer ini (mis. di belakang reverse proxy).
+
+.PARAMETER Demo
+  Jalankan mode demo (data VM palsu, tanpa Hyper-V, tanpa hak Administrator).
+
+.PARAMETER NoFirewall
+  Jangan ubah aturan firewall Windows.
+
+.EXAMPLE
+  .\start.ps1
+.EXAMPLE
+  .\start.ps1 -Port 9000
+.EXAMPLE
+  .\start.ps1 -Demo
+#>
+[CmdletBinding()]
+param(
+  [int]$Port = 0,
+  [string]$BindAddress = '',
+  [switch]$Demo,
+  [switch]$NoFirewall
+)
+
+$ErrorActionPreference = 'Stop'
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location -LiteralPath $scriptDir
+
+function Test-IsAdministrator {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+  return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# --- Mode demo: tidak perlu elevasi -----------------------------------------
+if (-not $Demo) {
+  if (-not (Test-IsAdministrator)) {
+    Write-Host 'HyperV Web Manager membutuhkan hak Administrator untuk mengelola Hyper-V.' -ForegroundColor Yellow
+    Write-Host 'Meminta elevasi (UAC)... Setujui dialog yang muncul.' -ForegroundColor Yellow
+    $argList = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $MyInvocation.MyCommand.Path + '"'))
+    if ($Port -gt 0) { $argList += @('-Port', [string]$Port) }
+    if ($BindAddress) { $argList += @('-BindAddress', ('"' + $BindAddress + '"')) }
+    if ($NoFirewall) { $argList += '-NoFirewall' }
+    try {
+      Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ($argList -join ' ') | Out-Null
+    } catch {
+      Write-Host ''
+      Write-Host 'Elevasi dibatalkan atau gagal. Jalankan PowerShell sebagai Administrator lalu ulangi start.ps1.' -ForegroundColor Red
+      exit 1
+    }
+    exit 0
+  }
+}
+
+# --- Cari Node.js ------------------------------------------------------------
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCmd) {
+  Write-Host 'Node.js tidak ditemukan di PATH. Instal Node.js (LTS) terlebih dahulu: https://nodejs.org' -ForegroundColor Red
+  Read-Host 'Tekan Enter untuk menutup'
+  exit 1
+}
+$nodeExe = $nodeCmd.Source
+$serverJs = Join-Path $scriptDir 'server.js'
+if (-not (Test-Path -LiteralPath $serverJs)) {
+  Write-Host "File server.js tidak ditemukan di $scriptDir" -ForegroundColor Red
+  Read-Host 'Tekan Enter untuk menutup'
+  exit 1
+}
+
+# --- Tentukan port efektif ---------------------------------------------------
+$effectivePort = $Port
+if (-not $effectivePort -or $effectivePort -le 0) {
+  $effectivePort = 8787
+  $cfgPath = Join-Path $scriptDir 'config.json'
+  if (Test-Path -LiteralPath $cfgPath) {
+    try {
+      $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+      if ($cfg -and $cfg.port) { $effectivePort = [int]$cfg.port }
+    } catch {
+      Write-Host "Peringatan: config.json tidak bisa dibaca ($($_.Exception.Message)). Memakai port default 8787." -ForegroundColor Yellow
+    }
+  }
+}
+
+# --- Aturan firewall (hanya mode normal) -------------------------------------
+if (-not $Demo -and -not $NoFirewall) {
+  $ruleName = "HyperV Web Manager (TCP $effectivePort)"
+  try {
+    Import-Module NetSecurity -ErrorAction Stop
+    Get-NetFirewallRule -DisplayName 'HyperV Web Manager*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $effectivePort -Profile Private,Domain -Description 'Izin akses web UI HyperV Web Manager dari jaringan lokal (Private/Domain).' | Out-Null
+    Write-Host "Firewall: aturan masuk dibuat untuk TCP $effectivePort (profil Private, Domain)." -ForegroundColor DarkGray
+  } catch {
+    Write-Host "Peringatan: gagal membuat aturan firewall: $($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host 'Jika komputer lain tidak bisa membuka UI, buat aturan inbound TCP manual atau jalankan ulang sebagai Administrator.' -ForegroundColor Yellow
+  }
+}
+
+# --- Jalankan server ---------------------------------------------------------
+$serverArgs = @($serverJs, '--port', [string]$effectivePort)
+if ($BindAddress) { $serverArgs += @('--host', $BindAddress) }
+if ($Demo) { $serverArgs += '--demo' }
+
+Write-Host ''
+Write-Host "Menjalankan HyperV Web Manager (port $effectivePort)..." -ForegroundColor Cyan
+Write-Host 'Tekan Ctrl+C untuk menghentikan server.' -ForegroundColor DarkGray
+Write-Host ''
+
+$exitCode = 0
+try {
+  & $nodeExe @serverArgs
+  $exitCode = $LASTEXITCODE
+} catch {
+  Write-Host "Gagal menjalankan Node.js: $($_.Exception.Message)" -ForegroundColor Red
+  $exitCode = 1
+}
+
+if ($exitCode -ne 0 -and -not $Demo) {
+  Write-Host ''
+  Write-Host "Server berhenti dengan kode keluar $exitCode." -ForegroundColor Yellow
+  Read-Host 'Tekan Enter untuk menutup jendela ini'
+}
+exit $exitCode

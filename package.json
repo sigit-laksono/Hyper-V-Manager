@@ -1,0 +1,16 @@
+{
+  "name": "hyperv-web-manager",
+  "version": "1.0.0",
+  "description": "Web UI untuk mengelola Microsoft Hyper-V dari browser, multi-user dan real-time.",
+  "type": "module",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "demo": "node server.js --demo",
+    "user": "node cli.js user"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

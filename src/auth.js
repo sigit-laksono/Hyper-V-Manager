@@ -1,0 +1,230 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const ROLES = ['admin', 'viewer'];
+const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
+
+export function validateUsername(username) {
+  return USERNAME_RE.test(String(username || ''));
+}
+
+export function validatePassword(password) {
+  if (typeof password !== 'string' || password.length < 6) {
+    throw new Error('Password minimal 6 karakter.');
+  }
+  if (password.length > 200) {
+    throw new Error('Password maksimal 200 karakter.');
+  }
+}
+
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(password, salt, 64);
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+export function verifyPassword(password, stored) {
+  try {
+    const parts = String(stored || '').split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const salt = Buffer.from(parts[1], 'hex');
+    const expected = Buffer.from(parts[2], 'hex');
+    if (salt.length === 0 || expected.length === 0) return false;
+    const actual = crypto.scryptSync(String(password ?? ''), salt, expected.length);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function generatePassword(length = 14) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const bytes = crypto.randomBytes(length * 2);
+  let out = '';
+  for (let i = 0; out.length < length && i < bytes.length; i++) {
+    const idx = bytes[i] % alphabet.length;
+    out += alphabet[idx];
+  }
+  // Pastikan ada campuran karakter agar tidak lemah.
+  if (!/[A-Z]/.test(out) || !/[a-z]/.test(out) || !/[0-9]/.test(out)) {
+    return generatePassword(length);
+  }
+  return out;
+}
+
+export class UserStore {
+  constructor(file) {
+    this.file = file;
+    this.users = [];
+    this.mtimeMs = -1;
+    this.load();
+  }
+
+  /**
+   * Memuat ulang users.json bila file diubah proses lain (mis. cli.js)
+   * sehingga pengguna/peran baru langsung berlaku tanpa restart server.
+   */
+  load() {
+    let stat;
+    try {
+      stat = fs.statSync(this.file);
+    } catch {
+      this.users = [];
+      this.mtimeMs = -1;
+      return;
+    }
+    if (stat.mtimeMs === this.mtimeMs) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const list = Array.isArray(raw) ? raw : Array.isArray(raw?.users) ? raw.users : [];
+      this.users = list
+        .filter((u) => u && typeof u.username === 'string' && typeof u.passwordHash === 'string')
+        .map((u) => ({
+          username: u.username,
+          role: ROLES.includes(u.role) ? u.role : 'viewer',
+          passwordHash: u.passwordHash,
+          createdAt: u.createdAt || new Date().toISOString(),
+        }));
+      this.mtimeMs = stat.mtimeMs;
+    } catch (err) {
+      throw new Error(`Gagal membaca data pengguna (${this.file}): ${err.message}`);
+    }
+  }
+
+  save() {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    const tmp = this.file + '.tmp';
+    const payload = { users: this.users };
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, this.file);
+    try {
+      this.mtimeMs = fs.statSync(this.file).mtimeMs;
+    } catch {
+      this.mtimeMs = -1;
+    }
+  }
+
+  list() {
+    this.load();
+    return this.users.map((u) => ({ username: u.username, role: u.role, createdAt: u.createdAt }));
+  }
+
+  find(username) {
+    this.load();
+    const key = String(username || '').toLowerCase();
+    return this.users.find((u) => u.username.toLowerCase() === key) || null;
+  }
+
+  add(username, role, password) {
+    const name = String(username || '').trim();
+    if (!validateUsername(name)) {
+      throw new Error('Username harus 2-32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah, atau tanda hubung.');
+    }
+    if (!ROLES.includes(role)) throw new Error(`Peran harus salah satu dari: ${ROLES.join(', ')}.`);
+    if (this.find(name)) throw new Error(`Pengguna '${name}' sudah ada.`);
+    validatePassword(password);
+    const user = {
+      username: name,
+      role,
+      passwordHash: hashPassword(password),
+      createdAt: new Date().toISOString(),
+    };
+    this.users.push(user);
+    this.save();
+    return { username: user.username, role: user.role, createdAt: user.createdAt };
+  }
+
+  setPassword(username, password) {
+    const user = this.find(username);
+    if (!user) throw new Error(`Pengguna '${username}' tidak ditemukan.`);
+    validatePassword(password);
+    user.passwordHash = hashPassword(password);
+    this.save();
+  }
+
+  setRole(username, role) {
+    const user = this.find(username);
+    if (!user) throw new Error(`Pengguna '${username}' tidak ditemukan.`);
+    if (!ROLES.includes(role)) throw new Error(`Peran harus salah satu dari: ${ROLES.join(', ')}.`);
+    if (user.role === 'admin' && role !== 'admin' && this.countAdmins() <= 1) {
+      throw new Error('Tidak dapat menurunkan peran admin terakhir.');
+    }
+    user.role = role;
+    this.save();
+  }
+
+  remove(username) {
+    const user = this.find(username);
+    if (!user) throw new Error(`Pengguna '${username}' tidak ditemukan.`);
+    if (user.role === 'admin' && this.countAdmins() <= 1) {
+      throw new Error('Tidak dapat menghapus admin terakhir.');
+    }
+    this.users = this.users.filter((u) => u !== user);
+    this.save();
+    return true;
+  }
+
+  countAdmins() {
+    return this.users.filter((u) => u.role === 'admin').length;
+  }
+}
+
+export class SessionStore {
+  constructor(ttlMs) {
+    this.ttlMs = ttlMs;
+    this.sessions = new Map();
+  }
+
+  create(user) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const now = Date.now();
+    const session = {
+      token,
+      username: user.username,
+      role: user.role,
+      createdAt: now,
+      expiresAt: now + this.ttlMs,
+    };
+    this.sessions.set(token, session);
+    return session;
+  }
+
+  get(token) {
+    if (!token) return null;
+    const session = this.sessions.get(token);
+    if (!session) return null;
+    if (session.expiresAt <= Date.now()) {
+      this.sessions.delete(token);
+      return null;
+    }
+    return session;
+  }
+
+  destroy(token) {
+    return this.sessions.delete(token);
+  }
+
+  destroyForUser(username) {
+    const key = String(username || '').toLowerCase();
+    let count = 0;
+    for (const [token, session] of this.sessions) {
+      if (session.username.toLowerCase() === key) {
+        this.sessions.delete(token);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  cleanup() {
+    const now = Date.now();
+    for (const [token, session] of this.sessions) {
+      if (session.expiresAt <= now) this.sessions.delete(token);
+    }
+  }
+
+  size() {
+    return this.sessions.size;
+  }
+}

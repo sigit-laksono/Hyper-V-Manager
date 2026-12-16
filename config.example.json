@@ -1,0 +1,8 @@
+{
+  "host": "0.0.0.0",
+  "port": 8787,
+  "pollIntervalMs": 3000,
+  "sessionTtlHours": 12,
+  "cookieSecure": false,
+  "trustProxy": false
+}
