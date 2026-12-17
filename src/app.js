@@ -296,10 +296,12 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
     if (!stat.isFile()) throw new HttpError(404, 'Halaman tidak ditemukan.');
     const ext = path.extname(filePath).toLowerCase();
     const type = MIME_TYPES[ext] || 'application/octet-stream';
+    // Aset hasil build Vite di /assets/ memakai hash di nama file -> aman di-cache lama.
+    const isHashedAsset = decoded.startsWith('/assets/');
     res.writeHead(200, {
       'Content-Type': type,
       'Content-Length': stat.size,
-      'Cache-Control': 'no-cache',
+      'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
       ...STATIC_SECURITY_HEADERS,
     });
     if (req.method === 'HEAD') {

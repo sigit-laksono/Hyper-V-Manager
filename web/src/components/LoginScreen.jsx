@@ -1,0 +1,121 @@
+import { useEffect, useRef, useState } from 'react';
+import { Button } from '@astryxdesign/core/Button';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Card } from '@astryxdesign/core/Card';
+import { VStack, HStack, Stack } from '@astryxdesign/core/Layout';
+import { Heading } from '@astryxdesign/core/Heading';
+import { Text } from '@astryxdesign/core/Text';
+import { Eye, EyeOff, Lock, LogIn, Server } from 'lucide-react';
+import { store } from '../store.js';
+import { useStoreState } from './useStoreState.js';
+
+export default function LoginScreen() {
+  const state = useStoreState();
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPw, setShowPw] = useState(false);
+  const usernameRef = useRef(null);
+  const passwordRef = useRef(null);
+
+  useEffect(() => {
+    usernameRef.current?.focus();
+  }, []);
+
+  async function handleSubmit(e) {
+    e?.preventDefault();
+    const ok = await store.login(username.trim(), password);
+    if (!ok) {
+      setPassword('');
+      passwordRef.current?.focus();
+    }
+  }
+
+  return (
+    <Stack className="login-wrap" hAlign="center" vAlign="center" gap={4}>
+      <Card className="login-card" padding={6}>
+        <VStack gap={5}>
+          <HStack gap={3} vAlign="center">
+            <HStack className="brand-mark big" hAlign="center" vAlign="center">
+              <Server size={26} />
+            </HStack>
+            <VStack gap={1}>
+              <Heading level={1}>HyperV Web Manager</Heading>
+              <Text type="supporting">
+                Panel kendali Hyper-V dari browser — real-time &amp; multi-pengguna
+              </Text>
+            </VStack>
+          </HStack>
+
+          {state.loginInfo && !state.loginError ? (
+            <Banner status="info" title="Informasi" description={state.loginInfo} />
+          ) : null}
+          {state.loginError ? (
+            <Banner status="error" title="Login gagal" description={state.loginError} />
+          ) : null}
+
+          <form className="login-form" onSubmit={handleSubmit} noValidate>
+            <VStack gap={4}>
+              <TextInput
+                ref={usernameRef}
+                label="Username"
+                value={username}
+                onChange={setUsername}
+                isRequired
+                autoComplete="username"
+                autoCapitalize="none"
+                hasSpellCheck={false}
+                width="100%"
+                isDisabled={state.loggingIn}
+              />
+              <HStack gap={2} vAlign="end" width="100%">
+                <Stack width="100%">
+                  <TextInput
+                    ref={passwordRef}
+                    label="Password"
+                    type={showPw ? 'text' : 'password'}
+                    value={password}
+                    onChange={setPassword}
+                    isRequired
+                    autoComplete="current-password"
+                    width="100%"
+                    isDisabled={state.loggingIn}
+                  />
+                </Stack>
+                <IconButton
+                  label={showPw ? 'Sembunyikan password' : 'Tampilkan password'}
+                  tooltip={showPw ? 'Sembunyikan password' : 'Tampilkan password'}
+                  icon={showPw ? <EyeOff size={18} /> : <Eye size={18} />}
+                  variant="ghost"
+                  onClick={() => setShowPw((v) => !v)}
+                />
+              </HStack>
+              <Button
+                type="submit"
+                label="Masuk"
+                variant="primary"
+                size="lg"
+                icon={<LogIn size={18} />}
+                isLoading={state.loggingIn}
+                isDisabled={state.loggingIn}
+                width="100%"
+              />
+            </VStack>
+          </form>
+
+          <HStack gap={2} vAlign="start" className="login-foot">
+            <Lock size={14} />
+            <Text type="supporting">
+              Terhubung ke <Text as="span" type="code">{location.host}</Text>. Gunakan HTTPS /
+              reverse proxy bila diakses dari internet.
+            </Text>
+          </HStack>
+        </VStack>
+      </Card>
+      <Text type="supporting" className="login-credit">
+        HyperV Web Manager v{state.version || '1.0.0'} · butuh hak Administrator di server Hyper-V
+      </Text>
+    </Stack>
+  );
+}

@@ -2,7 +2,7 @@
 
 Web UI lokal untuk mengendalikan **Microsoft Hyper-V** langsung dari browser: multi-pengguna secara bersamaan (real-time), dengan login, peran admin/viewer, kunci aksi per-VM, log aktivitas, dan antarmuka berbahasa Indonesia.
 
-Dibangun tanpa dependency npm (cukup Node.js + Windows PowerShell 5.1 yang sudah ada di Windows) dan tanpa install apa pun.
+Frontend memakai **React 19 + Astryx design system (v0.7.26) + Vite** dan sudah di-build ke folder `dist/`. Menjalankan server tetap tanpa install apa pun (cukup Node.js + Windows PowerShell 5.1 yang sudah ada di Windows) — `npm` hanya dibutuhkan saat mengubah kode frontend.
 
 ---
 
@@ -30,7 +30,7 @@ Dibangun tanpa dependency npm (cukup Node.js + Windows PowerShell 5.1 yang sudah
 3. **Windows PowerShell 5.1** (bawaan Windows) — server memanggil `powershell.exe` untuk modul Hyper-V.
 4. **Hak Administrator** di komputer Hyper-V saat menjalankan mode nyata (server harus elevated agar `Get-VM`, `Start-VM`, dsb. diizinkan; dapat juga menambahkan akun ke grup _Hyper-V Administrators_).
 
-Tidak perlu `npm install` — proyek ini nol dependency.
+Tidak perlu `npm install` untuk menjalankan server — bundle frontend hasil build sudah tersedia di `dist/`.
 
 ---
 
@@ -198,7 +198,7 @@ Status transisi Hyper-V (`Starting`, `Stopping`, `Pausing`, `Resuming`, `Saving`
 - Semua request pengubah data (`POST`/`DELETE`) wajib menyertakan header `X-Requested-With: hyperv-web` dan dicek Origin-nya (mitigasi CSRF).
 - Header keamanan: CSP ketat (`script-src 'self'`), `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. Semua data dinamis di-escape sebelum masuk HTML.
 - Rate limit login: 8 kegagalan per 10 menit per IP.
-- Path static file dinormalisasi dan dibatasi di dalam folder `public/`.
+- Path static file dinormalisasi dan dibatasi di dalam folder `dist/`.
 - Peran dicek di server pada setiap endpoint (viewer tidak bisa sekadar menyembunyikan tombol).
 - Audit log di `data/audit.log` (format JSON Lines) dan file pengguna `data/users.json` bersifat sensitif — batasi izin folder `data/`.
 
@@ -276,13 +276,39 @@ hyperv-manager/
 │  ├─ auth.js           # Hash scrypt, UserStore, SessionStore
 │  ├─ audit.js          # Audit log JSONL + ring buffer untuk feed aktivitas
 │  └─ config.js         # Path & pemuatan konfigurasi
-├─ public/
-│  ├─ index.html        # Kerangka SPA
-│  ├─ app.js            # Logika frontend (vanilla JS, tanpa framework)
-│  ├─ styles.css        # Tema gelap responsif
-│  └─ favicon.svg
-└─ data/                # Dibuat saat runtime: users.json, audit.log (jangan di-commit)
+├─ web/                  # Sumber frontend React + Astryx (Vite)
+│  ├─ index.html
+│  ├─ public/favicon.svg
+│  └─ src/
+│     ├─ main.jsx        # Entry: tema Astryx (netral, gelap) + CSS
+│     ├─ App.jsx         # Layar boot, login, atau aplikasi
+│     ├─ store.js        # State store: sesi, SSE, aksi VM, modal
+│     ├─ api.js          # fetch wrapper + header CSRF
+│     ├─ constants.js    # Metadata status, filter, label aksi
+│     ├─ format.js       # Format byte, waktu, uptime, persen
+│     ├─ styles/app.css  # Penyesuaian layout di atas token tema Astryx
+│     └─ components/     # TopBar, StatsCards, VmGrid/VmCard, VmDrawer, Modals, dll.
+├─ dist/                 # Hasil build Vite (di-commit; disajikan server)
+├─ vite.config.js        # Build ke ../dist, dev server + proxy /api
+└─ data/                 # Dibuat saat runtime: users.json, audit.log (jangan di-commit)
 ```
+
+---
+
+## Pengembangan Frontend
+
+Dependensi sudah di-pin ke versi eksak (`@astryxdesign/core`, `@astryxdesign/theme-neutral`, `@astryxdesign/cli` di `0.7.26`; React 19; Vite 8).
+
+```powershell
+npm install                 # sekali saja
+npm run dev                 # Vite di http://localhost:5173 (proxy /api -> 127.0.0.1:8787)
+npm run build               # build produksi ke dist/
+npx astryx doctor --built dist
+```
+
+- Jalankan backend terpisah saat development: `node server.js --demo` (port 8787), lalu buka `http://localhost:5173`.
+- Setelah mengubah kode di `web/`, jalankan `npm run build` dan **commit folder `dist/`** agar deployment tanpa npm tetap jalan.
+- Ikuti panduan Astryx di `AGENTS.md` (komponen Astryx, token tema, tanpa `<div>` mentah / warna hex). Ikon memakai `lucide-react`.
 
 ---
 
@@ -305,6 +331,10 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 
 # Mode demo (tanpa admin)
 node server.js --demo
+
+# Frontend (hanya saat mengubah UI)
+npm run dev                 # dev server Vite + proxy /api
+npm run build               # build ulang dist/
 
 # Kelola pengguna
 node cli.js user list

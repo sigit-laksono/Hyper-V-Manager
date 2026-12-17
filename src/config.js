@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const ROOT = path.resolve(__dirname, '..');
-export const PUBLIC_DIR = path.join(ROOT, 'public');
+export const PUBLIC_DIR = path.join(ROOT, 'dist');
 export const DATA_DIR = path.join(ROOT, 'data');
 export const SCRIPTS_DIR = path.join(ROOT, 'scripts');
 export const CONFIG_FILE = path.join(ROOT, 'config.json');
