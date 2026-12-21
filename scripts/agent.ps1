@@ -4,7 +4,7 @@
 # Protocol:
 #   --> {"id": 1, "cmd": "snapshot", "args": {}}
 #   <-- {"id": 1, "ok": true, "data": { ... }}
-#   <-- {"id": 1, "ok": false, "error": "message"}
+#   <-- {"id": 1, "ok": false, "code": "...", "error": "message"}
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -20,6 +20,54 @@ function Write-Response($obj) {
   $json = $obj | ConvertTo-Json -Depth 10 -Compress
   [Console]::Out.WriteLine($json)
   [Console]::Out.Flush()
+}
+
+function New-AgentError {
+  param(
+    [Parameter(Mandatory = $true)][string]$Code,
+    [Parameter(Mandatory = $true)][string]$Message
+  )
+  $exception = New-Object System.Exception -ArgumentList $Message
+  $exception.Data['OpsCode'] = $Code
+  return $exception
+}
+
+function Get-AgentErrorCode {
+  param(
+    $ErrorRecord,
+    [string]$Default = 'INTERNAL'
+  )
+  $exception = $null
+  if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) {
+    $exception = $ErrorRecord.Exception
+  } elseif ($ErrorRecord -is [System.Exception]) {
+    $exception = $ErrorRecord
+  }
+  while ($null -ne $exception) {
+    try {
+      if ($null -ne $exception.Data) {
+        $raw = $exception.Data['OpsCode']
+        if (-not [string]::IsNullOrWhiteSpace([string]$raw)) { return [string]$raw }
+      }
+    } catch {}
+    $exception = $exception.InnerException
+  }
+  $message = ''
+  try {
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) {
+      $message = [string]$ErrorRecord.Exception.Message
+    } elseif ($ErrorRecord -is [System.Exception]) {
+      $message = [string]$ErrorRecord.Message
+    } else {
+      $message = [string]$ErrorRecord
+    }
+  } catch {}
+  if ([string]::IsNullOrWhiteSpace($message)) { return $Default }
+  if ($message -match '(?i)required permission|access is denied|akses ditolak|0x80070005|unauthorized|not authorized|permission denied') { return 'PERMISSION' }
+  if ($message -match '(?i)timeout|timed out|waktu habis|took too long|exceeded') { return 'TIMEOUT' }
+  if ($message -match '(?i)already exists|sudah ada|is in use|being used|sedang digunakan|invalid state|cannot be performed|tidak dapat dilakukan|must be in|harus dalam keadaan|not in a state') { return 'CONFLICT' }
+  if ($message -match '(?i)not found|tidak ditemukan|cannot find|does not exist|no such|0x80070002') { return 'NOT_FOUND' }
+  return $Default
 }
 
 function Get-Capabilities {
@@ -44,34 +92,67 @@ function Get-Capabilities {
 
 $script:ModuleLoaded = $false
 $script:ModuleError = $null
+$script:ModuleErrorCode = 'INTERNAL'
 
 try {
   Import-Module Hyper-V -ErrorAction Stop
   $script:ModuleLoaded = $true
 } catch {
   $script:ModuleError = $_.Exception.Message
+  $script:ModuleErrorCode = Get-AgentErrorCode -ErrorRecord $_ -Default 'INTERNAL'
 }
 
 function Assert-Module {
   if (-not $script:ModuleLoaded) {
-    throw "Modul Hyper-V tidak dapat dimuat: $($script:ModuleError)"
+    throw (New-AgentError -Code $script:ModuleErrorCode -Message "Modul Hyper-V tidak dapat dimuat: $($script:ModuleError)")
   }
 }
 
 function Find-Vm([string]$Name) {
-  if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Nama VM wajib diisi.' }
+  if ([string]::IsNullOrWhiteSpace($Name)) { throw (New-AgentError -Code 'INVALID_INPUT' -Message 'Nama VM wajib diisi.') }
   $all = @(Get-VM -ErrorAction Stop)
   $match = $all | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
   if (-not $match) {
     $match = $all | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1
   }
-  if (-not $match) { throw "VM '$Name' tidak ditemukan." }
+  if (-not $match) { throw (New-AgentError -Code 'NOT_FOUND' -Message "VM '$Name' tidak ditemukan.") }
   return $match
 }
 
+$script:HostStaticCache = $null
+$script:HostStaticCacheAt = [DateTime]::MinValue
+$script:HostStaticPollCount = 0
+$script:HostStaticTtlSeconds = 30
+$script:HostStaticRefreshPolls = 10
+
 function Get-HostSummary {
-  $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-  $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+  $now = Get-Date
+  $staticExpired = $false
+  if ($null -eq $script:HostStaticCache) {
+    $staticExpired = $true
+  } elseif ((($now - $script:HostStaticCacheAt).TotalSeconds -ge $script:HostStaticTtlSeconds) -or ($script:HostStaticPollCount -ge $script:HostStaticRefreshPolls)) {
+    $staticExpired = $true
+  }
+  if ($staticExpired) {
+    $osStatic = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+    $script:HostStaticCache = @{
+      osCaption         = [string]$osStatic.Caption
+      osVersion         = [string]$osStatic.Version
+      logicalProcessors = [int]$cs.NumberOfLogicalProcessors
+      memoryTotal       = [int64]$cs.TotalPhysicalMemory
+      lastBootUpTime    = $osStatic.LastBootUpTime.ToString('o')
+    }
+    $script:HostStaticCacheAt = $now
+    $script:HostStaticPollCount = 0
+    $freeKb = [int64]$osStatic.FreePhysicalMemory
+  } else {
+    $osDynamic = Get-CimInstance -ClassName Win32_OperatingSystem -Property FreePhysicalMemory -ErrorAction Stop
+    $freeKb = [int64]$osDynamic.FreePhysicalMemory
+  }
+  $script:HostStaticPollCount += 1
+  $static = $script:HostStaticCache
+
   $cpuLoad = $null
   try {
     $loads = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop | ForEach-Object { [double]$_.LoadPercentage })
@@ -83,31 +164,64 @@ function Get-HostSummary {
   try { $vmms = (Get-Service -Name vmms -ErrorAction Stop).Status.ToString() } catch {}
   return [ordered]@{
     computerName      = $env:COMPUTERNAME
-    osCaption         = [string]$os.Caption
-    osVersion         = [string]$os.Version
-    logicalProcessors = [int]$cs.NumberOfLogicalProcessors
+    osCaption         = $static.osCaption
+    osVersion         = $static.osVersion
+    logicalProcessors = $static.logicalProcessors
     cpuLoad           = $cpuLoad
-    memoryTotal       = [int64]$cs.TotalPhysicalMemory
-    memoryFree        = [int64]$os.FreePhysicalMemory * 1024
-    lastBootUpTime    = $os.LastBootUpTime.ToString('o')
+    memoryTotal       = $static.memoryTotal
+    memoryFree        = $freeKb * 1024
+    lastBootUpTime    = $static.lastBootUpTime
     vmmsStatus        = $vmms
   }
 }
 
-function Convert-VmToObject($vm, [switch]$WithAdapters) {
+function Convert-AdapterToObject($adapter) {
+  return [ordered]@{
+    name        = [string]$adapter.Name
+    switchName  = [string]$adapter.SwitchName
+    macAddress  = [string]$adapter.MacAddress
+    status      = [string]$adapter.Status
+    isConnected = [bool]$adapter.IsConnected
+    ipAddresses = @($adapter.IPAddresses | Where-Object { $_ })
+  }
+}
+
+function Get-VMAdapterMap {
+  $byId = @{}
+  $byName = @{}
+  try {
+    $all = @(Get-VMNetworkAdapter -VM * -ErrorAction SilentlyContinue)
+    foreach ($adapter in $all) {
+      $obj = Convert-AdapterToObject $adapter
+      $id = ''
+      try {
+        if ($adapter.VMId) { $id = $adapter.VMId.ToString() }
+      } catch {}
+      if ($id) {
+        if (-not $byId.ContainsKey($id)) { $byId[$id] = [System.Collections.Generic.List[object]]::new() }
+        [void]$byId[$id].Add($obj)
+      }
+      $name = ([string]$adapter.VMName).ToLowerInvariant()
+      if ($name) {
+        if (-not $byName.ContainsKey($name)) { $byName[$name] = [System.Collections.Generic.List[object]]::new() }
+        [void]$byName[$name].Add($obj)
+      }
+    }
+  } catch {}
+  return @{ ById = $byId; ByName = $byName }
+}
+
+function Convert-VmToObject($vm, [switch]$WithAdapters, $Adapters = $null) {
   $adapters = @()
   if ($WithAdapters) {
-    $adapterList = @(Get-VMNetworkAdapter -VM $vm -ErrorAction SilentlyContinue | ForEach-Object {
-      [ordered]@{
-        name        = [string]$_.Name
-        switchName  = [string]$_.SwitchName
-        macAddress  = [string]$_.MacAddress
-        status      = [string]$_.Status
-        isConnected = [bool]$_.IsConnected
-        ipAddresses = @($_.IPAddresses | Where-Object { $_ })
-      }
-    })
-    $adapters = @($adapterList)
+    if ($PSBoundParameters.ContainsKey('Adapters')) {
+      $adapters = @($Adapters | Where-Object { $null -ne $_ })
+    } else {
+      $adapterList = @(Get-VMNetworkAdapter -VM $vm -ErrorAction SilentlyContinue | ForEach-Object {
+        Convert-AdapterToObject $_
+      })
+      $adapters = @($adapterList)
+    }
   }
   return [ordered]@{
     id                     = $vm.Id.ToString()
@@ -133,9 +247,20 @@ function Convert-VmToObject($vm, [switch]$WithAdapters) {
 function Get-SnapshotData {
   $hostInfo = Get-HostSummary
   $vmList = @(Get-VM -ErrorAction Stop | Sort-Object Name)
+  $adapterMap = Get-VMAdapterMap
   $vms = [System.Collections.Generic.List[object]]::new()
   foreach ($vm in $vmList) {
-    $vms.Add((Convert-VmToObject -vm $vm -WithAdapters))
+    $vmId = $vm.Id.ToString()
+    $vmAdapters = @()
+    if ($adapterMap.ById.ContainsKey($vmId)) {
+      $vmAdapters = @($adapterMap.ById[$vmId].ToArray())
+    } else {
+      $vmNameKey = ([string]$vm.Name).ToLowerInvariant()
+      if ($adapterMap.ByName.ContainsKey($vmNameKey)) {
+        $vmAdapters = @($adapterMap.ByName[$vmNameKey].ToArray())
+      }
+    }
+    $vms.Add((Convert-VmToObject -vm $vm -WithAdapters -Adapters $vmAdapters))
   }
   return [ordered]@{
     host = $hostInfo
@@ -210,55 +335,55 @@ function Invoke-VmAction([string]$Name, [string]$Action) {
   switch ($Action) {
     'start' {
       if ($state -notin @('Off', 'Saved')) {
-        throw "VM '$label' tidak dapat dijalankan saat berstatus $state."
+        throw (New-AgentError -Code 'CONFLICT' -Message "VM '$label' tidak dapat dijalankan saat berstatus $state.")
       }
       Start-VM -VM $vm -ErrorAction Stop
       return [ordered]@{ message = "VM '$label' sedang dijalankan." }
     }
     'shutdown' {
       if ($state -ne 'Running') {
-        throw "VM '$label' tidak sedang berjalan (status: $state)."
+        throw (New-AgentError -Code 'CONFLICT' -Message "VM '$label' tidak sedang berjalan (status: $state).")
       }
-      Stop-VM -VM $vm -Shutdown -Force -ErrorAction Stop
+      Stop-VM -VM $vm -Force -ErrorAction Stop
       return [ordered]@{ message = "Perintah shutdown dikirim ke '$label'." }
     }
     'turnoff' {
       if ($state -notin @('Running', 'Paused', 'Saved', 'Starting', 'PausedCritical', 'SavedCritical')) {
-        throw "VM '$label' tidak dapat dimatikan paksa saat berstatus $state."
+        throw (New-AgentError -Code 'CONFLICT' -Message "VM '$label' tidak dapat dimatikan paksa saat berstatus $state.")
       }
       Stop-VM -VM $vm -TurnOff -Force -ErrorAction Stop
       return [ordered]@{ message = "VM '$label' dimatikan paksa." }
     }
     'reset' {
       if ($state -notin @('Running', 'Paused')) {
-        throw "VM '$label' tidak dapat di-reset saat berstatus $state."
+        throw (New-AgentError -Code 'CONFLICT' -Message "VM '$label' tidak dapat di-reset saat berstatus $state.")
       }
       Restart-VM -VM $vm -Type Reset -Force -ErrorAction Stop
       return [ordered]@{ message = "VM '$label' di-reset." }
     }
     'pause' {
       if ($state -ne 'Running') {
-        throw "VM '$label' tidak dapat dijeda saat berstatus $state."
+        throw (New-AgentError -Code 'CONFLICT' -Message "VM '$label' tidak dapat dijeda saat berstatus $state.")
       }
       Suspend-VM -VM $vm -ErrorAction Stop
       return [ordered]@{ message = "VM '$label' dijeda." }
     }
     'resume' {
       if ($state -ne 'Paused') {
-        throw "VM '$label' tidak dapat dilanjutkan saat berstatus $state."
+        throw (New-AgentError -Code 'CONFLICT' -Message "VM '$label' tidak dapat dilanjutkan saat berstatus $state.")
       }
       Resume-VM -VM $vm -ErrorAction Stop
       return [ordered]@{ message = "VM '$label' dilanjutkan." }
     }
     'save' {
       if ($state -notin @('Running', 'Paused')) {
-        throw "VM '$label' tidak dapat disimpan state-nya saat berstatus $state."
+        throw (New-AgentError -Code 'CONFLICT' -Message "VM '$label' tidak dapat disimpan state-nya saat berstatus $state.")
       }
       Save-VM -VM $vm -ErrorAction Stop
       return [ordered]@{ message = "State VM '$label' disimpan." }
     }
     default {
-      throw "Aksi '$Action' tidak dikenal."
+      throw (New-AgentError -Code 'INVALID_INPUT' -Message "Aksi '$Action' tidak dikenal.")
     }
   }
 }
@@ -290,7 +415,7 @@ while ($true) {
   try {
     $req = $line | ConvertFrom-Json
   } catch {
-    Write-Response ([ordered]@{ id = $null; ok = $false; error = "Permintaan JSON tidak valid: $($_.Exception.Message)" })
+    Write-Response ([ordered]@{ id = $null; ok = $false; code = 'INVALID_INPUT'; error = "Permintaan JSON tidak valid: $($_.Exception.Message)" })
     continue
   }
 
@@ -326,7 +451,7 @@ while ($true) {
         $data = Invoke-VmAction -Name ([string]$reqArgs.vmName) -Action ([string]$reqArgs.action)
       }
       default {
-        throw "Perintah agent tidak dikenal: $cmd"
+        throw (New-AgentError -Code 'INVALID_INPUT' -Message "Perintah agent tidak dikenal: $cmd")
       }
     }
 
@@ -334,6 +459,7 @@ while ($true) {
   } catch {
     $message = $_.Exception.Message
     if ([string]::IsNullOrWhiteSpace($message)) { $message = 'Terjadi kesalahan tidak diketahui.' }
-    Write-Response ([ordered]@{ id = $id; ok = $false; error = $message })
+    $code = Get-AgentErrorCode -ErrorRecord $_ -Default 'INTERNAL'
+    Write-Response ([ordered]@{ id = $id; ok = $false; code = $code; error = $message })
   }
 }

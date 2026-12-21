@@ -12,7 +12,7 @@ export function fmtBytes(bytes) {
 
 export function fmtUptime(ms) {
   const n = Number(ms);
-  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (!Number.isFinite(n) || n <= 0) return '-';
   const totalMin = Math.floor(n / 60000);
   const d = Math.floor(totalMin / 1440);
   const h = Math.floor((totalMin % 1440) / 60);
@@ -25,7 +25,7 @@ export function fmtUptime(ms) {
 
 export function fmtDateTime(value) {
   const d = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(d.getTime())) return '—';
+  if (Number.isNaN(d.getTime())) return '-';
   try {
     return d.toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
   } catch {
@@ -35,7 +35,7 @@ export function fmtDateTime(value) {
 
 export function fmtTime(value) {
   const d = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(d.getTime())) return '—';
+  if (Number.isNaN(d.getTime())) return '-';
   try {
     return d.toLocaleTimeString('id-ID', { hour12: false });
   } catch {
@@ -43,10 +43,10 @@ export function fmtTime(value) {
   }
 }
 
-export function fmtRelative(value) {
+export function fmtRelative(value, now = Date.now()) {
   const t = new Date(value).getTime();
-  if (!Number.isFinite(t)) return '—';
-  const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (!Number.isFinite(t)) return '-';
+  const sec = Math.max(0, Math.floor((now - t) / 1000));
   if (sec < 10) return 'baru saja';
   if (sec < 60) return `${sec} dtk lalu`;
   const min = Math.floor(sec / 60);

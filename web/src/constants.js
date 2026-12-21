@@ -3,31 +3,34 @@ import {
   Power,
   PowerOff,
   RotateCw,
-  RotateCcw,
   Zap,
   Pause,
   Save,
   Server,
 } from 'lucide-react';
 
+// Batas form Buat VM, selaras dengan src/limits.js di server.
+export const MEMORY_MIN_MB = 32;
+export const MEMORY_MAX_MB = 4194304;
+
 // tone dipakai untuk kelas warna tile/ikon (lihat app.css: .tone-*)
 export const STATE_META = {
-  Running: { label: 'Running', badge: 'success', tone: 'green', icon: Play },
-  Starting: { label: 'Starting…', badge: 'info', tone: 'cyan', icon: RotateCw, spin: true },
-  Resuming: { label: 'Resuming…', badge: 'info', tone: 'cyan', icon: RotateCw, spin: true },
-  Off: { label: 'Off', badge: 'neutral', tone: 'gray', icon: Server },
-  Stopped: { label: 'Stopped', badge: 'neutral', tone: 'gray', icon: Server },
-  Stopping: { label: 'Stopping…', badge: 'warning', tone: 'amber', icon: RotateCw, spin: true },
-  Paused: { label: 'Paused', badge: 'warning', tone: 'amber', icon: Pause },
-  PausedCritical: { label: 'Paused (critical)', badge: 'warning', tone: 'amber', icon: Pause },
-  Pausing: { label: 'Pausing…', badge: 'warning', tone: 'amber', icon: RotateCw, spin: true },
-  Saved: { label: 'Saved', badge: 'info', tone: 'cyan', icon: Save },
-  SavedCritical: { label: 'Saved (critical)', badge: 'info', tone: 'cyan', icon: Save },
-  Saving: { label: 'Saving…', badge: 'info', tone: 'cyan', icon: RotateCw, spin: true },
+  Running: { label: 'Berjalan', badge: 'success', tone: 'green', icon: Play },
+  Starting: { label: 'Memulai…', badge: 'info', tone: 'blue', icon: RotateCw, spin: true },
+  Resuming: { label: 'Melanjutkan…', badge: 'info', tone: 'blue', icon: RotateCw, spin: true },
+  Off: { label: 'Mati', badge: 'neutral', tone: 'gray', icon: Server },
+  Stopped: { label: 'Berhenti', badge: 'neutral', tone: 'gray', icon: Server },
+  Stopping: { label: 'Menghentikan…', badge: 'warning', tone: 'amber', icon: RotateCw, spin: true },
+  Paused: { label: 'Dijeda', badge: 'warning', tone: 'amber', icon: Pause },
+  PausedCritical: { label: 'Dijeda (kritis)', badge: 'warning', tone: 'amber', icon: Pause },
+  Pausing: { label: 'Menjeda…', badge: 'warning', tone: 'amber', icon: RotateCw, spin: true },
+  Saved: { label: 'Tersimpan', badge: 'info', tone: 'gray', icon: Save },
+  SavedCritical: { label: 'Tersimpan (kritis)', badge: 'info', tone: 'gray', icon: Save },
+  Saving: { label: 'Menyimpan…', badge: 'info', tone: 'gray', icon: RotateCw, spin: true },
 };
 
 export function stateMeta(state) {
-  return STATE_META[state] || { label: String(state || 'Unknown'), badge: 'neutral', tone: 'gray', icon: Server };
+  return STATE_META[state] || { label: String(state || 'Tidak diketahui'), badge: 'neutral', tone: 'gray', icon: Server };
 }
 
 const BUCKETS = {
@@ -56,12 +59,16 @@ export const ACTION_UI = {
   start: { label: 'Start', icon: Play, variant: 'primary', buttonVariant: 'primary', tone: 'green' },
   shutdown: { label: 'Shutdown', icon: Power, variant: 'secondary', buttonVariant: 'ghost', tone: 'amber' },
   turnoff: { label: 'Turn Off', icon: PowerOff, variant: 'destructive', buttonVariant: 'destructive', tone: 'red' },
-  restart: { label: 'Restart', icon: RotateCw, variant: 'secondary', buttonVariant: 'ghost', tone: 'blue' },
+  restart: { label: 'Restart', icon: RotateCw, variant: 'secondary', buttonVariant: 'ghost', tone: null },
   reset: { label: 'Reset', icon: Zap, variant: 'destructive', buttonVariant: 'destructive', tone: 'red' },
   pause: { label: 'Pause', icon: Pause, variant: 'secondary', buttonVariant: 'ghost', tone: 'amber' },
   resume: { label: 'Resume', icon: Play, variant: 'primary', buttonVariant: 'primary', tone: 'green' },
-  save: { label: 'Save', icon: Save, variant: 'secondary', buttonVariant: 'ghost', tone: 'cyan' },
+  save: { label: 'Save', icon: Save, variant: 'secondary', buttonVariant: 'ghost', tone: null },
 };
+
+export function actionLabel(act) {
+  return ACTION_UI[act]?.label || act;
+}
 
 export const CARD_ACTIONS = {
   Off: ['start'],
@@ -77,7 +84,7 @@ export const DRAWER_ACTIONS = {
   Saved: ['start', 'turnoff'],
 };
 
-export const CONFIRM_ACTIONS = ['shutdown', 'turnoff', 'restart', 'reset'];
+export const CONFIRM_ACTIONS = ['shutdown', 'turnoff', 'restart', 'reset', 'save'];
 
 export const ROLE_LABELS = { admin: 'Administrator', viewer: 'Viewer (hanya lihat)' };
 
@@ -96,5 +103,3 @@ export const ACTIVITY_PHRASE = {
   'checkpoint.apply': 'menerapkan checkpoint',
   'checkpoint.delete': 'menghapus checkpoint',
 };
-
-export { RotateCcw };

@@ -40,6 +40,36 @@ $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location -LiteralPath $scriptDir
 
+# Matikan QuickEdit agar klik di jendela konsol tidak membekukan proses Node.js
+# (mode Select pada konsol Windows menahan stdout dan menghentikan event loop).
+function Disable-ConsoleQuickEdit {
+  try {
+    if (-not ('Native.ConsoleMode' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Native {
+  public static class ConsoleMode {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+  }
+}
+'@
+    }
+    $handle = [Native.ConsoleMode]::GetStdHandle(-10)
+    [uint32]$mode = 0
+    if ([Native.ConsoleMode]::GetConsoleMode($handle, [ref]$mode)) {
+      $newMode = [uint32](($mode -bor 0x0080) -band (-bnot 0x0040))
+      [void][Native.ConsoleMode]::SetConsoleMode($handle, $newMode)
+    }
+  } catch {}
+}
+Disable-ConsoleQuickEdit
+
 function Test-IsAdministrator {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $principal = New-Object Security.Principal.WindowsPrincipal($identity)

@@ -16,7 +16,7 @@ Frontend memakai **React 19 + Astryx design system (v0.7.26) + Vite** dan sudah 
 - **Buat & hapus VM** — wizard pembuatan VM (generasi 1/2, CPU, memori statis/dinamis, ukuran disk, lokasi penyimpanan, virtual switch, ISO installer, langsung nyalakan atau tidak) serta hapus VM (opsional sekaligus file disk virtualnya).
 - **Panel detail VM** — info lengkap, daftar checkpoint, hard disk & drive DVD/ISO, adapter jaringan + alamat IP.
 - **Peran pengguna** — `admin` (kendali penuh) dan `viewer` (hanya melihat; semua tombol kendali disembunyikan dan ditolak server dengan HTTP 403).
-- **Audit log & feed aktivitas** — setiap login, aksi VM, checkpoint, pembuatan/penghapusan VM dicatat ke `data/audit.log` dan tampil live di panel **Aktivitas**.
+- **Audit log & feed aktivitas** — setiap login, aksi VM, checkpoint, pembuatan/penghapusan VM, serta perubahan pengguna lewat CLI dicatat ke `data/audit.log` (JSON Lines, berotasi otomatis) dan tampil live di panel **Aktivitas**.
 - **Pencarian & filter** — cari nama VM, filter berdasarkan status (Berjalan / Dijeda / Tersimpan / Mati).
 - **Tampilan responsif** — nyaman di desktop maupun ponsel/tablet.
 - **Mode demo** — data VM tiruan untuk mencoba UI tanpa hak Administrator dan tanpa menyentuh Hyper-V.
@@ -64,10 +64,11 @@ Tidak perlu `npm install` untuk menjalankan server — bundle frontend hasil bui
    └──────────────────────────────────────────────────────────────┘
    ```
 
-   Catat password tersebut. Segera ganti dengan password pilihan Anda:
+   Catat password tersebut. Segera ganti dengan password pilihan Anda (minimal 8 karakter, tidak boleh sama dengan username):
 
    ```powershell
-   node cli.js user passwd admin --password "PasswordAndaYangKuat"
+   node cli.js user passwd admin
+   # ketik password baru saat diminta (tersembunyi)
    ```
 
 ### Opsi `start.ps1`
@@ -127,32 +128,37 @@ Akun disimpan di `data/users.json` dengan password di-hash **scrypt** (tidak per
 
 ```powershell
 node cli.js user list
-node cli.js user add <username> --role admin|viewer [--password <password>]
-node cli.js user passwd <username> [--password <password>]
+node cli.js user add <username> --role admin|viewer [--password <password> | --generate]
+node cli.js user passwd <username> [--password <password> | --generate]
 node cli.js user role <username> <admin|viewer>
 node cli.js user remove <username>
 ```
 
 Catatan:
 
-- Jika `--password` tidak diberikan, CLI membuat password acak 14 karakter dan menampilkannya sekali. Jika tidak menyebut `--role`, peran default `add` adalah `admin` — **sebutkan `--role viewer`** bila akun hanya untuk memantau.
-- Username: 2–32 karakter, hanya huruf, angka, titik, garis bawah, atau tanda hubung. Password minimal 6 karakter.
+- Jika `--password` tidak diberikan, CLI meminta password secara interaktif tanpa menampilkan isinya (mask), atau membacanya dari variabel lingkungan `HV_PASSWORD` untuk otomasi. Untuk membuat password acak 14 karakter yang dicetak sekali, gunakan `--generate`.
+- Memakai `--password` tetap didukung, tetapi CLI mencetak peringatan ke stderr karena password terlihat di daftar proses dan riwayat shell. Hindari menyimpannya di skrip/riwayat.
+- Jika tidak menyebut `--role`, peran default `add` adalah `admin` — **sebutkan `--role viewer`** bila akun hanya untuk memantau.
+- Username: 2–32 karakter, hanya huruf, angka, titik, garis bawah, atau tanda hubung. Password 8–200 karakter dan tidak boleh sama dengan username (akun lama dengan hash password lama tetap bisa login).
 - Admin terakhir tidak bisa diturunkan perannya atau dihapus.
-- Mengganti password tidak memutus sesi yang sedang aktif; restart server (sesi disimpan di memori) atau logout untuk memutus sesi.
-- Sesi login disimpan di memori server (default berlaku 12 jam) — setelah server di-restart semua pengguna perlu login ulang.
+- Mengganti password lewat `user passwd` langsung memutus semua sesi aktif pengguna tersebut di server yang sedang berjalan; browser akan diarahkan kembali ke layar login (SSE mengirim event `expired`).
+- Setiap perubahan pengguna via CLI (`add`, `passwd`, `role`, `remove`) berhasil maupun gagal dicatat ke `data/audit.log` (`user.add`, `user.passwd`, `user.role`, `user.remove`) tanpa password atau hash.
+- Sesi login disimpan di memori server (sengaja untuk alat LAN ini, default berlaku 12 jam absolut) — setelah server di-restart semua pengguna perlu login ulang.
 
 Contoh menambah operator dan penonton:
 
 ```powershell
 node cli.js user add budi --role admin
-node cli.js user add siti --role viewer --password "LihatSaja123"
+# masukkan password saat diminta (tersembunyi)
+$env:HV_PASSWORD = 'LihatSaja123'; node cli.js user add siti --role viewer; Remove-Item Env:HV_PASSWORD
+node cli.js user add acak --role viewer --generate
 ```
 
 ---
 
 ## Cara Pakai UI
 
-- **Login** — masukkan username & password. Percobaan gagal dibatasi 8 kali per 10 menit per IP.
+- **Login** — masukkan username & password. Percobaan gagal dibatasi 8 kali per 10 menit per IP dan 10 kali per 15 menit per username. Mengganti password memutus sesi aktif pengguna tersebut dan mengembalikan browser ke layar login.
 - **Topbar** — indikator koneksi **Live / Menyambung… / Terputus**, jumlah pengguna online (arahkan kursor untuk melihat daftar nama & peran), label **Mode Demo** bila aktif, nama & peran Anda, serta tombol keluar.
 - **Kartu ringkasan** — Total VM, VM Berjalan, Beban CPU Host, Memori Host Terpakai.
 - **Pencarian & filter** — ketik nama VM di kotak cari; klik chip status untuk memfilter.
@@ -180,6 +186,37 @@ node cli.js user add siti --role viewer --password "LihatSaja123"
 
 Status transisi Hyper-V (`Starting`, `Stopping`, `Pausing`, `Resuming`, `Saving`, `PausedCritical`, `SavedCritical`) ditampilkan apa adanya dan tombol aksi disembunyikan sampai status stabil.
 
+### Batas validasi input
+
+Nilai batas berikut didefinisikan di `src/limits.js` dan dipakai juga oleh validasi PowerShell (`scripts/ops.ps1`):
+
+| Field | Batas |
+| --- | --- |
+| Nama VM | 1–100 karakter; tidak boleh mengandung `\ / : * ? " < > \|` dan tidak boleh hanya berisi titik |
+| Generasi VM | 1 atau 2 |
+| Jumlah CPU virtual | bilangan bulat 1–240 (dan tidak melebihi jumlah prosesor logis host) |
+| Memori startup | bilangan bulat 32–4.194.304 MB |
+| Memori dinamis (minimum/maksimum) | minimum minimal 32 MB, maksimum maksimal 4.194.304 MB, maksimum ≥ minimum, startup di antara keduanya |
+| Ukuran disk | bilangan bulat 1–65.536 GB |
+| Lokasi penyimpanan | maksimal 500 karakter |
+| Nama virtual switch | maksimal 100 karakter |
+| Lokasi ISO | maksimal 500 karakter |
+| Nama checkpoint | maksimal 100 karakter |
+| ID checkpoint | maksimal 80 karakter |
+
+### Kode error terstruktur
+
+Respons error dari PowerShell (`scripts/agent.ps1` dan `scripts/ops.ps1`) menyertakan field `code` di samping `error`. Node memetakan kode tersebut ke status HTTP secara konsisten:
+
+| Kode | HTTP | Arti |
+| --- | --- | --- |
+| `INVALID_INPUT` | 400 | Validasi input gagal |
+| `NOT_FOUND` | 404 | VM, checkpoint, switch, folder, atau ISO tidak ditemukan |
+| `CONFLICT` | 409 | VM sudah ada, state tidak mengizinkan, atau aksi sedang berjalan |
+| `PERMISSION` | 403 | Akses ditolak / server kurang hak Hyper-V |
+| `TIMEOUT` | 504 | Operasi melewati batas waktu |
+| `INTERNAL` | 500 | Kegagalan lain yang tidak terklasifikasi |
+
 ---
 
 ## Multi-Pengguna, Konkurensi & Keamanan
@@ -193,14 +230,17 @@ Status transisi Hyper-V (`Starting`, `Stopping`, `Pausing`, `Resuming`, `Saving`
 
 ### Keamanan
 
-- Password di-hash **scrypt** dengan salt acak; verifikasi memakai perbandingan timing-safe.
-- Sesi memakai token acak 256-bit di cookie **HttpOnly, SameSite=Lax** (opsional `Secure` untuk HTTPS).
+- Password di-hash **scrypt** dengan salt acak; verifikasi memakai perbandingan timing-safe. Kebijakan password baru minimal 8 karakter, maksimal 200, dan tidak boleh sama dengan username; hash lama tetap diterima saat login.
+- Sesi memakai token acak 256-bit di cookie **HttpOnly, SameSite=Lax** (opsional `Secure` untuk HTTPS). Sesi disimpan di memori (keputusan sadar untuk alat LAN): TTL absolut dari `sessionTtlHours` (default 12 jam), hilang saat restart.
+- Invalidasi sesi: sesi menyimpan stamp kredensial; di setiap request dan heartbeat SSE, stamp dibandingkan dengan `passwordHash`/`passwordChangedAt` pengguna terbaru. Ganti password lewat CLI, perubahan manual `users.json`, atau penghapusan pengguna langsung memutus sesi tersebut dan mengirim event `expired` (HTTP 401 pada request berikutnya). Peran tetap dibaca fresh dari `users.json`.
 - Semua request pengubah data (`POST`/`DELETE`) wajib menyertakan header `X-Requested-With: hyperv-web` dan dicek Origin-nya (mitigasi CSRF).
 - Header keamanan: CSP ketat (`script-src 'self'`), `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. Semua data dinamis di-escape sebelum masuk HTML.
-- Rate limit login: 8 kegagalan per 10 menit per IP.
+- Rate limit login: 8 kegagalan per 10 menit per IP **dan** 10 kegagalan per 15 menit per username (tanpa membedakan huruf besar/kecil), dengan pesan 429 generik. Map penghitung dibersihkan berkala di heartbeat dan dibatasi maksimum 1000 entri per jenis agar banyak IP/username palsu tidak menumbuhkan memori tanpa batas.
+- `trustProxy`: hanya aktifkan di belakang reverse proxy tepercaya. Bila `trustedProxies` diisi (daftar IP atau CIDR IPv4, mis. `["127.0.0.1", "10.0.0.0/24"]`), `X-Forwarded-For` hanya dipercaya bila koneksi datang dari proxy tersebut dan rantai dibaca dari kanan melewati hop tepercaya. Jika `trustProxy: true` tanpa `trustedProxies`, seluruh header `X-Forwarded-For` dipercaya — jangan pakai konfigurasi itu di luar proxy tepercaya.
 - Path static file dinormalisasi dan dibatasi di dalam folder `dist/`.
 - Peran dicek di server pada setiap endpoint (viewer tidak bisa sekadar menyembunyikan tombol).
 - Audit log di `data/audit.log` (format JSON Lines) dan file pengguna `data/users.json` bersifat sensitif — batasi izin folder `data/`.
+- Audit log berotasi otomatis berdasarkan ukuran (`auditMaxBytes`, default 5 MB) dan jumlah file (`auditMaxFiles`, default 3 = log aktif + backup `.1`, `.2`). Saat startup hanya ekor file aktif yang dibaca, penulisan memakai antrean async agar tidak memblokir event loop, dan shutdown mem-flush antrean. CLI hanya append ke log aktif (rotasi dimiliki server); aksi `user add/passwd/role/remove` dicatat sebagai `user.*` dengan peran `system` tanpa pernah menyertakan password atau hash.
 
 ### Mengakses dari internet? Jangan buka port HTTP mentah-mentah
 
@@ -210,7 +250,7 @@ UI ini dirancang untuk **jaringan lokal/terpercaya** dan berjalan di HTTP biasa.
 2. **Reverse proxy HTTPS** (Caddy, Nginx, IIS ARR) di depan aplikasi:
    - bind server ke `--host 127.0.0.1` (atau `-BindAddress 127.0.0.1`),
    - proxy ke `http://127.0.0.1:8787` dan terminasi TLS di proxy,
-   - set `"cookieSecure": true` dan `"trustProxy": true` di `config.json` (hanya aktifkan `trustProxy` bila benar-benar di belakang proxy tepercaya),
+   - set `"cookieSecure": true` dan `"trustProxy": true` di `config.json`, plus `"trustedProxies": ["127.0.0.1"]` (atau subnet proxy Anda) agar hanya proxy tersebut yang boleh mengisi `X-Forwarded-For`,
    - pastikan dukungan SSE (`proxy_buffering off;` di Nginx, atau header `X-Accel-Buffering: no` sudah dikirim aplikasi).
 3. Jangan melakukan port-forward router langsung ke port 8787 tanpa TLS dan pembatasan akses.
 
@@ -227,14 +267,18 @@ File `config.json` dibuat otomatis saat pertama kali server dijalankan (contoh a
 | `pollIntervalMs` | `3000` | Interval polling status Hyper-V (1000–60000 ms). |
 | `sessionTtlHours` | `12` | Umur sesi login (jam). |
 | `cookieSecure` | `false` | Set `true` bila diakses lewat HTTPS. |
-| `trustProxy` | `false` | Percayai header `X-Forwarded-For` dari reverse proxy (untuk IP di audit log & rate limit). |
+| `trustProxy` | `false` | Percayai header `X-Forwarded-For` dari reverse proxy (untuk IP di audit log & rate limit). Hanya aktifkan di belakang proxy tepercaya. |
+| `trustedProxies` | `[]` | Daftar IP/CIDR IPv4 proxy tepercaya, mis. `["127.0.0.1", "10.0.0.0/24"]`. Bila diisi, `X-Forwarded-For` hanya dipakai bila koneksi berasal dari proxy dalam daftar. |
+| `auditMaxBytes` | `5242880` | Ukuran maksimum satu file audit log sebelum rotasi (5 MB; clamp 64 KB–100 MB). |
+| `auditMaxFiles` | `3` | Jumlah total file audit yang dipertahankan termasuk file aktif (`audit.log`, `.1`, `.2`; clamp 1–20). |
 
 Argumen CLI `--port` / `--host` menimpa nilai di `config.json`.
 
 Folder `data/` berisi:
 
 - `users.json` — akun pengguna & hash password (dibuat saat pertama run / lewat CLI).
-- `audit.log` — catatan audit JSON Lines (login, logout, aksi VM, checkpoint, error).
+- `audit.log` — catatan audit JSON Lines aktif (login, logout, aksi VM, checkpoint, error, aksi pengguna CLI).
+- `audit.log.1`, `audit.log.2`, … — file audit hasil rotasi (maksimal `auditMaxFiles` total file). Salin folder `data/` bila perlu backup sebelum file lama terbuang oleh rotasi.
 
 ---
 
@@ -247,8 +291,8 @@ Folder `data/` berisi:
 | Komputer lain tidak bisa membuka `http://IP:8787` | (1) Pastikan satu jaringan & IP benar (`ipconfig`). (2) Firewall: aturan dibuat hanya untuk profil **Private/Domain**; jika jaringan Windows berstatus **Public**, ubah ke Private atau buat aturan inbound TCP 8787 manual. Cek aturan: `Get-NetFirewallRule -DisplayName 'HyperV Web Manager*'`. (3) Coba `curl http://localhost:8787` dari server. |
 | **Port sudah dipakai** | Jalankan dengan port lain: `.\start.ps1 -Port 9000` atau ubah `config.json`. |
 | Script `start.ps1` diblokir execution policy | Jalankan `powershell -ExecutionPolicy Bypass -File .\start.ps1`. |
-| Lupa password admin / tidak bisa login | Saat server berhenti: `node cli.js user passwd admin --password "PasswordBaru123"`. Jika file pengguna rusak/hilang, hapus `data/users.json` saat server berhenti lalu jalankan lagi untuk membuat admin acak baru. |
-| **"Terlalu banyak percobaan login yang gagal"** (HTTP 429) | Tunggu 10 menit, atau restart server untuk mereset penghitung di memori. |
+| Lupa password admin / tidak bisa login | Saat server berhenti: `node cli.js user passwd admin` lalu ketik password baru saat diminta (tersembunyi), atau pakai `HV_PASSWORD`. Jika file pengguna rusak/hilang, hapus `data/users.json` saat server berhenti lalu jalankan lagi untuk membuat admin acak baru. |
+| **"Terlalu banyak percobaan login yang gagal"** (HTTP 429) | Batas 8 kegagalan/10 menit per IP atau 10 kegagalan/15 menit per username. Tunggu jendela waktu berakhir, atau restart server untuk mereset penghitung di memori (map juga dipangkas otomatis dan dibatasi 1000 entri). |
 | Semua pengguna logout sendiri setelah server di-restart | Normal: sesi disimpan di memori server. Login kembali. |
 | **Shutdown** tidak mematikan VM | Guest OS tidak merespons perintah shutdown (integration services belum aktif / OS belum siap). Gunakan **Turn Off** bila terpaksa, atau instal/aktifkan Integration Services di guest. |
 | **Restart** gagal / timeout | Guest tidak selesai shutdown dalam 120 detik. Periksa guest, atau gunakan Reset/Turn Off lalu Start. |
@@ -274,7 +318,7 @@ hyperv-manager/
 │  ├─ hyperv.js         # Jembatan Node ↔ PowerShell (agent + ops)
 │  ├─ demo.js           # Layanan tiruan untuk mode demo
 │  ├─ auth.js           # Hash scrypt, UserStore, SessionStore
-│  ├─ audit.js          # Audit log JSONL + ring buffer untuk feed aktivitas
+│  ├─ audit.js          # Audit log JSONL berotasi + ring buffer & antrean tulis async
 │  └─ config.js         # Path & pemuatan konfigurasi
 ├─ web/                  # Sumber frontend React + Astryx (Vite)
 │  ├─ index.html
@@ -292,6 +336,24 @@ hyperv-manager/
 ├─ vite.config.js        # Build ke ../dist, dev server + proxy /api
 └─ data/                 # Dibuat saat runtime: users.json, audit.log (jangan di-commit)
 ```
+
+---
+
+## Pengujian
+
+Project memakai test runner bawaan Node (`node:test`) dan ESLint flat config, tanpa perlu Hyper-V atau PowerShell untuk test unit/integration (memakai `DemoService` dan direktori sementara `mkdtemp`, jadi folder `data/` tidak tersentuh).
+
+```powershell
+npm test            # jalankan semua test unit + integration HTTP
+npm run test:watch  # test mode watch saat mengembangkan
+npm run lint        # cek lint backend + frontend
+npm run lint:fix    # perbaiki error lint yang bisa otomatis
+npm run build       # build ulang frontend ke dist/
+```
+
+Test mencakup autentikasi/sesi, konfigurasi, audit log + rotasi, manajemen VM (validasi, lock 409, audit), normalisasi/parsing agent, handler HTTP (login, CSRF, role, SSE, rate limit, header statis), dan aset statis. CI di `.github/workflows/ci.yml` menjalankan `npm ci`, `npm run lint`, `npm test`, dan `npm run build` pada Node 22 dan 24 untuk setiap push/PR.
+
+Untuk mengarahkan data atau config ke lokasi lain (mis. saat pengujian manual), gunakan variabel lingkungan `HV_DATA_DIR` dan `HV_CONFIG_FILE`.
 
 ---
 
@@ -319,7 +381,7 @@ npx astryx doctor --built dist
 - Mengelola Hyper-V di **satu host lokal** (tempat server berjalan); belum multi-host.
 - Pembuatan VM: satu hard disk dinamis (VHDX), satu adapter jaringan pada virtual switch yang dipilih, ISO opsional. Untuk Generasi 2 gunakan ISO yang mendukung UEFI.
 - Semua operasi berjalan di bawah akun Windows yang menjalankan server (Administrator), bukan impersonasi per pengguna aplikasi.
-- Sesi login hilang saat server di-restart (disimpan di memori).
+- Sesi login hilang saat server di-restart — sesi memang sengaja disimpan di memori untuk alat LAN ini. Mengganti password atau menghapus pengguna langsung memutus sesi pengguna tersebut tanpa restart.
 
 ---
 
@@ -336,10 +398,14 @@ node server.js --demo
 npm run dev                 # dev server Vite + proxy /api
 npm run build               # build ulang dist/
 
+# Pengujian & kualitas kode
+npm test
+npm run lint
+
 # Kelola pengguna
 node cli.js user list
-node cli.js user add <username> --role admin|viewer [--password <pw>]
-node cli.js user passwd <username> [--password <pw>]
+node cli.js user add <username> --role admin|viewer [--password <pw> | --generate]
+node cli.js user passwd <username> [--password <pw> | --generate]
 node cli.js user role <username> <admin|viewer>
 node cli.js user remove <username>
 ```

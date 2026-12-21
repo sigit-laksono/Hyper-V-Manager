@@ -12,6 +12,28 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Camera, Plus, Trash2 } from 'lucide-react';
 import { store } from '../store.js';
+import { MEMORY_MAX_MB, MEMORY_MIN_MB } from '../constants.js';
+import { useStoreSelector, useStoreState } from './useStoreState.js';
+
+const selectModal = (state) => state.modal;
+
+function validateDynamicMemory(memoryMB, memoryMinMB, memoryMaxMB) {
+  const mem = Number(memoryMB);
+  const min = Number(memoryMinMB);
+  const max = Number(memoryMaxMB);
+  if (!Number.isInteger(min) || !Number.isInteger(max)) {
+    return 'Memori minimum dan maksimum harus berupa angka bulat (MB).';
+  }
+  if (min < MEMORY_MIN_MB) return `Memori minimum dinamis minimal ${MEMORY_MIN_MB} MB.`;
+  if (max > MEMORY_MAX_MB) {
+    return `Memori maksimum dinamis maksimal ${MEMORY_MAX_MB} MB.`;
+  }
+  if (max < min) return 'Memori maksimum harus lebih besar atau sama dengan memori minimum.';
+  if (!Number.isInteger(mem) || mem < min || mem > max) {
+    return 'Memori startup harus berada di antara memori minimum dan maksimum.';
+  }
+  return '';
+}
 
 function confirmInfoFor(modal) {
   const name = modal.vmName;
@@ -41,9 +63,16 @@ function confirmInfoFor(modal) {
       case 'reset':
         return {
           title: 'Reset VM?',
-          description: `Reset pada VM ${name} setara menekan tombol reset fisik — sistem operasi guest tidak mendapat kesempatan shutdown. Data yang belum tersimpan bisa hilang.`,
+          description: `Reset pada VM ${name} setara menekan tombol reset fisik, sistem operasi guest tidak mendapat kesempatan shutdown. Data yang belum tersimpan bisa hilang.`,
           confirmLabel: 'Reset',
           danger: true,
+        };
+      case 'save':
+        return {
+          title: 'Simpan State VM (Save)?',
+          description: `VM ${name} akan dihentikan lalu state-nya disimpan ke disk (Save-VM). Setelah disimpan VM tidak berjalan; gunakan Start untuk melanjutkannya kembali.`,
+          confirmLabel: 'Simpan State',
+          danger: false,
         };
       default:
         return {
@@ -99,25 +128,50 @@ function CreateVmDialog({ state }) {
 
   const sw = state.switches;
   const switchOptions = [
-    { value: '', label: '— Tanpa koneksi jaringan —' },
+    { value: '', label: 'Tanpa koneksi jaringan' },
     ...(sw.list || []).map((s) => ({
       value: s.name,
       label: `${s.name}${s.switchType ? ` (${s.switchType})` : ''}`,
     })),
   ];
 
+  function clampRangeForMemory(mem) {
+    if (!Number.isFinite(mem) || mem < MEMORY_MIN_MB) return;
+    setMemoryMinMB((prev) => {
+      const value = Number(prev);
+      return Number.isFinite(value) && value >= MEMORY_MIN_MB && value <= mem
+        ? prev
+        : Math.max(MEMORY_MIN_MB, Math.min(mem, MEMORY_MAX_MB));
+    });
+    setMemoryMaxMB((prev) => {
+      const value = Number(prev);
+      return Number.isFinite(value) && value >= mem && value <= MEMORY_MAX_MB
+        ? prev
+        : Math.min(MEMORY_MAX_MB, Math.max(mem, MEMORY_MIN_MB));
+    });
+  }
+
+  function handleMemoryMBChange(value) {
+    setMemoryMB(value);
+    if (dynamicMemory) clampRangeForMemory(Number(value));
+  }
+
   function handleDynamicChange(checked) {
     setDynamicMemory(checked);
     if (checked) {
       const mem = Number(memoryMB) || 4096;
       if (!memoryMinMB || Number(memoryMinMB) > mem) {
-        setMemoryMinMB(Math.max(32, Math.floor(mem / 2)));
+        setMemoryMinMB(Math.max(MEMORY_MIN_MB, Math.floor(mem / 2)));
       }
       if (memoryMaxMB == null || Number(memoryMaxMB) < mem) {
-        setMemoryMaxMB(Math.max(mem * 2, 1024));
+        setMemoryMaxMB(Math.min(MEMORY_MAX_MB, Math.max(mem * 2, 1024)));
       }
     }
   }
+
+  const dynamicError = dynamicMemory
+    ? validateDynamicMemory(memoryMB, memoryMinMB, memoryMaxMB)
+    : '';
 
   function handleSubmit(e) {
     e?.preventDefault();
@@ -128,11 +182,33 @@ function CreateVmDialog({ state }) {
       nameRef.current?.focus();
       return;
     }
+    const startupMB = Number(memoryMB);
+    if (
+      !Number.isFinite(startupMB) ||
+      startupMB < MEMORY_MIN_MB ||
+      startupMB > MEMORY_MAX_MB
+    ) {
+      store.setModalError(
+        `Memori startup tidak valid (minimal ${MEMORY_MIN_MB} MB, maksimal ${MEMORY_MAX_MB} MB).`,
+      );
+      return;
+    }
+    if (!Number.isInteger(startupMB)) {
+      store.setModalError('Memori startup harus berupa angka bulat (MB).');
+      return;
+    }
+    const dynamicMessage = dynamicMemory
+      ? validateDynamicMemory(startupMB, memoryMinMB, memoryMaxMB)
+      : '';
+    if (dynamicMessage) {
+      store.setModalError(dynamicMessage);
+      return;
+    }
     const payload = {
       name,
       generation: Number(generation),
       cpuCount: Number(cpuCount),
-      memoryMB: Number(memoryMB),
+      memoryMB: startupMB,
       diskGB: Number(diskGB),
       dynamicMemory,
       storagePath: storagePath.trim(),
@@ -212,8 +288,9 @@ function CreateVmDialog({ state }) {
                     label="Memori startup (MB)"
                     isRequired
                     value={memoryMB}
-                    onChange={setMemoryMB}
-                    min={32}
+                    onChange={handleMemoryMBChange}
+                    min={MEMORY_MIN_MB}
+                    max={MEMORY_MAX_MB}
                     step={1}
                   />
                   <NumberInput
@@ -234,22 +311,33 @@ function CreateVmDialog({ state }) {
                 />
 
                 {dynamicMemory ? (
-                  <Grid columns={2} gap={3}>
-                    <NumberInput
-                      label="Memori minimum (MB)"
-                      value={memoryMinMB}
-                      onChange={setMemoryMinMB}
-                      min={32}
-                      step={1}
-                    />
-                    <NumberInput
-                      label="Memori maksimum (MB)"
-                      value={memoryMaxMB}
-                      onChange={setMemoryMaxMB}
-                      min={32}
-                      step={1}
-                    />
-                  </Grid>
+                  <VStack gap={2}>
+                    <Grid columns={2} gap={3}>
+                      <NumberInput
+                        label="Memori minimum (MB)"
+                        value={memoryMinMB}
+                        onChange={setMemoryMinMB}
+                        min={MEMORY_MIN_MB}
+                        max={MEMORY_MAX_MB}
+                        step={1}
+                      />
+                      <NumberInput
+                        label="Memori maksimum (MB)"
+                        value={memoryMaxMB}
+                        onChange={setMemoryMaxMB}
+                        min={MEMORY_MIN_MB}
+                        max={MEMORY_MAX_MB}
+                        step={1}
+                      />
+                    </Grid>
+                    {dynamicError ? (
+                      <Banner
+                        status="error"
+                        title="Memori dinamis tidak valid"
+                        description={dynamicError}
+                      />
+                    ) : null}
+                  </VStack>
                 ) : null}
 
                 <TextInput
@@ -464,7 +552,7 @@ function DeleteVmDialog({ state, modal }) {
   );
 }
 
-export default function Modals({ state }) {
+function ModalsContent({ state }) {
   const modal = state.modal;
   if (!modal) return null;
 
@@ -476,6 +564,7 @@ export default function Modals({ state }) {
 
   const info = confirmInfoFor(modal);
   if (!info) return null;
+  const description = modal.error ? `${info.description} Gagal: ${modal.error}` : info.description;
 
   return (
     <AlertDialog
@@ -484,7 +573,7 @@ export default function Modals({ state }) {
         if (!open) store.closeModal();
       }}
       title={info.title}
-      description={info.description}
+      description={description}
       actionLabel={info.confirmLabel}
       actionVariant={info.danger ? 'destructive' : 'primary'}
       isActionLoading={state.modalBusy}
@@ -492,4 +581,15 @@ export default function Modals({ state }) {
       onAction={() => store.confirmModal()}
     />
   );
+}
+
+export default function Modals() {
+  const modal = useStoreSelector(selectModal);
+  if (!modal) return null;
+  return <ModalsOpen />;
+}
+
+function ModalsOpen() {
+  const state = useStoreState();
+  return <ModalsContent state={state} />;
 }

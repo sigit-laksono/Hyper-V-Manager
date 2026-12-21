@@ -47,22 +47,6 @@ body {
   text-align: center;
 }
 
-.brand-mark {
-  flex: none;
-  width: 2.5rem;
-  height: 2.5rem;
-  border-radius: var(--radius-element);
-  border: var(--border-width) solid var(--color-border-blue);
-  background: var(--color-background-blue);
-  color: var(--color-text-blue);
-}
-
-.brand-mark.big {
-  width: 3rem;
-  height: 3rem;
-  border-radius: var(--radius-container);
-}
-
 /* ---------- kerangka aplikasi -------------------------------------------- */
 
 .app-shell {
@@ -73,8 +57,7 @@ body {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: color-mix(in srgb, var(--color-background-surface) 94%, transparent);
-  backdrop-filter: blur(var(--spacing-3));
+  background: var(--color-background-surface);
   border-bottom: var(--border-width) solid var(--color-border);
 }
 
@@ -86,6 +69,7 @@ body {
 }
 
 .brand-title {
+  margin: 0;
   font-size: var(--font-size-base);
   line-height: 1.25;
 }
@@ -121,9 +105,28 @@ body {
   padding: var(--spacing-5);
 }
 
-/* ---------- tile berwarna ------------------------------------------------ */
+.app-footer {
+  width: 100%;
+  max-width: 1680px;
+  margin-inline: auto;
+  padding: var(--spacing-4) var(--spacing-5) var(--spacing-5);
+}
 
-.tone-tile {
+.lazy-fallback {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.error-stack {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  text-align: left;
+}
+
+/* ---------- tile berwarna ------------------------------------------------ */.tone-tile {
   flex: none;
   width: 2.5rem;
   height: 2.5rem;
@@ -149,28 +152,10 @@ body {
   border-color: var(--color-border-yellow);
 }
 
-.tone-cyan {
-  color: var(--color-text-cyan);
-  background: var(--color-background-cyan);
-  border-color: var(--color-border-cyan);
-}
-
 .tone-gray {
   color: var(--color-text-secondary);
   background: var(--color-background-muted);
   border-color: var(--color-border-emphasized);
-}
-
-.tone-red {
-  color: var(--color-text-red);
-  background: var(--color-background-red);
-  border-color: var(--color-border-red);
-}
-
-.tone-purple {
-  color: var(--color-text-purple);
-  background: var(--color-background-purple);
-  border-color: var(--color-border-purple);
 }
 
 .icon-green {
@@ -181,20 +166,8 @@ body {
   color: var(--color-icon-yellow);
 }
 
-.icon-blue {
-  color: var(--color-icon-blue);
-}
-
-.icon-cyan {
-  color: var(--color-icon-cyan);
-}
-
 .icon-red {
   color: var(--color-icon-red);
-}
-
-.icon-purple {
-  color: var(--color-icon-purple);
 }
 
 .text-error {
@@ -207,17 +180,13 @@ body {
   width: 100%;
 }
 
-.stat-card {
-  height: 100%;
-}
-
-.stat-body {
+.stat {
+  flex: 1 1 12rem;
   min-width: 0;
-  flex: 1;
 }
 
 .stat-value {
-  font-size: var(--font-size-2xl);
+  font-size: var(--font-size-xl);
   font-weight: var(--font-weight-bold);
   line-height: 1.15;
   font-variant-numeric: tabular-nums;
@@ -275,10 +244,19 @@ body {
   min-width: 12rem;
 }
 
+.toolbar-filters {
+  flex: 1 1 14rem;
+  min-width: 0;
+  max-width: 32rem;
+}
+
 /* ---------- kartu VM ----------------------------------------------------- */
 
 .vm-card {
   height: 100%;
+  /* Lewati paint/layout kartu di luar viewport untuk daftar VM besar. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
 }
 
 .vm-card.is-busy {
@@ -286,15 +264,8 @@ body {
 }
 
 .vm-ident {
-  cursor: pointer;
   flex: 1;
   min-width: 0;
-  border-radius: var(--radius-element);
-}
-
-.vm-ident:focus-visible {
-  outline: var(--focus-outline-width) solid var(--focus-outline-color, var(--color-accent));
-  outline-offset: var(--spacing-0-5);
 }
 
 .vm-title-wrap {
@@ -351,21 +322,13 @@ body {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}
+
 /* ---------- panel aktivitas ---------------------------------------------- */
-
-.live-tag {
-  padding: var(--spacing-0-5) var(--spacing-2);
-  border-radius: var(--radius-full);
-  border: var(--border-width) solid var(--color-border-green);
-  background: var(--color-background-green);
-  color: var(--color-text-green);
-}
-
-.live-text {
-  font-size: var(--font-size-2xs);
-  font-weight: var(--font-weight-bold);
-  letter-spacing: 0.06em;
-}
 
 .activity-empty {
   padding: var(--spacing-4) var(--spacing-2);
@@ -444,9 +407,9 @@ body {
   width: 1.75rem;
   height: 1.75rem;
   border-radius: var(--radius-element);
-  border: var(--border-width) solid var(--color-border-purple);
-  background: var(--color-background-purple);
-  color: var(--color-text-purple);
+  border: var(--border-width) solid var(--color-border);
+  background: var(--color-background-muted);
+  color: var(--color-text-secondary);
 }
 
 .cp-main,
@@ -484,14 +447,15 @@ body {
 
 .toast-msg {
   font-size: var(--font-size-sm);
-  opacity: 0.85;
+  color: var(--color-text-secondary);
 }
 
 /* ---------- layar sempit ------------------------------------------------- */
 
 @media (max-width: 44rem) {
   .topbar-inner,
-  .main {
+  .main,
+  .app-footer {
     padding-inline: var(--spacing-3);
   }
 
@@ -501,5 +465,19 @@ body {
 
   .user-info {
     display: none;
+  }
+
+  /* Touch target minimal 44px (R-03) untuk semua kontrol yang tampil di ponsel. */
+  button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .astryx-text-input {
+    min-height: 44px;
+  }
+
+  input:not([type='checkbox']):not([type='radio']):not([type='hidden']) {
+    min-height: 44px;
   }
 }

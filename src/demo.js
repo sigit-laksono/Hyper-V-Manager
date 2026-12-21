@@ -5,6 +5,10 @@ const GB = 1024 ** 3;
 const MB = 1024 ** 2;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function demoError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
 function pad(n) {
   return String(n).padStart(2, '0');
 }
@@ -187,7 +191,7 @@ export class DemoService {
   _find(name) {
     const key = String(name || '').toLowerCase();
     const vm = this.vms.find((v) => v.name.toLowerCase() === key);
-    if (!vm) throw new Error(`VM '${name}' tidak ditemukan.`);
+    if (!vm) throw demoError('NOT_FOUND', `VM '${name}' tidak ditemukan.`);
     return vm;
   }
 
@@ -257,9 +261,9 @@ export class DemoService {
     return {
       allowed,
       check: () => {
-        if (!allowed[action]) throw new Error(`Aksi '${action}' tidak dikenal.`);
+        if (!allowed[action]) throw demoError('INVALID_INPUT', `Aksi '${action}' tidak dikenal.`);
         if (!allowed[action].includes(state)) {
-          throw new Error(`VM '${vm.name}' tidak dapat diproses dengan aksi '${action}' saat berstatus ${state}.`);
+          throw demoError('CONFLICT', `VM '${vm.name}' tidak dapat diproses dengan aksi '${action}' saat berstatus ${state}.`);
         }
       },
     };
@@ -367,14 +371,14 @@ export class DemoService {
         vm.bootAt = null;
         return { message: `State VM '${vm.name}' disimpan.` };
       default:
-        throw new Error(`Aksi '${action}' tidak dikenal.`);
+        throw demoError('INVALID_INPUT', `Aksi '${action}' tidak dikenal.`);
     }
   }
 
   async gracefulRestart(vmName) {
     const vm = this._find(vmName);
     if (vm.state !== 'Running') {
-      throw new Error(`VM '${vm.name}' tidak sedang berjalan (status: ${vm.state}).`);
+      throw demoError('CONFLICT', `VM '${vm.name}' tidak sedang berjalan (status: ${vm.state}).`);
     }
     await sleep(700);
     vm.state = 'Off';
@@ -390,7 +394,7 @@ export class DemoService {
     if (op === 'create') {
       await sleep(800);
       let cpName = typeof name === 'string' ? name.trim() : '';
-      if (cpName.length > 100) throw new Error('Nama checkpoint maksimal 100 karakter.');
+      if (cpName.length > 100) throw demoError('INVALID_INPUT', 'Nama checkpoint maksimal 100 karakter.');
       if (!cpName) cpName = autoCheckpointName();
       vm.checkpoints.unshift({
         id: crypto.randomUUID(),
@@ -402,7 +406,7 @@ export class DemoService {
       return { message: `Checkpoint '${cpName}' dibuat untuk VM '${vm.name}'.`, checkpointName: cpName };
     }
     const cp = vm.checkpoints.find((c) => c.id === String(id || ''));
-    if (!cp) throw new Error('Checkpoint tidak ditemukan (mungkin sudah dihapus oleh pengguna lain).');
+    if (!cp) throw demoError('NOT_FOUND', 'Checkpoint tidak ditemukan (mungkin sudah dihapus oleh pengguna lain).');
     if (op === 'apply') {
       await sleep(1100);
       vm.bootAt = vm.state === 'Running' ? Date.now() : vm.bootAt;
@@ -413,18 +417,18 @@ export class DemoService {
       vm.checkpoints = vm.checkpoints.filter((c) => c !== cp);
       return { message: `Checkpoint '${cp.name}' dihapus dari VM '${vm.name}'.` };
     }
-    throw new Error(`Operasi checkpoint '${op}' tidak dikenal.`);
+    throw demoError('INVALID_INPUT', `Operasi checkpoint '${op}' tidak dikenal.`);
   }
 
   async createVm(spec) {
     const name = String(spec?.name || '').trim();
-    if (!name) throw new Error('Nama VM wajib diisi.');
+    if (!name) throw demoError('INVALID_INPUT', 'Nama VM wajib diisi.');
     if (this.vms.some((v) => v.name.toLowerCase() === name.toLowerCase())) {
-      throw new Error(`VM dengan nama '${name}' sudah ada.`);
+      throw demoError('CONFLICT', `VM dengan nama '${name}' sudah ada.`);
     }
     const sw = String(spec?.switchName || '').trim();
     if (sw && !this.switchList.some((s) => s.name === sw)) {
-      throw new Error(`Virtual switch '${sw}' tidak ditemukan.`);
+      throw demoError('NOT_FOUND', `Virtual switch '${sw}' tidak ditemukan.`);
     }
     await sleep(1200);
     const bootNow = Boolean(spec.startAfterCreate);
@@ -462,7 +466,7 @@ export class DemoService {
   async deleteVm(vmName, deleteVhds = false) {
     const vm = this._find(vmName);
     if (vm.state !== 'Off') {
-      throw new Error(`VM '${vm.name}' harus dalam keadaan Off sebelum dihapus (status: ${vm.state}).`);
+      throw demoError('CONFLICT', `VM '${vm.name}' harus dalam keadaan Off sebelum dihapus (status: ${vm.state}).`);
     }
     await sleep(900);
     this.vms = this.vms.filter((v) => v !== vm);

@@ -1,9 +1,11 @@
+import { memo, useEffect, useMemo, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -18,15 +20,41 @@ import { bucketOf, FILTERS } from '../constants.js';
 import { fmtTime } from '../format.js';
 import { store } from '../store.js';
 import { VmCard } from './VmCard.jsx';
+import { shallowEqual, useStoreSelector } from './useStoreState.js';
 
-export function VmToolbar({ state }) {
-  const vms = state.state.vms || [];
-  const counts = { all: vms.length, running: 0, paused: 0, saved: 0, off: 0 };
-  for (const vm of vms) {
-    const b = bucketOf(vm.state);
-    if (b in counts) counts[b]++;
-  }
-  const isAdmin = state.me?.role === 'admin';
+const FILTER_OPTIONS = FILTERS.map((f) => ({ value: f.key, label: f.label }));
+
+function useIsNarrow() {
+  const query = '(max-width: 30rem)';
+  const [narrow, setNarrow] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const onChange = (e) => setNarrow(e.matches);
+    setNarrow(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  return narrow;
+}
+
+const selectVmToolbar = (state) => ({
+  query: state.query,
+  filter: state.filter,
+  role: state.me?.role || '',
+});
+
+const selectUpdatedAt = (state) => state.state.updatedAt;
+
+function LastUpdated() {
+  const updatedAt = useStoreSelector(selectUpdatedAt);
+  if (!updatedAt) return null;
+  return <Text type="supporting">Diperbarui {fmtTime(updatedAt)}</Text>;
+}
+
+export const VmToolbar = memo(function VmToolbar() {
+  const { query, filter, role } = useStoreSelector(selectVmToolbar, shallowEqual);
+  const isAdmin = role === 'admin';
+  const isNarrow = useIsNarrow();
 
   return (
     <HStack className="toolbar" gap={3} hAlign="between" vAlign="center" wrap="wrap">
@@ -37,7 +65,7 @@ export function VmToolbar({ state }) {
             label="Cari VM"
             isLabelHidden
             placeholder="Cari nama VM…"
-            value={state.query}
+            value={query}
             onChange={(v) => store.setQuery(v)}
             startIcon={<Search size={16} />}
             enterKeyHint="search"
@@ -47,26 +75,36 @@ export function VmToolbar({ state }) {
             width="100%"
           />
         </HStack>
-        <SegmentedControl
-          value={state.filter}
-          onChange={(v) => store.setFilter(v)}
-          label="Filter status VM"
-          size="sm"
-        >
-          {FILTERS.map((f) => (
-            <SegmentedControlItem
-              key={f.key}
-              value={f.key}
-              label={`${f.label} ${counts[f.key] ?? 0}`}
+        {isNarrow ? (
+          <HStack className="toolbar-filters">
+            <Selector
+              label="Filter status VM"
+              isLabelHidden
+              value={filter}
+              onChange={(v) => store.setFilter(v)}
+              options={FILTER_OPTIONS}
+              size="sm"
+              width="100%"
             />
-          ))}
-        </SegmentedControl>
+          </HStack>
+        ) : (
+          <SegmentedControl
+            className="toolbar-filters"
+            value={filter}
+            onChange={(v) => store.setFilter(v)}
+            label="Filter status VM"
+            size="sm"
+            layout="fill"
+          >
+            {FILTERS.map((f) => (
+              <SegmentedControlItem key={f.key} value={f.key} label={f.label} />
+            ))}
+          </SegmentedControl>
+        )}
       </HStack>
 
       <HStack gap={2} vAlign="center" wrap="wrap" className="toolbar-right">
-        {state.state.updatedAt ? (
-          <Text type="supporting">Diperbarui {fmtTime(state.state.updatedAt)}</Text>
-        ) : null}
+        <LastUpdated />
         {isAdmin ? (
           <Button
             label="Buat VM"
@@ -78,7 +116,7 @@ export function VmToolbar({ state }) {
       </HStack>
     </HStack>
   );
-}
+});
 
 function CardSkeleton({ index = 0 }) {
   return (
@@ -106,24 +144,62 @@ function CardSkeleton({ index = 0 }) {
   );
 }
 
-export default function VmGrid({ state }) {
-  const all = [...(state.state.vms || [])].sort((a, b) =>
-    String(a.name).localeCompare(String(b.name)),
+const selectVmGrid = (state) => ({
+  vms: state.state.vms,
+  locks: state.state.locks,
+  pending: state.pending,
+  query: state.query,
+  filter: state.filter,
+  role: state.me?.role || '',
+  username: state.me?.username || '',
+  agentOk: state.state.agentOk,
+  agentError: state.state.agentError,
+  updatedAt: state.state.updatedAt,
+});
+
+export default function VmGrid() {
+  const {
+    vms,
+    locks,
+    pending,
+    query,
+    filter,
+    role,
+    username,
+    agentOk,
+    agentError,
+    updatedAt,
+  } = useStoreSelector(selectVmGrid, shallowEqual);
+  const isAdmin = role === 'admin';
+
+  const all = useMemo(
+    () => [...(vms || [])].sort((a, b) => String(a.name).localeCompare(String(b.name))),
+    [vms],
   );
 
+  const q = query.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (!all.length) return all;
+    return all.filter((vm) => {
+      if (filter !== 'all' && bucketOf(vm.state) !== filter) return false;
+      if (q && !String(vm.name).toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [all, filter, q]);
+
   if (!all.length) {
-    if (!state.state.agentOk && state.state.agentError) {
+    if (!agentOk && agentError) {
       return (
         <Card padding={6}>
           <EmptyState
             icon={<TriangleAlert size={28} />}
             title="Tidak dapat memuat daftar VM"
-            description={state.state.agentError}
+            description={agentError}
           />
         </Card>
       );
     }
-    if (!state.state.updatedAt) {
+    if (!updatedAt) {
       return (
         <Grid columns={{ minWidth: 290, max: 3 }} gap={3}>
           {[0, 1, 2, 3].map((i) => (
@@ -132,7 +208,6 @@ export default function VmGrid({ state }) {
         </Grid>
       );
     }
-    const isAdmin = state.me?.role === 'admin';
     return (
       <Card padding={6}>
         <EmptyState
@@ -158,13 +233,6 @@ export default function VmGrid({ state }) {
     );
   }
 
-  const q = state.query.trim().toLowerCase();
-  const filtered = all.filter((vm) => {
-    if (state.filter !== 'all' && bucketOf(vm.state) !== state.filter) return false;
-    if (q && !String(vm.name).toLowerCase().includes(q)) return false;
-    return true;
-  });
-
   if (!filtered.length) {
     return (
       <Card padding={6}>
@@ -187,9 +255,21 @@ export default function VmGrid({ state }) {
 
   return (
     <Grid columns={{ minWidth: 290, max: 3 }} gap={3} className="vm-grid">
-      {filtered.map((vm) => (
-        <VmCard key={vm.name} vm={vm} state={state} />
-      ))}
+      {filtered.map((vm) => {
+        const key = String(vm.name).toLowerCase();
+        const lock = locks?.[key] || null;
+        const busy = Boolean(lock) || pending.has(key);
+        return (
+          <VmCard
+            key={vm.id || vm.name}
+            vm={vm}
+            lock={lock}
+            busy={busy}
+            isAdmin={isAdmin}
+            username={username}
+          />
+        );
+      })}
     </Grid>
   );
 }

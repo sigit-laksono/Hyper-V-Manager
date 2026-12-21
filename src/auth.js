@@ -9,13 +9,33 @@ export function validateUsername(username) {
   return USERNAME_RE.test(String(username || ''));
 }
 
-export function validatePassword(password) {
-  if (typeof password !== 'string' || password.length < 6) {
-    throw new Error('Password minimal 6 karakter.');
+export const PASSWORD_MIN_LENGTH = 8;
+export const PASSWORD_MAX_LENGTH = 200;
+
+export function validatePassword(password, username = '') {
+  if (typeof password !== 'string' || password.length < PASSWORD_MIN_LENGTH) {
+    throw new Error(`Password minimal ${PASSWORD_MIN_LENGTH} karakter.`);
   }
-  if (password.length > 200) {
-    throw new Error('Password maksimal 200 karakter.');
+  if (password.length > PASSWORD_MAX_LENGTH) {
+    throw new Error(`Password maksimal ${PASSWORD_MAX_LENGTH} karakter.`);
   }
+  if (username && password.toLowerCase() === String(username).toLowerCase()) {
+    throw new Error('Password tidak boleh sama dengan username.');
+  }
+}
+
+/**
+ * Stamp kredensial yang dipakai untuk memvalidasi sesi aktif.
+ * Berubah otomatis saat passwordHash berganti, dan tetap kompatibel dengan
+ * users.json lama yang belum punya field passwordChangedAt (fallback createdAt).
+ */
+export function credentialVersion(user) {
+  if (!user || typeof user !== 'object') return null;
+  const hash = typeof user.passwordHash === 'string' ? user.passwordHash : '';
+  const changedAt = user.passwordChangedAt || user.createdAt || '';
+  if (!hash && !changedAt) return null;
+  const digest = crypto.createHash('sha256').update(hash).digest('hex').slice(0, 16);
+  return `${changedAt}:${digest}`;
 }
 
 export function hashPassword(password) {
@@ -85,10 +105,11 @@ export class UserStore {
           role: ROLES.includes(u.role) ? u.role : 'viewer',
           passwordHash: u.passwordHash,
           createdAt: u.createdAt || new Date().toISOString(),
+          passwordChangedAt: u.passwordChangedAt || u.createdAt || null,
         }));
       this.mtimeMs = stat.mtimeMs;
     } catch (err) {
-      throw new Error(`Gagal membaca data pengguna (${this.file}): ${err.message}`);
+      throw new Error(`Gagal membaca data pengguna (${this.file}): ${err.message}`, { cause: err });
     }
   }
 
@@ -123,12 +144,14 @@ export class UserStore {
     }
     if (!ROLES.includes(role)) throw new Error(`Peran harus salah satu dari: ${ROLES.join(', ')}.`);
     if (this.find(name)) throw new Error(`Pengguna '${name}' sudah ada.`);
-    validatePassword(password);
+    validatePassword(password, name);
+    const now = new Date().toISOString();
     const user = {
       username: name,
       role,
       passwordHash: hashPassword(password),
-      createdAt: new Date().toISOString(),
+      createdAt: now,
+      passwordChangedAt: now,
     };
     this.users.push(user);
     this.save();
@@ -138,8 +161,9 @@ export class UserStore {
   setPassword(username, password) {
     const user = this.find(username);
     if (!user) throw new Error(`Pengguna '${username}' tidak ditemukan.`);
-    validatePassword(password);
+    validatePassword(password, user.username);
     user.passwordHash = hashPassword(password);
+    user.passwordChangedAt = new Date().toISOString();
     this.save();
   }
 
@@ -183,6 +207,7 @@ export class SessionStore {
       token,
       username: user.username,
       role: user.role,
+      authStamp: credentialVersion(user),
       createdAt: now,
       expiresAt: now + this.ttlMs,
     };

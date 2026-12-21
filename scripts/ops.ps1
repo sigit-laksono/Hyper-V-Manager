@@ -2,7 +2,7 @@
 # HyperV Web Manager - one-shot operations that may take a while or need atomic handling.
 # Invoked as: powershell.exe -File ops.ps1 -PayloadBase64 <base64(json)>
 # JSON payload: { "op": "...", ...fields }
-# Output: single-line JSON { "ok": true, "data": {...} } or { "ok": false, "error": "..." }
+# Output: single-line JSON { "ok": true, "data": {...} } or { "ok": false, "code": "...", "error": "..." }
 
 param(
   [Parameter(Mandatory = $true)]
@@ -16,28 +16,110 @@ $VerbosePreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
+# Batas validasi mengikuti src/limits.js.
+$Limits = @{
+  VmNameMax        = 100
+  CheckpointNameMax = 100
+  CheckpointIdMax  = 80
+  CpuMin           = 1
+  CpuMax           = 240
+  MemoryMinMB      = 32
+  MemoryMaxMB      = 4194304
+  DiskMinGB        = 1
+  DiskMaxGB        = 65536
+  StoragePathMax   = 500
+  SwitchNameMax    = 100
+  IsoPathMax       = 500
+}
+
+function New-OpsError {
+  param(
+    [Parameter(Mandatory = $true)][string]$Code,
+    [Parameter(Mandatory = $true)][string]$Message
+  )
+  $exception = New-Object System.Exception -ArgumentList $Message
+  $exception.Data['OpsCode'] = $Code
+  return $exception
+}
+
+function Get-OpsErrorCode {
+  param(
+    $ErrorRecord,
+    [string]$Default = 'INTERNAL'
+  )
+  $exception = $null
+  if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) {
+    $exception = $ErrorRecord.Exception
+  } elseif ($ErrorRecord -is [System.Exception]) {
+    $exception = $ErrorRecord
+  }
+  while ($null -ne $exception) {
+    try {
+      if ($null -ne $exception.Data) {
+        $raw = $exception.Data['OpsCode']
+        if (-not [string]::IsNullOrWhiteSpace([string]$raw)) { return [string]$raw }
+      }
+    } catch {}
+    $exception = $exception.InnerException
+  }
+  $message = ''
+  try {
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) {
+      $message = [string]$ErrorRecord.Exception.Message
+    } elseif ($ErrorRecord -is [System.Exception]) {
+      $message = [string]$ErrorRecord.Message
+    } else {
+      $message = [string]$ErrorRecord
+    }
+  } catch {}
+  if ([string]::IsNullOrWhiteSpace($message)) { return $Default }
+  if ($message -match '(?i)required permission|access is denied|akses ditolak|0x80070005|unauthorized|not authorized|permission denied') { return 'PERMISSION' }
+  if ($message -match '(?i)timeout|timed out|waktu habis|took too long|exceeded') { return 'TIMEOUT' }
+  if ($message -match '(?i)already exists|sudah ada|is in use|being used|sedang digunakan|invalid state|cannot be performed|tidak dapat dilakukan|must be in|harus dalam keadaan|not in a state') { return 'CONFLICT' }
+  if ($message -match '(?i)not found|tidak ditemukan|cannot find|does not exist|no such|0x80070002') { return 'NOT_FOUND' }
+  return $Default
+}
+
 function Find-Vm([string]$Name) {
-  if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Nama VM wajib diisi.' }
+  if ([string]::IsNullOrWhiteSpace($Name)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM wajib diisi.')
+  }
   $all = @(Get-VM -ErrorAction Stop)
   $match = $all | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
   if (-not $match) {
     $match = $all | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1
   }
-  if (-not $match) { throw "VM '$Name' tidak ditemukan." }
+  if (-not $match) {
+    throw (New-OpsError -Code 'NOT_FOUND' -Message "VM '$Name' tidak ditemukan.")
+  }
   return $match
 }
 
 function Get-VmSnapshotById($vm, [string]$Id) {
-  if ([string]::IsNullOrWhiteSpace($Id)) { throw 'ID checkpoint wajib diisi.' }
+  if ([string]::IsNullOrWhiteSpace($Id)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'ID checkpoint wajib diisi.')
+  }
+  if ($Id.Length -gt $Limits.CheckpointIdMax) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "ID checkpoint tidak valid.")
+  }
   $snap = Get-VMSnapshot -VM $vm -ErrorAction Stop | Where-Object { $_.Id.ToString() -eq $Id } | Select-Object -First 1
-  if (-not $snap) { throw 'Checkpoint tidak ditemukan (mungkin sudah dihapus oleh pengguna lain).' }
+  if (-not $snap) {
+    throw (New-OpsError -Code 'NOT_FOUND' -Message 'Checkpoint tidak ditemukan (mungkin sudah dihapus oleh pengguna lain).')
+  }
   return $snap
 }
 
 $result = $null
 try {
-  $json = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($PayloadBase64))
-  $p = $json | ConvertFrom-Json
+  try {
+    $json = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($PayloadBase64))
+    $p = $json | ConvertFrom-Json
+  } catch {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Payload tidak valid: $($_.Exception.Message)")
+  }
+  if ($null -eq $p) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Payload tidak boleh kosong.')
+  }
   Import-Module Hyper-V -ErrorAction Stop
 
   $op = [string]$p.op
@@ -47,25 +129,31 @@ try {
     'restart' {
       $vm = Find-Vm -Name ([string]$p.vmName)
       $state = $vm.State.ToString()
-      if ($state -ne 'Running') { throw "VM '$($vm.Name)' tidak sedang berjalan (status: $state)." }
+      if ($state -ne 'Running') {
+        throw (New-OpsError -Code 'CONFLICT' -Message "VM '$($vm.Name)' tidak sedang berjalan (status: $state).")
+      }
       $timeoutSec = 120
       if ($p.timeoutSec) { $timeoutSec = [int]$p.timeoutSec }
       if ($timeoutSec -lt 10) { $timeoutSec = 10 }
       if ($timeoutSec -gt 600) { $timeoutSec = 600 }
       $vmId = $vm.Id
       $vmName = $vm.Name
-      Stop-VM -VM $vm -Shutdown -Force -ErrorAction Stop
+      Stop-VM -VM $vm -Force -ErrorAction Stop
       $deadline = (Get-Date).AddSeconds($timeoutSec)
       $current = 'Running'
       while ($true) {
         Start-Sleep -Milliseconds 800
         $fresh = Get-VM -ErrorAction Stop | Where-Object { $_.Id -eq $vmId } | Select-Object -First 1
-        if (-not $fresh) { throw "VM '$vmName' tidak ditemukan lagi saat menunggu shutdown." }
+        if (-not $fresh) {
+          throw (New-OpsError -Code 'NOT_FOUND' -Message "VM '$vmName' tidak ditemukan lagi saat menunggu shutdown.")
+        }
         $current = $fresh.State.ToString()
         if ($current -eq 'Off') { break }
-        if ($current -eq 'Saved') { throw "VM '$vmName' berubah menjadi Saved, bukan Off. Restart dibatalkan." }
+        if ($current -eq 'Saved') {
+          throw (New-OpsError -Code 'CONFLICT' -Message "VM '$vmName' berubah menjadi Saved, bukan Off. Restart dibatalkan.")
+        }
         if ((Get-Date) -ge $deadline) {
-          throw "Timeout: VM '$vmName' belum selesai shutdown dalam $timeoutSec detik (status terakhir: $current)."
+          throw (New-OpsError -Code 'TIMEOUT' -Message "Timeout: VM '$vmName' belum selesai shutdown dalam $timeoutSec detik (status terakhir: $current).")
         }
       }
       Start-VM -VM $fresh -ErrorAction Stop
@@ -77,7 +165,9 @@ try {
       $snapName = [string]$p.name
       if (-not [string]::IsNullOrWhiteSpace($snapName)) {
         $snapName = $snapName.Trim()
-        if ($snapName.Length -gt 100) { throw 'Nama checkpoint maksimal 100 karakter.' }
+        if ($snapName.Length -gt $Limits.CheckpointNameMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama checkpoint maksimal $($Limits.CheckpointNameMax) karakter.")
+        }
         Checkpoint-VM -VM $vm -SnapshotName $snapName -Confirm:$false -ErrorAction Stop
         $data = [ordered]@{ message = "Checkpoint '$snapName' dibuat untuk VM '$($vm.Name)'." }
       } else {
@@ -104,29 +194,38 @@ try {
 
     'create-vm' {
       $spec = $p.spec
-      if (-not $spec) { throw 'Spesifikasi VM tidak boleh kosong.' }
+      if (-not $spec) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Spesifikasi VM tidak boleh kosong.') }
 
       $name = ([string]$spec.name).Trim()
-      if ([string]::IsNullOrWhiteSpace($name)) { throw 'Nama VM wajib diisi.' }
-      if ($name.Length -gt 100) { throw 'Nama VM maksimal 100 karakter.' }
-      if ($name -match '[\\/:*?"<>|]') { throw 'Nama VM mengandung karakter yang tidak diizinkan (\\ / : * ? " < > |).' }
-      if ($name -match '^\s|\s$') { throw 'Nama VM tidak boleh diawali atau diakhiri spasi.' }
+      if ([string]::IsNullOrWhiteSpace($name)) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM wajib diisi.') }
+      if ($name.Length -gt $Limits.VmNameMax) { throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama VM maksimal $($Limits.VmNameMax) karakter.") }
+      if ($name -match '[\\/:*?"<>|]') { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM mengandung karakter yang tidak diizinkan (\\ / : * ? " < > |).') }
+      if ($name -match '^\.+$') { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM tidak boleh hanya berisi titik.') }
+      if ($name -match '^\s|\s$') { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM tidak boleh diawali atau diakhiri spasi.') }
 
       $existing = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ieq $name })
-      if ($existing.Count -gt 0) { throw "VM dengan nama '$name' sudah ada." }
+      if ($existing.Count -gt 0) { throw (New-OpsError -Code 'CONFLICT' -Message "VM dengan nama '$name' sudah ada.") }
 
       $gen = [int]$spec.generation
-      if ($gen -notin @(1, 2)) { throw 'Generasi VM harus 1 atau 2.' }
+      if ($gen -notin @(1, 2)) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Generasi VM harus 1 atau 2.') }
 
       $cpu = [int]$spec.cpuCount
-      if ($cpu -lt 1 -or $cpu -gt 240) { throw 'Jumlah CPU virtual harus antara 1 dan 240.' }
+      if ($cpu -lt $Limits.CpuMin -or $cpu -gt $Limits.CpuMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Jumlah CPU virtual harus antara $($Limits.CpuMin) dan $($Limits.CpuMax).")
+      }
 
       $memMB = [int64]$spec.memoryMB
-      if ($memMB -lt 32) { throw 'Memori startup minimal 32 MB.' }
-      if ($memMB -gt 16777216) { throw 'Memori startup terlalu besar.' }
+      if ($memMB -lt $Limits.MemoryMinMB) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Memori startup minimal $($Limits.MemoryMinMB) MB.")
+      }
+      if ($memMB -gt $Limits.MemoryMaxMB) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Memori startup terlalu besar (maksimal $($Limits.MemoryMaxMB) MB).")
+      }
 
       $diskGB = [int]$spec.diskGB
-      if ($diskGB -lt 1 -or $diskGB -gt 65536) { throw 'Ukuran disk harus antara 1 dan 65536 GB.' }
+      if ($diskGB -lt $Limits.DiskMinGB -or $diskGB -gt $Limits.DiskMaxGB) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Ukuran disk harus antara $($Limits.DiskMinGB) dan $($Limits.DiskMaxGB) GB.")
+      }
 
       $dynamic = [bool]$spec.dynamicMemory
       $minMB = $memMB
@@ -134,31 +233,50 @@ try {
       if ($dynamic) {
         $minMB = [int64]$spec.memoryMinMB
         $maxMB = [int64]$spec.memoryMaxMB
-        if ($minMB -lt 32) { throw 'Memori minimum dinamis minimal 32 MB.' }
-        if ($maxMB -lt $minMB) { throw 'Memori maksimum harus lebih besar atau sama dengan memori minimum.' }
-        if ($memMB -lt $minMB -or $memMB -gt $maxMB) { throw 'Memori startup harus berada di antara memori minimum dan maksimum.' }
+        if ($minMB -lt $Limits.MemoryMinMB) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Memori minimum dinamis minimal $($Limits.MemoryMinMB) MB.")
+        }
+        if ($maxMB -gt $Limits.MemoryMaxMB) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Memori maksimum dinamis maksimal $($Limits.MemoryMaxMB) MB.")
+        }
+        if ($maxMB -lt $minMB) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Memori maksimum harus lebih besar atau sama dengan memori minimum.')
+        }
+        if ($memMB -lt $minMB -or $memMB -gt $maxMB) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Memori startup harus berada di antara memori minimum dan maksimum.')
+        }
       }
 
       $switchName = ([string]$spec.switchName).Trim()
+      if ($switchName.Length -gt $Limits.SwitchNameMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama switch maksimal $($Limits.SwitchNameMax) karakter.")
+      }
+      $sw = $null
       if ($switchName) {
         $sw = Get-VMSwitch -ErrorAction Stop | Where-Object { $_.Name -eq $switchName } | Select-Object -First 1
-        if (-not $sw) { throw "Virtual switch '$switchName' tidak ditemukan." }
+        if (-not $sw) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Virtual switch '$switchName' tidak ditemukan.") }
       }
 
       $isoPath = ([string]$spec.isoPath).Trim()
+      if ($isoPath.Length -gt $Limits.IsoPathMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Lokasi ISO terlalu panjang (maksimal $($Limits.IsoPathMax) karakter).")
+      }
       if ($isoPath -and -not (Test-Path -LiteralPath $isoPath -PathType Leaf)) {
-        throw "File ISO tidak ditemukan di host: $isoPath"
+        throw (New-OpsError -Code 'NOT_FOUND' -Message "File ISO tidak ditemukan di host: $isoPath")
       }
 
       $vmHost = Get-VMHost -ErrorAction Stop
       $dir = ([string]$spec.storagePath).Trim()
+      if ($dir.Length -gt $Limits.StoragePathMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Lokasi penyimpanan terlalu panjang (maksimal $($Limits.StoragePathMax) karakter).")
+      }
       if (-not $dir) { $dir = [string]$vmHost.VirtualHardDiskPath }
       if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
-        throw "Folder penyimpanan VHD tidak ditemukan di host: $dir"
+        throw (New-OpsError -Code 'NOT_FOUND' -Message "Folder penyimpanan VHD tidak ditemukan di host: $dir")
       }
       $vhdFile = Join-Path $dir ($name + '.vhdx')
       if (Test-Path -LiteralPath $vhdFile) {
-        throw "File VHDX sudah ada: $vhdFile"
+        throw (New-OpsError -Code 'CONFLICT' -Message "File VHDX sudah ada: $vhdFile")
       }
 
       $sizeBytes = [uint64]$diskGB * 1GB
@@ -178,7 +296,7 @@ try {
 
         if ($switchName) {
           $adapter = Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | Select-Object -First 1
-          if (-not $adapter) { throw 'VM tidak memiliki adaptor jaringan untuk dihubungkan ke switch.' }
+          if (-not $adapter) { throw (New-OpsError -Code 'CONFLICT' -Message 'VM tidak memiliki adaptor jaringan untuk dihubungkan ke switch.') }
           Connect-VMNetworkAdapter -VMNetworkAdapter $adapter -VMSwitch $sw -ErrorAction Stop
         }
 
@@ -195,6 +313,7 @@ try {
         }
       } catch {
         $original = $_.Exception.Message
+        $failureCode = Get-OpsErrorCode -ErrorRecord $_ -Default 'INTERNAL'
         try {
           $leftover = Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $name } | Select-Object -First 1
           if ($leftover) {
@@ -207,7 +326,7 @@ try {
         try {
           if (Test-Path -LiteralPath $vhdFile) { Remove-Item -LiteralPath $vhdFile -Force -ErrorAction SilentlyContinue }
         } catch {}
-        throw "Gagal membuat VM: $original"
+        throw (New-OpsError -Code $failureCode -Message "Gagal membuat VM: $original")
       }
 
       $data = [ordered]@{
@@ -221,7 +340,7 @@ try {
       $vm = Find-Vm -Name ([string]$p.vmName)
       $state = $vm.State.ToString()
       if ($state -ne 'Off') {
-        throw "VM '$($vm.Name)' harus dalam keadaan Off sebelum dihapus (status: $state)."
+        throw (New-OpsError -Code 'CONFLICT' -Message "VM '$($vm.Name)' harus dalam keadaan Off sebelum dihapus (status: $state).")
       }
       $vmName = $vm.Name
       $files = [System.Collections.Generic.List[string]]::new()
@@ -270,7 +389,7 @@ try {
     }
 
     default {
-      throw "Operasi '$op' tidak dikenal."
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message "Operasi '$op' tidak dikenal.")
     }
   }
 
@@ -278,7 +397,8 @@ try {
 } catch {
   $message = $_.Exception.Message
   if ([string]::IsNullOrWhiteSpace($message)) { $message = 'Terjadi kesalahan tidak diketahui.' }
-  $result = [ordered]@{ ok = $false; error = $message }
+  $code = Get-OpsErrorCode -ErrorRecord $_ -Default 'INTERNAL'
+  $result = [ordered]@{ ok = $false; code = $code; error = $message }
 }
 
 $result | ConvertTo-Json -Depth 10 -Compress

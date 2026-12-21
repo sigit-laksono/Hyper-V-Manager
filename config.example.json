@@ -4,5 +4,8 @@
   "pollIntervalMs": 3000,
   "sessionTtlHours": 12,
   "cookieSecure": false,
-  "trustProxy": false
+  "trustProxy": false,
+  "trustedProxies": [],
+  "auditMaxBytes": 5242880,
+  "auditMaxFiles": 3
 }

@@ -1,5 +1,12 @@
 import { createElement } from 'react';
-import { api, configureApi } from './api.js';
+import {
+  api,
+  configureApi,
+  VM_ACTION_TIMEOUT_MS,
+  VM_LONG_OPERATION_TIMEOUT_MS,
+} from './api.js';
+import { actionLabel, CONFIRM_ACTIONS } from './constants.js';
+import { deepEqual, reconcileLocks, reconcileVmList } from './reconcile.js';
 
 const emptyState = () => ({
   host: null,
@@ -42,14 +49,18 @@ const initialState = () => ({
 class AppStore {
   constructor() {
     this.state = initialState();
+    this.version = 0;
     this.listeners = new Set();
     this.es = null;
     this.retryTimer = null;
+    this.retryAttempt = 0;
     this.detailSeq = 0;
     this.showToast = null;
   }
 
   getState = () => this.state;
+
+  getVersion = () => this.version;
 
   subscribe = (fn) => {
     this.listeners.add(fn);
@@ -59,6 +70,7 @@ class AppStore {
   set(patch) {
     const next = typeof patch === 'function' ? patch(this.state) : patch;
     this.state = { ...this.state, ...next };
+    this.version += 1;
     for (const fn of [...this.listeners]) fn();
   }
 
@@ -69,7 +81,7 @@ class AppStore {
   // ---- toast ---------------------------------------------------------------
   toast(type, title, msg = '') {
     if (!this.showToast) {
-      console.log(`[toast:${type}] ${title}${msg ? ` — ${msg}` : ''}`);
+      console.log(`[toast:${type}] ${title}${msg ? ` - ${msg}` : ''}`);
       return;
     }
     const body = createElement(
@@ -234,6 +246,7 @@ class AppStore {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    this.retryAttempt = 0;
     this.set({ conn: 'connecting' });
   }
 
@@ -253,7 +266,10 @@ class AppStore {
     const es = new EventSource('/api/events');
     this.es = es;
     es.onopen = () => {
-      if (this.es === es) this.set({ conn: 'online' });
+      if (this.es === es) {
+        this.retryAttempt = 0;
+        this.set({ conn: 'online' });
+      }
     };
     es.onerror = () => {
       if (this.es !== es) return;
@@ -282,6 +298,10 @@ class AppStore {
 
   scheduleReconnect() {
     if (!this.state.me || this.retryTimer) return;
+    const base = Math.min(30000, 1000 * 2 ** Math.min(this.retryAttempt, 5));
+    const jitter = Math.floor(Math.random() * Math.min(1000, base * 0.25));
+    const delay = base + jitter;
+    this.retryAttempt += 1;
     this.retryTimer = setTimeout(async () => {
       this.retryTimer = null;
       if (!this.state.me) return;
@@ -295,15 +315,20 @@ class AppStore {
         if (err.status === 401) return;
         this.scheduleReconnect();
       }
-    }, 3000);
+    }, delay);
   }
 
   applyState(st) {
     if (!st || typeof st !== 'object') return;
+    const prevState = this.state.state || emptyState();
+    const host = st.host ?? null;
+    const incomingLocks = st.locks && typeof st.locks === 'object' && !Array.isArray(st.locks) ? st.locks : {};
+    // Pertahankan referensi objek yang isinya sama supaya memo/selector tidak
+    // menganggapnya berubah saat hanya sebagian kecil snapshot yang berubah.
     const nextState = {
-      host: st.host ?? null,
-      vms: Array.isArray(st.vms) ? st.vms : [],
-      locks: st.locks && typeof st.locks === 'object' && !Array.isArray(st.locks) ? st.locks : {},
+      host: deepEqual(prevState.host, host) ? prevState.host : host,
+      vms: reconcileVmList(prevState.vms, Array.isArray(st.vms) ? st.vms : []),
+      locks: reconcileLocks(prevState.locks, incomingLocks),
       updatedAt: st.updatedAt ?? null,
       demo: Boolean(st.demo),
       agentOk: Boolean(st.agentOk),
@@ -315,13 +340,13 @@ class AppStore {
 
   applyPresence(p) {
     if (!p || typeof p !== 'object') return;
-    this.set({
-      presence: {
-        online: Number(p.online) || 0,
-        connections: Number(p.connections) || 0,
-        users: Array.isArray(p.users) ? p.users : [],
-      },
-    });
+    const nextPresence = {
+      online: Number(p.online) || 0,
+      connections: Number(p.connections) || 0,
+      users: Array.isArray(p.users) ? p.users : [],
+    };
+    if (deepEqual(this.state.presence, nextPresence)) return;
+    this.set({ presence: nextPresence });
   }
 
   addActivity(entry) {
@@ -516,12 +541,19 @@ class AppStore {
     if (this.state.pending.has(key)) return null;
     this.addPending(key);
     try {
-      const res = await api('POST', `/api/vms/${encodeURIComponent(vmName)}/actions`, { action: act });
+      const res = await api(
+        'POST',
+        `/api/vms/${encodeURIComponent(vmName)}/actions`,
+        { action: act },
+        { timeoutMs: VM_ACTION_TIMEOUT_MS },
+      );
       const label = actionLabel(act);
       this.toast('success', `${label} berhasil`, res?.message || `Aksi ${label} pada ${vmName} selesai.`);
       return res;
     } catch (err) {
-      if (notifyError && err.status !== 401) this.toast('error', 'Aksi gagal', err.message || 'Permintaan gagal.');
+      if (notifyError && err.status !== 401) {
+        this.toast('error', err.indeterminate ? 'Status tidak pasti' : 'Aksi gagal', err.message || 'Permintaan gagal.');
+      }
       throw err;
     } finally {
       this.removePending(key);
@@ -537,20 +569,39 @@ class AppStore {
       let res;
       let title;
       if (kind === 'create') {
-        res = await api('POST', `/api/vms/${encodeURIComponent(vmName)}/checkpoints`, { name: cpName || '' });
+        res = await api(
+          'POST',
+          `/api/vms/${encodeURIComponent(vmName)}/checkpoints`,
+          { name: cpName || '' },
+          { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
+        );
         title = 'Checkpoint dibuat';
       } else if (kind === 'apply') {
-        res = await api('POST', `/api/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}/restore`, {});
+        res = await api(
+          'POST',
+          `/api/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}/restore`,
+          {},
+          { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
+        );
         title = 'Checkpoint diterapkan';
       } else {
-        res = await api('DELETE', `/api/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}`, {});
+        res = await api(
+          'DELETE',
+          `/api/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}`,
+          {},
+          { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
+        );
         title = 'Checkpoint dihapus';
       }
       this.toast('success', title, res?.message || '');
       return res;
     } catch (err) {
       if (notifyError && err.status !== 401) {
-        this.toast('error', 'Operasi checkpoint gagal', err.message || 'Permintaan gagal.');
+        this.toast(
+          'error',
+          err.indeterminate ? 'Status tidak pasti' : 'Operasi checkpoint gagal',
+          err.message || 'Permintaan gagal.',
+        );
       }
       throw err;
     } finally {
@@ -564,12 +615,19 @@ class AppStore {
     if (this.state.pending.has(key)) return null;
     this.addPending(key);
     try {
-      const res = await api('DELETE', `/api/vms/${encodeURIComponent(vmName)}`, { deleteVhds: Boolean(deleteVhds) });
+      const res = await api(
+        'DELETE',
+        `/api/vms/${encodeURIComponent(vmName)}`,
+        { deleteVhds: Boolean(deleteVhds) },
+        { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
+      );
       this.toast('success', 'VM dihapus', res?.message || `VM '${vmName}' dihapus.`);
       if (this.state.drawerVm && String(this.state.drawerVm).toLowerCase() === key) this.closeDrawer();
       return res;
     } catch (err) {
-      if (notifyError && err.status !== 401) this.toast('error', 'Gagal menghapus VM', err.message || 'Permintaan gagal.');
+      if (notifyError && err.status !== 401) {
+        this.toast('error', err.indeterminate ? 'Status tidak pasti' : 'Gagal menghapus VM', err.message || 'Permintaan gagal.');
+      }
       throw err;
     } finally {
       this.removePending(key);
@@ -579,7 +637,7 @@ class AppStore {
   // ---- dialog konfirmasi & aksi --------------------------------------------
   askAction(act, vmName) {
     if (this.state.me?.role !== 'admin') return;
-    if (['shutdown', 'turnoff', 'restart', 'reset'].includes(act)) {
+    if (CONFIRM_ACTIONS.includes(act)) {
       this.openConfirm({ kind: 'action', action: act, vmName });
     } else {
       this.runVmAction(vmName, act).catch(() => {});
@@ -627,7 +685,9 @@ class AppStore {
       const message = err?.message || 'Permintaan gagal.';
       const current = this.state.modal;
       if (!current) return;
-      if (current.kind !== 'deleteVm') this.toast('error', 'Aksi gagal', message);
+      if (current.kind !== 'deleteVm') {
+        this.toast('error', err?.indeterminate ? 'Status tidak pasti' : 'Aksi gagal', message);
+      }
       this.set({
         modalBusy: false,
         modal: { ...current, error: message },
@@ -641,7 +701,9 @@ class AppStore {
     if (!modal || modal.kind !== 'create' || this.state.modalBusy) return false;
     this.set({ modalBusy: true, modal: { ...modal, error: null } });
     try {
-      const res = await api('POST', '/api/vms', payload);
+      const res = await api('POST', '/api/vms', payload, {
+        timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS,
+      });
       this.toast('success', 'VM dibuat', res?.message || `VM '${payload.name}' berhasil dibuat.`);
       this.set({ modal: null, modalBusy: false });
       return true;
@@ -680,20 +742,6 @@ class AppStore {
       }
     }
   }
-}
-
-function actionLabel(act) {
-  const labels = {
-    start: 'Start',
-    shutdown: 'Shutdown',
-    turnoff: 'Turn Off',
-    restart: 'Restart',
-    reset: 'Reset',
-    pause: 'Pause',
-    resume: 'Resume',
-    save: 'Save',
-  };
-  return labels[act] || act;
 }
 
 export const store = new AppStore();

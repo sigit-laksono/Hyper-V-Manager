@@ -1,7 +1,7 @@
+import { memo } from 'react';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
 import { List, ListItem } from '@astryxdesign/core/List';
-import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
 import {
@@ -21,7 +21,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { ACTIVITY_PHRASE } from '../constants.js';
-import { fmtDateTime, fmtRelative } from '../format.js';
+import RelativeTime from './RelativeTime.jsx';
+import { useStoreSelector } from './useStoreState.js';
 
 const ACTION_ICON = {
   'vm.start': Play,
@@ -44,7 +45,7 @@ function activityView(entry) {
   const action = String(entry.action || '');
   const isError = entry.result === 'error';
   const isAuth = action.startsWith('auth.');
-  let Icon = Info;
+  let Icon;
   let text;
 
   if (action === 'auth.login') {
@@ -99,24 +100,18 @@ function activityView(entry) {
   return { Icon, text, role, isError, isAuth };
 }
 
-export default function ActivityPanel({ state }) {
-  const list = Array.isArray(state.activity) ? state.activity : [];
+export const ActivityPanel = memo(function ActivityPanel({ list = [] }) {
+  const entries = Array.isArray(list) ? list : [];
 
   return (
     <Card className="activity-panel" padding={4}>
       <VStack gap={3}>
-        <HStack hAlign="between" vAlign="center" gap={2}>
-          <HStack gap={2} vAlign="center">
-            <Activity size={17} />
-            <Text weight="semibold">Aktivitas</Text>
-          </HStack>
-          <HStack className="live-tag" gap={1.5} vAlign="center">
-            <StatusDot variant="success" label="Live" isPulsing />
-            <Text as="span" type="supporting" className="live-text">LIVE</Text>
-          </HStack>
+        <HStack gap={2} vAlign="center">
+          <Activity size={17} />
+          <Text weight="semibold">Aktivitas</Text>
         </HStack>
         <Divider />
-        {!list.length ? (
+        {!entries.length ? (
           <Text type="supporting" className="activity-empty">
             Belum ada aktivitas. Aksi pengguna akan muncul di sini secara real-time.
           </Text>
@@ -128,7 +123,7 @@ export default function ActivityPanel({ state }) {
             listStyle="none"
             aria-label="Aktivitas terbaru"
           >
-            {list.map((entry) => {
+            {entries.map((entry) => {
               const { Icon, text, role, isError, isAuth } = activityView(entry);
               return (
                 <ListItem
@@ -154,24 +149,10 @@ export default function ActivityPanel({ state }) {
                         <Text as="span" type="supporting" className="text-error">
                           {entry.message}
                         </Text>
-                        <Text
-                          as="span"
-                          type="supporting"
-                          title={fmtDateTime(entry.ts)}
-                          className="activity-time"
-                        >
-                          {fmtRelative(entry.ts)}
-                        </Text>
+                        <RelativeTime value={entry.ts} className="activity-time" />
                       </VStack>
                     ) : (
-                      <Text
-                        as="span"
-                        type="supporting"
-                        title={fmtDateTime(entry.ts)}
-                        className="activity-time"
-                      >
-                        {fmtRelative(entry.ts)}
-                      </Text>
+                      <RelativeTime value={entry.ts} className="activity-time" />
                     )
                   }
                 />
@@ -182,4 +163,11 @@ export default function ActivityPanel({ state }) {
       </VStack>
     </Card>
   );
+});
+
+const selectActivity = (state) => state.activity;
+
+export default function ActivityPanelConnected() {
+  const list = useStoreSelector(selectActivity);
+  return <ActivityPanel list={list} />;
 }

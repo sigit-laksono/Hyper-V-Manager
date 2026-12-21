@@ -31,6 +31,9 @@ import {
   fmtUptime,
 } from '../format.js';
 import { store } from '../store.js';
+import { useStoreSelector, useStoreState } from './useStoreState.js';
+
+const selectDrawerVm = (state) => state.drawerVm;
 
 function SectionTitle({ icon, children }) {
   return (
@@ -55,24 +58,26 @@ function InfoSection({ live }) {
     <VStack className="detail-section" gap={2}>
       <SectionTitle icon={<Info size={14} />}>Informasi</SectionTitle>
       <MetadataList columns={2}>
-        <MetadataListItem label="Status">{live.status || '—'}</MetadataListItem>
+        <MetadataListItem label="Status">
+          {live.state ? stateMeta(live.state).label : live.status || '-'}
+        </MetadataListItem>
         <MetadataListItem label="Uptime">{fmtUptime(live.uptimeMs)}</MetadataListItem>
         <MetadataListItem label="CPU">
           {`${live.processorCount} vCPU${
             isRunning ? ` · pemakaian ${clampPct(live.cpuUsage)}%` : ''
           }`}
         </MetadataListItem>
-        <MetadataListItem label="Versi">{live.version || '—'}</MetadataListItem>
+        <MetadataListItem label="Versi">{live.version || '-'}</MetadataListItem>
         <MetadataListItem label="Memori">{memVal}</MetadataListItem>
         <MetadataListItem label="Generasi">{`Generasi ${live.generation}`}</MetadataListItem>
         <MetadataListItem label="Aksi start otomatis">
-          {live.automaticStartAction || '—'}
+          {live.automaticStartAction || '-'}
         </MetadataListItem>
         <MetadataListItem label="Aksi stop otomatis">
-          {live.automaticStopAction || '—'}
+          {live.automaticStopAction || '-'}
         </MetadataListItem>
         <MetadataListItem label="ID VM">
-          <Text as="span" type="code">{live.id || '—'}</Text>
+          <Text as="span" type="code">{live.id || '-'}</Text>
         </MetadataListItem>
         {live.notes ? (
           <MetadataListItem label="Catatan">{live.notes}</MetadataListItem>
@@ -107,7 +112,7 @@ function CheckpointSection({ data, name, isAdmin, busy }) {
         <Text as="span" weight="semibold">
           {data.automaticCheckpointsEnabled ? 'Aktif' : 'Nonaktif'}
         </Text>{' '}
-        · Jenis: {data.checkpointType || '—'}
+        · Jenis: {data.checkpointType || '-'}
       </Text>
       {!cps.length ? (
         <Text type="supporting" className="empty-hint">
@@ -251,10 +256,10 @@ function NetworkSection({ data }) {
                   <HStack gap={3} wrap="wrap" className="net-meta">
                     <Text as="span" type="supporting">
                       Switch:{' '}
-                      <Text as="span" weight="semibold">{a.switchName || '—'}</Text>
+                      <Text as="span" weight="semibold">{a.switchName || '-'}</Text>
                     </Text>
                     <Text as="span" type="supporting">
-                      MAC: <Text as="span" type="code">{a.macAddress || '—'}</Text>
+                      MAC: <Text as="span" type="code">{a.macAddress || '-'}</Text>
                     </Text>
                     {a.status ? (
                       <Text as="span" type="supporting">{a.status}</Text>
@@ -303,7 +308,7 @@ function DrawerSkeleton() {
   );
 }
 
-export default function VmDrawer({ state }) {
+function VmDrawerContent({ state }) {
   const name = state.drawerVm;
   if (!name) return null;
 
@@ -347,7 +352,7 @@ export default function VmDrawer({ state }) {
                 icon={
                   <ActIcon
                     size={15}
-                    className={a.buttonVariant === 'ghost' ? `icon-${a.tone}` : undefined}
+                    className={a.buttonVariant === 'ghost' && a.tone ? `icon-${a.tone}` : undefined}
                   />
                 }
                 isDisabled={busy}
@@ -359,7 +364,7 @@ export default function VmDrawer({ state }) {
             label="Checkpoint"
             variant="ghost"
             size="sm"
-            icon={<Camera size={15} className="icon-purple" />}
+            icon={<Camera size={15} />}
             isDisabled={busy}
             onClick={() => store.openCheckpointModal(displayName)}
           />
@@ -492,4 +497,15 @@ export default function VmDrawer({ state }) {
       />
     </Drawer>
   );
+}
+
+export default function VmDrawer() {
+  const drawerVm = useStoreSelector(selectDrawerVm);
+  if (!drawerVm) return null;
+  return <VmDrawerOpen />;
+}
+
+function VmDrawerOpen() {
+  const state = useStoreState();
+  return <VmDrawerContent state={state} />;
 }

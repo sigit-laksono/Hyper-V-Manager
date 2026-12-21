@@ -6,9 +6,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const ROOT = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(ROOT, 'dist');
-export const DATA_DIR = path.join(ROOT, 'data');
+export const DATA_DIR = process.env.HV_DATA_DIR
+  ? path.resolve(process.env.HV_DATA_DIR)
+  : path.join(ROOT, 'data');
 export const SCRIPTS_DIR = path.join(ROOT, 'scripts');
-export const CONFIG_FILE = path.join(ROOT, 'config.json');
+export const CONFIG_FILE = process.env.HV_CONFIG_FILE
+  ? path.resolve(process.env.HV_CONFIG_FILE)
+  : path.join(ROOT, 'config.json');
 export const USERS_FILE = path.join(DATA_DIR, 'users.json');
 export const AUDIT_FILE = path.join(DATA_DIR, 'audit.log');
 export const VERSION = '1.0.0';
@@ -20,10 +24,22 @@ export const DEFAULT_CONFIG = {
   sessionTtlHours: 12,
   cookieSecure: false,
   trustProxy: false,
+  trustedProxies: [],
+  auditMaxBytes: 5 * 1024 * 1024,
+  auditMaxFiles: 3,
 };
 
-export function ensureDataDir() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+function normalizeTrustedProxies(value) {
+  const list = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  return list.map((item) => String(item).trim()).filter(Boolean);
+}
+
+export function ensureDataDir(dataDir = DATA_DIR) {
+  fs.mkdirSync(dataDir, { recursive: true });
 }
 
 function clampInt(value, min, max, fallback) {
@@ -36,21 +52,23 @@ function clampInt(value, min, max, fallback) {
  * Loads config.json (creating it with defaults on first run) and merges it
  * with defaults + CLI overrides.
  */
-export function loadConfig(overrides = {}) {
-  ensureDataDir();
+export function loadConfig(overrides = {}, options = {}) {
+  const configFile = options.configFile ?? CONFIG_FILE;
+  const dataDir = options.dataDir ?? DATA_DIR;
+  ensureDataDir(dataDir);
   let fileConfig = {};
-  if (fs.existsSync(CONFIG_FILE)) {
+  if (fs.existsSync(configFile)) {
     try {
-      fileConfig = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+      fileConfig = JSON.parse(fs.readFileSync(configFile, 'utf8'));
       if (!fileConfig || typeof fileConfig !== 'object' || Array.isArray(fileConfig)) {
         throw new Error('isi file harus berupa objek JSON');
       }
     } catch (err) {
-      throw new Error(`Gagal membaca config.json: ${err.message}`);
+      throw new Error(`Gagal membaca config.json: ${err.message}`, { cause: err });
     }
   } else {
     try {
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', 'utf8');
+      fs.writeFileSync(configFile, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', 'utf8');
     } catch {
       // Kapabilitas tulis bukan hal fatal di sini; server tetap bisa jalan dengan default.
     }
@@ -63,5 +81,8 @@ export function loadConfig(overrides = {}) {
   merged.sessionTtlHours = clampInt(merged.sessionTtlHours, 1, 24 * 30, DEFAULT_CONFIG.sessionTtlHours);
   merged.cookieSecure = Boolean(merged.cookieSecure);
   merged.trustProxy = Boolean(merged.trustProxy);
+  merged.trustedProxies = normalizeTrustedProxies(merged.trustedProxies);
+  merged.auditMaxBytes = clampInt(merged.auditMaxBytes, 64 * 1024, 100 * 1024 * 1024, DEFAULT_CONFIG.auditMaxBytes);
+  merged.auditMaxFiles = clampInt(merged.auditMaxFiles, 1, 20, DEFAULT_CONFIG.auditMaxFiles);
   return merged;
 }

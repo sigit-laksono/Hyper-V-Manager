@@ -7,7 +7,7 @@ import { Card } from '@astryxdesign/core/Card';
 import { VStack, HStack, Stack } from '@astryxdesign/core/Layout';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
-import { Eye, EyeOff, Lock, LogIn, Server } from 'lucide-react';
+import { Eye, EyeOff, Lock, LogIn } from 'lucide-react';
 import { store } from '../store.js';
 import { useStoreState } from './useStoreState.js';
 
@@ -36,17 +36,12 @@ export default function LoginScreen() {
     <Stack className="login-wrap" hAlign="center" vAlign="center" gap={4}>
       <Card className="login-card" padding={6}>
         <VStack gap={5}>
-          <HStack gap={3} vAlign="center">
-            <HStack className="brand-mark big" hAlign="center" vAlign="center">
-              <Server size={26} />
-            </HStack>
-            <VStack gap={1}>
-              <Heading level={1}>HyperV Web Manager</Heading>
-              <Text type="supporting">
-                Panel kendali Hyper-V dari browser — real-time &amp; multi-pengguna
-              </Text>
-            </VStack>
-          </HStack>
+          <VStack gap={1}>
+            <Heading level={1}>HyperV Web Manager</Heading>
+            <Text type="supporting">
+              Panel kendali Hyper-V dari browser, real-time &amp; multi-pengguna
+            </Text>
+          </VStack>
 
           {state.loginInfo && !state.loginError ? (
             <Banner status="info" title="Informasi" description={state.loginInfo} />
@@ -113,7 +108,7 @@ export default function LoginScreen() {
           </HStack>
         </VStack>
       </Card>
-      <Text type="supporting" className="login-credit">
+      <Text as="footer" type="supporting" className="login-credit">
         HyperV Web Manager v{state.version || '1.0.0'} · butuh hak Administrator di server Hyper-V
       </Text>
     </Stack>

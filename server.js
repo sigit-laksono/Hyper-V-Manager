@@ -36,11 +36,15 @@ Opsi:
   -h, --help         Tampilkan bantuan ini
 
 Manajemen pengguna:
-  node cli.js user add <username> --role admin|viewer [--password <pw>]
+  node cli.js user add <username> --role admin|viewer [--password <pw> | --generate]
   node cli.js user list
-  node cli.js user passwd <username> [--password <pw>]
+  node cli.js user passwd <username> [--password <pw> | --generate]
   node cli.js user role <username> <admin|viewer>
   node cli.js user remove <username>
+
+Tanpa --password, CLI meminta password secara tersembunyi atau membacanya dari
+env HV_PASSWORD; --password menampilkan peringatan keamanan. --generate membuat
+password acak. Mengganti password langsung memutus sesi aktif pengguna terkait.
 
 Untuk produksi di Windows, jalankan lewat start.ps1 (otomatis meminta hak
 Administrator dan membuka firewall untuk jaringan Private/Domain).`);
@@ -102,7 +106,10 @@ async function main() {
   }
 
   const sessions = new SessionStore(config.sessionTtlHours * 3600 * 1000);
-  const audit = new AuditLog(AUDIT_FILE);
+  const audit = new AuditLog(AUDIT_FILE, {
+    maxBytes: config.auditMaxBytes,
+    maxFiles: config.auditMaxFiles,
+  });
   const service = demo ? new DemoService() : new HyperVService(SCRIPTS_DIR);
   const manager = new Manager({ service, audit, config, demo });
 
@@ -148,7 +155,8 @@ async function main() {
 
   const { handler, close: closeApp } = createRequestHandler({ config, users, sessions, audit, manager, demo });
   const server = http.createServer(handler);
-  server.requestTimeout = 0; // operasi VM bisa lama; timeout ditangani di masing-masing proses
+  // Cukup panjang untuk operasi VM (restart/checkpoint), tetap terbatas.
+  server.requestTimeout = 15 * 60 * 1000;
   server.headersTimeout = 65000;
   server.keepAliveTimeout = 65000;
 
@@ -176,8 +184,11 @@ async function main() {
     try {
       manager.stop();
       closeApp();
-      server.close(() => process.exit(0));
-      setTimeout(() => process.exit(0), 1500).unref();
+      const finish = () => {
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 1500).unref();
+      };
+      Promise.resolve(audit.flush()).catch(() => {}).finally(finish);
     } catch {
       process.exit(0);
     }

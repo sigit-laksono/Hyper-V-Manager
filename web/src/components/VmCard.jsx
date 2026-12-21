@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Card } from '@astryxdesign/core/Card';
 import { Badge } from '@astryxdesign/core/Badge';
 import { IconButton } from '@astryxdesign/core/IconButton';
@@ -15,10 +16,10 @@ import { ACTION_UI, CARD_ACTIONS, stateMeta } from '../constants.js';
 import { clampPct, fmtBytes, fmtUptime } from '../format.js';
 import { store } from '../store.js';
 
-function BusyNote({ vmName, lock, me }) {
+function BusyNote({ lock, username }) {
   let content;
   if (lock) {
-    if (lock.username === me?.username) {
+    if (lock.username === username) {
       content = <Text as="span" type="supporting">Memproses {lock.actionLabel}…</Text>;
     } else {
       content = (
@@ -76,13 +77,9 @@ function MetaRow({ vm }) {
   );
 }
 
-export function VmCard({ vm, state }) {
+export const VmCard = memo(function VmCard({ vm, lock, busy, isAdmin, username }) {
   const meta = stateMeta(vm.state);
   const StateIcon = meta.icon;
-  const lock = state.state.locks?.[String(vm.name).toLowerCase()] || null;
-  const pendingLocal = state.pending.has(String(vm.name).toLowerCase());
-  const busy = Boolean(lock) || pendingLocal;
-  const isAdmin = state.me?.role === 'admin';
   const actions = CARD_ACTIONS[vm.state] || [];
 
   const cpuPct = vm.state === 'Running' ? clampPct(vm.cpuUsage) : 0;
@@ -91,14 +88,14 @@ export function VmCard({ vm, state }) {
       ? `${cpuPct}%`
       : vm.state === 'Paused' || vm.state === 'PausedCritical'
         ? 'Dijeda'
-        : '—';
+        : '-';
   const memBase = Number(vm.dynamicMemoryEnabled ? vm.memoryMaximum : vm.memoryStartup) || 0;
   const memAssigned = Number(vm.memoryAssigned) || 0;
   const memPct = memBase > 0 ? clampPct((memAssigned / memBase) * 100) : 0;
   const memText =
     memAssigned > 0
       ? `${fmtBytes(memAssigned)}${memBase > 0 ? ` / ${fmtBytes(memBase)}` : ''}`
-      : '—';
+      : '-';
 
   function openDrawer() {
     store.openDrawer(vm.name);
@@ -108,21 +105,7 @@ export function VmCard({ vm, state }) {
     <Card className={`vm-card${busy ? ' is-busy' : ''}`} padding={4}>
       <VStack gap={3}>
         <HStack hAlign="between" vAlign="start" gap={2}>
-          <HStack
-            gap={3}
-            vAlign="center"
-            className="vm-ident"
-            role="button"
-            tabIndex={0}
-            title={`Lihat detail ${vm.name}`}
-            onClick={openDrawer}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                openDrawer();
-              }
-            }}
-          >
+          <HStack gap={3} vAlign="center" className="vm-ident">
             <HStack
               className={`tone-tile tone-${meta.tone}`}
               hAlign="center"
@@ -131,7 +114,7 @@ export function VmCard({ vm, state }) {
               <StateIcon size={20} className={meta.spin ? 'spin' : ''} />
             </HStack>
             <VStack gap={0} className="vm-title-wrap">
-              <Text as="h3" weight="semibold" className="vm-name">{vm.name}</Text>
+              <Text as="h2" weight="semibold" className="vm-name">{vm.name}</Text>
               <Text type="supporting" className="vm-sub">
                 Gen {vm.generation} · {vm.processorCount} vCPU · {fmtBytes(vm.memoryStartup)}
               </Text>
@@ -159,7 +142,7 @@ export function VmCard({ vm, state }) {
 
         <MetaRow vm={vm} />
 
-        {busy ? <BusyNote vmName={vm.name} lock={lock} me={state.me} /> : null}
+        {busy ? <BusyNote lock={lock} username={username} /> : null}
 
         <HStack className="vm-actions" hAlign="between" vAlign="center" gap={2}>
           <HStack gap={1} vAlign="center" wrap="wrap">
@@ -174,7 +157,7 @@ export function VmCard({ vm, state }) {
                       key={act}
                       label={`${a.label} ${vm.name}`}
                       tooltip={a.label}
-                      icon={<ActIcon size={16} className={`icon-${a.tone}`} />}
+                      icon={<ActIcon size={16} className={a.tone ? `icon-${a.tone}` : undefined} />}
                       variant="ghost"
                       size="sm"
                       isDisabled={busy}
@@ -185,7 +168,7 @@ export function VmCard({ vm, state }) {
                 <IconButton
                   label={`Buat checkpoint ${vm.name}`}
                   tooltip="Buat Checkpoint"
-                  icon={<Camera size={16} className="icon-purple" />}
+                  icon={<Camera size={16} />}
                   variant="ghost"
                   size="sm"
                   isDisabled={busy}
@@ -208,4 +191,4 @@ export function VmCard({ vm, state }) {
       </VStack>
     </Card>
   );
-}
+});

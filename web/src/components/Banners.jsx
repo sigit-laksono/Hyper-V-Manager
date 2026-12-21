@@ -1,11 +1,19 @@
+import { memo } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { VStack } from '@astryxdesign/core/Layout';
 import { Eye } from 'lucide-react';
+import { useStoreSelector } from './useStoreState.js';
 
-export default function Banners({ state }) {
-  const demo = state.demo || state.state.demo;
-  const showAgent = !state.state.agentOk && state.state.agentError;
-  const showViewer = state.me?.role === 'viewer';
+const selectDemo = (state) => Boolean(state.demo || state.state.demo);
+const selectAgentError = (state) => (!state.state.agentOk && state.state.agentError) || null;
+const selectRole = (state) => state.me?.role || '';
+
+export default memo(function Banners() {
+  const demo = useStoreSelector(selectDemo);
+  const agentError = useStoreSelector(selectAgentError);
+  const role = useStoreSelector(selectRole);
+  const showAgent = Boolean(agentError);
+  const showViewer = role === 'viewer';
   if (!showAgent && !demo && !showViewer) return null;
 
   return (
@@ -14,14 +22,14 @@ export default function Banners({ state }) {
         <Banner
           status="error"
           title="Hyper-V tidak dapat diakses."
-          description={state.state.agentError}
+          description={agentError}
         />
       ) : null}
       {demo ? (
         <Banner
           status="info"
           title="Mode Demo."
-          description="Data VM di bawah adalah tiruan untuk mencoba tampilan — tidak ada VM sungguhan yang berubah. Jalankan tanpa --demo (dan sebagai Administrator) untuk mengelola Hyper-V asli."
+          description="Data VM di bawah adalah tiruan untuk mencoba tampilan, tidak ada VM sungguhan yang berubah. Jalankan tanpa --demo (dan sebagai Administrator) untuk mengelola Hyper-V asli."
         />
       ) : null}
       {showViewer ? (
@@ -34,4 +42,4 @@ export default function Banners({ state }) {
       ) : null}
     </VStack>
   );
-}
+});

@@ -1,14 +1,130 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { PUBLIC_DIR, VERSION } from './config.js';
-import { verifyPassword, hashPassword } from './auth.js';
-import { cleanError } from './manager.js';
+import { verifyPassword, hashPassword, credentialVersion } from './auth.js';
+import { cleanError, httpStatusForError } from './manager.js';
 
 const COOKIE_NAME = 'hv_session';
 const DUMMY_HASH = hashPassword('dummy-password-for-timing-equalization');
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILS = 8;
+const LOGIN_USER_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_USER_FAILS = 10;
+const LOGIN_FAILS_MAX_ENTRIES = 1000;
+const LOGIN_USER_FAILS_MAX_ENTRIES = 1000;
 const MAX_BODY_BYTES = 256 * 1024;
+
+export const SSE_RETRY_MS = 5000;
+export const SSE_HEARTBEAT_MS = 20000;
+export const SSE_BACKPRESSURE_MAX_BYTES = 1024 * 1024;
+
+export const LOGIN_RATE_LIMITS = Object.freeze({
+  windowMs: LOGIN_WINDOW_MS,
+  maxFailsPerIp: LOGIN_MAX_FAILS,
+  userWindowMs: LOGIN_USER_WINDOW_MS,
+  maxFailsPerUser: LOGIN_MAX_USER_FAILS,
+  maxIpEntries: LOGIN_FAILS_MAX_ENTRIES,
+  maxUserEntries: LOGIN_USER_FAILS_MAX_ENTRIES,
+});
+
+export function recentFailures(map, key, now, windowMs) {
+  const arr = (map.get(key) || []).filter((t) => now - t < windowMs);
+  if (arr.length) map.set(key, arr);
+  else map.delete(key);
+  return arr;
+}
+
+export function recordFailure(map, key, now, windowMs, maxEntries) {
+  const arr = (map.get(key) || []).filter((t) => now - t < windowMs);
+  arr.push(now);
+  map.delete(key);
+  map.set(key, arr);
+  while (maxEntries > 0 && map.size > maxEntries) {
+    map.delete(map.keys().next().value);
+  }
+  if (maxEntries <= 0) map.clear();
+  return arr;
+}
+
+export function pruneFailureMap(map, now, windowMs, maxEntries) {
+  for (const [key, arr] of map) {
+    const fresh = (arr || []).filter((t) => now - t < windowMs);
+    if (fresh.length) map.set(key, fresh);
+    else map.delete(key);
+  }
+  while (maxEntries > 0 && map.size > maxEntries) {
+    map.delete(map.keys().next().value);
+  }
+  if (maxEntries <= 0) map.clear();
+  return map;
+}
+
+function normalizeIp(ip) {
+  let value = String(ip || '').trim();
+  if (value.toLowerCase().startsWith('::ffff:')) value = value.slice(7);
+  if (value === '::1') value = '127.0.0.1';
+  return value;
+}
+
+function ipv4ToInt(ip) {
+  const parts = normalizeIp(ip).split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    value = value * 256 + n;
+  }
+  return value >>> 0;
+}
+
+function matchesProxyEntry(ip, entry) {
+  const clean = String(entry || '').trim();
+  if (!clean) return false;
+  if (clean.includes('/')) {
+    const [base, bitsRaw] = clean.split('/');
+    const bits = Number.parseInt(bitsRaw, 10);
+    if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+    const ipInt = ipv4ToInt(ip);
+    const baseInt = ipv4ToInt(base);
+    if (ipInt === null || baseInt === null) return false;
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    return (ipInt & mask) === (baseInt & mask);
+  }
+  return normalizeIp(ip) === normalizeIp(clean);
+}
+
+function isTrustedProxy(ip, trustedProxies) {
+  if (!Array.isArray(trustedProxies) || trustedProxies.length === 0) return false;
+  return trustedProxies.some((entry) => matchesProxyEntry(ip, entry));
+}
+
+export function resolveClientIp(req, config = {}) {
+  const socketIp = normalizeIp(req.socket?.remoteAddress || '');
+  if (!config.trustProxy) return socketIp;
+  const trusted = Array.isArray(config.trustedProxies)
+    ? config.trustedProxies.map((entry) => String(entry || '').trim()).filter(Boolean)
+    : [];
+  if (trusted.length > 0 && !isTrustedProxy(socketIp, trusted)) return socketIp;
+  const xff = req.headers?.['x-forwarded-for'];
+  if (!xff) return socketIp;
+  const chain = (Array.isArray(xff) ? xff.join(',') : String(xff))
+    .split(',')
+    .map((part) => normalizeIp(part))
+    .filter(Boolean);
+  if (chain.length === 0) return socketIp;
+  // Tanpa trustedProxies, trustProxy berarti seluruh rantai dipercaya (legacy):
+  // ambil entri paling kiri. Dengan trustedProxies, telusuri dari kanan dan
+  // lewati hop proxy tepercaya sehingga XFF palsu dari klien tidak dipakai.
+  if (trusted.length === 0) return chain[0];
+  for (let i = chain.length - 1; i >= 0; i--) {
+    if (!isTrustedProxy(chain[i], trusted)) return chain[i];
+  }
+  return chain[0] || socketIp;
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -26,10 +142,53 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+// Kompresi aset statis: on-the-fly saat request pertama lalu di-cache di memori
+// (key: path + mtimeMs + size, LRU terbatas). Dipilih agar build tetap sederhana
+// dan tidak menambah file .br/.gz di dist/.
+const brotliCompress = promisify(zlib.brotliCompress);
+const gzipCompress = promisify(zlib.gzip);
+const COMPRESSIBLE_EXTENSIONS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.txt']);
+const COMPRESSION_MIN_BYTES = 1024;
+const COMPRESSED_CACHE_MAX_ENTRIES = 50;
+const BROTLI_OPTIONS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } };
+const GZIP_OPTIONS = { level: 6 };
+
+// Mengembalikan encoding yang didukung klien dengan q > 0 (termasuk wildcard).
+export function parseAcceptedEncodings(header) {
+  const accepted = new Map();
+  if (!header) return accepted;
+  for (const part of String(header).split(',')) {
+    const [rawName, ...params] = part.trim().split(';');
+    const name = rawName.trim().toLowerCase();
+    if (!name) continue;
+    let q = 1;
+    for (const param of params) {
+      const [rawKey, rawValue] = param.split('=');
+      if (rawKey && rawKey.trim().toLowerCase() === 'q') {
+        const parsed = Number.parseFloat(String(rawValue ?? '').trim());
+        q = Number.isFinite(parsed) ? parsed : 0;
+      }
+    }
+    accepted.set(name, q);
+  }
+  return accepted;
+}
+
+export function selectEncoding(header) {
+  const accepted = parseAcceptedEncodings(header);
+  const wildcard = accepted.get('*') ?? 0;
+  const brQ = accepted.has('br') ? accepted.get('br') : wildcard;
+  const gzipQ = accepted.has('gzip') ? accepted.get('gzip') : wildcard;
+  if (brQ > 0 && brQ >= gzipQ) return 'br';
+  if (gzipQ > 0) return 'gzip';
+  return 'identity';
+}
+
 const STATIC_SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 };
@@ -49,6 +208,7 @@ function sendJson(res, status, payload) {
     'Content-Length': body.length,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
   });
   res.end(body);
 }
@@ -121,40 +281,96 @@ function decodeParam(value) {
   }
 }
 
-export function createRequestHandler({ config, users, sessions, audit, manager, demo }) {
+export function createRequestHandler({
+  config,
+  users,
+  sessions,
+  audit,
+  manager,
+  demo,
+  publicDir = PUBLIC_DIR,
+  heartbeatMs = SSE_HEARTBEAT_MS,
+  sseMaxBufferBytes = SSE_BACKPRESSURE_MAX_BYTES,
+}) {
   const sseClients = new Set();
   let clientSeq = 0;
   let lastPresenceKey = '';
   const loginFails = new Map();
+  const loginUserFails = new Map();
+  const compressedCache = new Map();
 
   // ---- real-time fan-out -------------------------------------------------
+  const syncDemand = () => {
+    if (typeof manager.setDemand === 'function') manager.setDemand(sseClients.size);
+  };
+
+  const isBackpressured = (client) => {
+    const length = Number(client?.res?.writableLength);
+    return Number.isFinite(length) && length > sseMaxBufferBytes;
+  };
+
+  const dropSseClient = (client) => {
+    if (!sseClients.delete(client)) return false;
+    try {
+      if (typeof client.res.destroy === 'function') client.res.destroy();
+      else if (typeof client.res.end === 'function') client.res.end();
+    } catch {}
+    syncDemand();
+    return true;
+  };
+
+  const writeSse = (client, payload) => {
+    if (!sseClients.has(client)) return false;
+    if (isBackpressured(client)) {
+      dropSseClient(client);
+      return false;
+    }
+    try {
+      client.res.write(payload);
+      if (isBackpressured(client)) {
+        dropSseClient(client);
+        return false;
+      }
+      return true;
+    } catch {
+      dropSseClient(client);
+      return false;
+    }
+  };
+
   function broadcast(event, data) {
     if (sseClients.size === 0) return;
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    let removed = 0;
     for (const client of [...sseClients]) {
-      try {
-        client.res.write(payload);
-      } catch {
-        // koneksi mati; akan dibersihkan oleh handler close
-      }
+      if (!sseClients.has(client)) continue;
+      if (!writeSse(client, payload)) removed += 1;
     }
+    if (removed > 0) broadcastPresence();
   }
 
   function buildPresence() {
     const map = new Map();
+    let removed = 0;
     for (const client of [...sseClients]) {
-      const fresh = users.find(client.username);
-      if (!fresh) {
+      const resolved = validateSessionToken(client.token);
+      if (!resolved) {
+        const fresh = users.find(client.username);
+        const reason = fresh ? 'kredensial' : 'dihapus';
         try {
-          client.res.write(`event: expired\ndata: ${JSON.stringify({ reason: 'dihapus' })}\n\n`);
+          client.res.write(`event: expired\ndata: ${JSON.stringify({ reason })}\n\n`);
           client.res.end();
         } catch {}
-        sseClients.delete(client);
+        if (sseClients.delete(client)) removed += 1;
         continue;
       }
-      client.role = fresh.role;
-      map.set(fresh.username.toLowerCase(), { username: fresh.username, role: fresh.role });
+      client.role = resolved.user.role;
+      map.set(resolved.user.username.toLowerCase(), {
+        username: resolved.user.username,
+        role: resolved.user.role,
+      });
     }
+    if (removed > 0) syncDemand();
     const list = [...map.values()].sort((a, b) => a.username.localeCompare(b.username));
     return { online: list.length, connections: sseClients.size, users: list };
   }
@@ -172,23 +388,9 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
   audit.on('entry', (entry) => broadcast('activity', entry));
 
   // ---- helpers -----------------------------------------------------------
-  const getClientIp = (req) => {
-    if (config.trustProxy) {
-      const xff = req.headers['x-forwarded-for'];
-      if (xff) {
-        const first = String(Array.isArray(xff) ? xff[0] : xff).split(',')[0].trim();
-        if (first) return first;
-      }
-    }
-    let ip = req.socket?.remoteAddress || '';
-    if (ip.startsWith('::ffff:')) ip = ip.slice(7);
-    if (ip === '::1') ip = '127.0.0.1';
-    return ip;
-  };
+  const getClientIp = (req) => resolveClientIp(req, config);
 
-  const getSession = (req) => {
-    const cookies = parseCookies(req.headers.cookie);
-    const token = cookies[COOKIE_NAME];
+  const validateSessionToken = (token) => {
     if (!token) return null;
     const sess = sessions.get(token);
     if (!sess) return null;
@@ -197,7 +399,23 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
       sessions.destroy(token);
       return null;
     }
-    return { token, username: freshUser.username, role: freshUser.role };
+    if (sess.authStamp != null && sess.authStamp !== credentialVersion(freshUser)) {
+      sessions.destroy(token);
+      return null;
+    }
+    return { session: sess, user: freshUser };
+  };
+
+  const getSession = (req) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[COOKIE_NAME];
+    if (!token) return null;
+    const resolved = validateSessionToken(token);
+    if (!resolved) {
+      closeSseForToken(token, 'kredensial');
+      return null;
+    }
+    return { token, username: resolved.user.username, role: resolved.user.role };
   };
 
   const requireAuth = (req) => {
@@ -220,7 +438,7 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
     }
     const origin = req.headers.origin;
     if (origin) {
-      let originHost = '';
+      let originHost;
       try {
         originHost = new URL(origin).host;
       } catch {
@@ -251,13 +469,6 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
     res.setHeader('Set-Cookie', parts.join('; '));
   };
 
-  const pruneLoginFails = (ip, now) => {
-    const arr = (loginFails.get(ip) || []).filter((t) => now - t < LOGIN_WINDOW_MS);
-    if (arr.length) loginFails.set(ip, arr);
-    else loginFails.delete(ip);
-    return arr;
-  };
-
   function closeSseForToken(token, reason) {
     let closed = false;
     for (const client of [...sseClients]) {
@@ -269,11 +480,40 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
       sseClients.delete(client);
       closed = true;
     }
-    if (closed) broadcastPresence();
+    if (closed) {
+      syncDemand();
+      broadcastPresence();
+    }
   }
 
   // ---- static files ------------------------------------------------------
-  function serveStatic(req, res, pathname) {
+  function getCompressedBuffer(filePath, stat, encoding) {
+    const key = `${filePath}:${stat.mtimeMs}:${stat.size}`;
+    let entry = compressedCache.get(key);
+    if (entry) {
+      compressedCache.delete(key);
+      compressedCache.set(key, entry);
+    } else {
+      entry = {};
+      compressedCache.set(key, entry);
+      while (compressedCache.size > COMPRESSED_CACHE_MAX_ENTRIES) {
+        compressedCache.delete(compressedCache.keys().next().value);
+      }
+    }
+    if (!entry[encoding]) {
+      entry[encoding] = (async () => {
+        const raw = await fs.promises.readFile(filePath);
+        if (encoding === 'br') return brotliCompress(raw, BROTLI_OPTIONS);
+        return gzipCompress(raw, GZIP_OPTIONS);
+      })().catch((err) => {
+        if (compressedCache.get(key) === entry) compressedCache.delete(key);
+        throw err;
+      });
+    }
+    return entry[encoding];
+  }
+
+  async function serveStatic(req, res, pathname) {
     let rel = pathname;
     if (rel === '/') rel = '/index.html';
     let decoded;
@@ -283,13 +523,13 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
       throw new HttpError(400, 'URL tidak valid.');
     }
     if (decoded.includes('\0')) throw new HttpError(400, 'URL tidak valid.');
-    const filePath = path.normalize(path.join(PUBLIC_DIR, decoded));
-    if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
+    const filePath = path.normalize(path.join(publicDir, decoded));
+    if (filePath !== publicDir && !filePath.startsWith(publicDir + path.sep)) {
       throw new HttpError(403, 'Akses ditolak.');
     }
     let stat;
     try {
-      stat = fs.statSync(filePath);
+      stat = await fs.promises.stat(filePath);
     } catch {
       throw new HttpError(404, 'Halaman tidak ditemukan.');
     }
@@ -298,23 +538,68 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
     const type = MIME_TYPES[ext] || 'application/octet-stream';
     // Aset hasil build Vite di /assets/ memakai hash di nama file -> aman di-cache lama.
     const isHashedAsset = decoded.startsWith('/assets/');
-    res.writeHead(200, {
+    const compressible = COMPRESSIBLE_EXTENSIONS.has(ext) && stat.size > COMPRESSION_MIN_BYTES;
+    const encoding = compressible ? selectEncoding(req.headers['accept-encoding']) : 'identity';
+    const headers = {
       'Content-Type': type,
-      'Content-Length': stat.size,
       'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+      ...(COMPRESSIBLE_EXTENSIONS.has(ext) ? { Vary: 'Accept-Encoding' } : {}),
       ...STATIC_SECURITY_HEADERS,
-    });
+    };
+
+    if (encoding !== 'identity') {
+      let compressed;
+      try {
+        compressed = await getCompressedBuffer(filePath, stat, encoding);
+      } catch {
+        // Fallback aman ke file mentah bila pembacaan/kompresi gagal.
+        compressed = null;
+      }
+      if (compressed) {
+        headers['Content-Encoding'] = encoding;
+        headers['Content-Length'] = compressed.length;
+        res.writeHead(200, headers);
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        res.end(compressed);
+        return;
+      }
+    }
+
+    headers['Content-Length'] = stat.size;
     if (req.method === 'HEAD') {
+      res.writeHead(200, headers);
       res.end();
       return;
     }
+
+    // Tunggu stream siap sebelum mengirim header agar error file tidak menghasilkan 200 rusak.
     const stream = fs.createReadStream(filePath);
-    stream.on('error', () => {
-      try {
-        res.destroy();
-      } catch {}
+    stream.once('open', () => {
+      if (res.writableEnded || res.destroyed) {
+        stream.destroy();
+        return;
+      }
+      res.writeHead(200, headers);
+      stream.pipe(res);
     });
-    stream.pipe(res);
+    stream.on('error', () => {
+      if (!res.headersSent && !res.writableEnded) {
+        try {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Halaman tidak ditemukan.');
+        } catch {}
+      } else {
+        try {
+          res.destroy();
+        } catch {}
+      }
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
   }
 
   // ---- SSE endpoint ------------------------------------------------------
@@ -328,14 +613,26 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
       ...STATIC_SECURITY_HEADERS,
     });
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    try {
+      res.write(`retry: ${SSE_RETRY_MS}\n\n`);
+    } catch {}
 
     const client = { id: ++clientSeq, res, token: session.token, username: session.username, role: session.role };
     sseClients.add(client);
+    syncDemand();
 
     const send = (event, data) => {
+      if (!sseClients.has(client)) return;
+      if (isBackpressured(client)) {
+        dropSseClient(client);
+        return;
+      }
       try {
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      } catch {}
+        if (isBackpressured(client)) dropSseClient(client);
+      } catch {
+        dropSseClient(client);
+      }
     };
     send('state', manager.getState());
     send('presence', buildPresence());
@@ -345,7 +642,10 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      if (sseClients.delete(client)) broadcastPresence();
+      if (sseClients.delete(client)) {
+        syncDemand();
+        broadcastPresence();
+      }
     };
     req.on('close', cleanup);
     res.on('close', cleanup);
@@ -363,7 +663,7 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
       if (pathname === '/api/login' && method === 'POST') {
         const ip = getClientIp(req);
         const now = Date.now();
-        const fails = pruneLoginFails(ip, now);
+        const fails = recentFailures(loginFails, ip, now, LOGIN_WINDOW_MS);
         if (fails.length >= LOGIN_MAX_FAILS) {
           const waitMin = Math.max(1, Math.ceil((fails[0] + LOGIN_WINDOW_MS - now) / 60000));
           throw new HttpError(429, `Terlalu banyak percobaan login yang gagal. Coba lagi dalam ${waitMin} menit.`);
@@ -372,11 +672,18 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
         const username = String(body.username ?? '').trim();
         const password = String(body.password ?? '');
         if (!username || !password) throw new HttpError(400, 'Username dan password wajib diisi.');
+        const usernameKey = username.toLowerCase();
+        const userFails = recentFailures(loginUserFails, usernameKey, now, LOGIN_USER_WINDOW_MS);
+        if (userFails.length >= LOGIN_MAX_USER_FAILS) {
+          const waitMin = Math.max(1, Math.ceil((userFails[0] + LOGIN_USER_WINDOW_MS - now) / 60000));
+          throw new HttpError(429, `Terlalu banyak percobaan login yang gagal. Coba lagi dalam ${waitMin} menit.`);
+        }
 
         const user = users.find(username);
         const passwordOk = verifyPassword(password, user ? user.passwordHash : DUMMY_HASH);
         if (!user || !passwordOk) {
-          loginFails.set(ip, [...fails, now]);
+          recordFailure(loginFails, ip, now, LOGIN_WINDOW_MS, LOGIN_FAILS_MAX_ENTRIES);
+          recordFailure(loginUserFails, usernameKey, now, LOGIN_USER_WINDOW_MS, LOGIN_USER_FAILS_MAX_ENTRIES);
           audit.add({
             user: username.slice(0, 64),
             role: 'guest',
@@ -389,7 +696,8 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
           throw new HttpError(401, 'Username atau password salah.');
         }
         loginFails.delete(ip);
-        const session = sessions.create({ username: user.username, role: user.role });
+        loginUserFails.delete(usernameKey);
+        const session = sessions.create(user);
         setSessionCookie(res, session.token);
         audit.add({
           user: user.username,
@@ -536,7 +844,7 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
 
     // ----- static / SPA -----
     if (method === 'GET' || method === 'HEAD') {
-      serveStatic(req, res, pathname);
+      await serveStatic(req, res, pathname);
       return;
     }
     throw new HttpError(405, 'Metode tidak diizinkan.');
@@ -556,34 +864,40 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
         } catch {}
         return;
       }
-      const status = Number.isInteger(err?.status) ? err.status : 500;
+      const status = httpStatusForError(err, 500);
       if (status >= 500) {
         console.error(`[server] ${req.method} ${pathname}:`, err?.message || err);
       }
       const payload = { error: cleanError(err) };
       if (err?.lock) payload.lock = err.lock;
+      if (err?.code) payload.code = err.code;
+      if (err?.indeterminate) payload.indeterminate = true;
       sendJson(res, status, payload);
     }
   };
 
   const heartbeat = setInterval(() => {
+    const now = Date.now();
+    let removed = false;
     for (const client of [...sseClients]) {
-      const current = sessions.get(client.token);
+      const current = validateSessionToken(client.token);
       if (!current) {
+        const reason = users.find(client.username) ? 'kredensial' : 'dihapus';
         try {
-          client.res.write(`event: expired\ndata: ${JSON.stringify({ reason: 'expired' })}\n\n`);
+          client.res.write(`event: expired\ndata: ${JSON.stringify({ reason })}\n\n`);
           client.res.end();
         } catch {}
-        sseClients.delete(client);
+        if (sseClients.delete(client)) removed = true;
         continue;
       }
-      try {
-        client.res.write(': ping\n\n');
-      } catch {}
+      if (!writeSse(client, ': ping\n\n')) removed = true;
     }
+    if (removed) syncDemand();
+    pruneFailureMap(loginFails, now, LOGIN_WINDOW_MS, LOGIN_FAILS_MAX_ENTRIES);
+    pruneFailureMap(loginUserFails, now, LOGIN_USER_WINDOW_MS, LOGIN_USER_FAILS_MAX_ENTRIES);
     sessions.cleanup();
     broadcastPresence();
-  }, 20000);
+  }, heartbeatMs);
   if (typeof heartbeat.unref === 'function') heartbeat.unref();
 
   function close() {
@@ -594,6 +908,7 @@ export function createRequestHandler({ config, users, sessions, audit, manager, 
       } catch {}
     }
     sseClients.clear();
+    syncDemand();
   }
 
   return { handler, close };

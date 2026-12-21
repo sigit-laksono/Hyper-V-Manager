@@ -3,6 +3,19 @@ import readline from 'node:readline';
 import path from 'node:path';
 
 const POWERSHELL = 'powershell.exe';
+const WRITE_COMMANDS = new Set(['action']);
+const DEFAULT_MAX_QUEUE = 32;
+const SPAWN_BACKOFF_MS = [0, 1000, 2000, 5000];
+const DEFAULT_READ_HARD_GRACE_MS = 30000;
+
+export class AgentError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.name = 'AgentError';
+    this.code = code;
+    Object.assign(this, extra);
+  }
+}
 
 function toArray(value) {
   if (value == null) return [];
@@ -63,7 +76,7 @@ export function normalizeSnapshot(data) {
   return { host, vms: toArray(data?.vms).map(normalizeVm) };
 }
 
-function normalizeDetails(data) {
+export function normalizeDetails(data) {
   const vm = normalizeVm(data);
   return {
     ...vm,
@@ -99,27 +112,64 @@ function normalizeDetails(data) {
 /**
  * Persistent PowerShell process running scripts/agent.ps1.
  * Keeps the Hyper-V module loaded so polling is fast.
+ *
+ * Request dijalankan berurutan lewat antrean. Timeout baru dihitung saat
+ * request benar-benar dikirim ke proses PowerShell, bukan saat masuk antrean.
  */
-class Agent {
-  constructor(scriptPath) {
+export class Agent {
+  constructor(scriptPath, options = {}) {
     this.scriptPath = scriptPath;
+    this.spawnProcess = options.spawn ?? spawn;
+    this.now = options.now ?? Date.now;
+    this.maxQueue = options.maxQueue ?? DEFAULT_MAX_QUEUE;
+    this.backoffMs = options.backoffMs ?? SPAWN_BACKOFF_MS;
+    this.readHardGraceMs = options.readHardGraceMs ?? DEFAULT_READ_HARD_GRACE_MS;
+    this.writeCommands = options.writeCommands ?? WRITE_COMMANDS;
     this.child = null;
-    this.pending = new Map();
+    this.queue = [];
+    this.running = null;
     this.nextId = 1;
     this.stderr = '';
     this.lastLine = '';
+    this.healthy = false;
+    this.spawnFailures = 0;
+    this.nextSpawnAt = 0;
+    this.disposed = false;
+  }
+
+  _recordSpawnFailure() {
+    this.spawnFailures += 1;
+    const idx = Math.min(this.spawnFailures - 1, Math.max(0, this.backoffMs.length - 1));
+    const delay = Number(this.backoffMs[idx]) || 0;
+    this.nextSpawnAt = delay > 0 ? this.now() + delay : 0;
   }
 
   _spawn() {
+    if (this.disposed) throw new AgentError('AGENT_EXITED', 'Server dihentikan.');
     if (this.child) return this.child;
-    const child = spawn(
-      POWERSHELL,
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.scriptPath],
-      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
-    );
+    const now = this.now();
+    if (this.nextSpawnAt > now) {
+      const waitSec = Math.max(1, Math.ceil((this.nextSpawnAt - now) / 1000));
+      throw new AgentError(
+        'AGENT_BUSY',
+        `Agent PowerShell sedang menunggu untuk dimulai ulang (sekitar ${waitSec} dtk).`,
+      );
+    }
+    let child;
+    try {
+      child = this.spawnProcess(
+        POWERSHELL,
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.scriptPath],
+        { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+      );
+    } catch (err) {
+      this._recordSpawnFailure();
+      throw new AgentError('AGENT_EXITED', `Gagal menjalankan PowerShell: ${err.message}`);
+    }
     this.child = child;
     this.stderr = '';
     this.lastLine = '';
+    this.healthy = false;
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => this._onLine(line));
@@ -127,7 +177,9 @@ class Agent {
       this.stderr = (this.stderr + chunk.toString('utf8')).slice(-4000);
     });
     child.stdin.on('error', () => {});
-    child.on('error', (err) => this._onExit(child, `Gagal menjalankan PowerShell: ${err.message}`));
+    child.on('error', (err) =>
+      this._onExit(child, `Gagal menjalankan PowerShell: ${err.message}`, { code: 'AGENT_EXITED' }),
+    );
     child.on('exit', (code, signal) => {
       const detail = this.stderr.trim() || this.lastLine.trim();
       const reason = `Agent PowerShell berhenti (kode ${code ?? signal ?? '?'})${detail ? `: ${detail}` : ''}`;
@@ -148,62 +200,215 @@ class Agent {
       return;
     }
     if (!msg || msg.id == null) return;
-    const pending = this.pending.get(msg.id);
-    if (!pending) return;
-    this.pending.delete(msg.id);
-    clearTimeout(pending.timer);
-    if (msg.ok) pending.resolve(msg.data);
-    else pending.reject(new Error(msg.error || 'Kesalahan PowerShell tidak diketahui.'));
+    const entry = this.running;
+    if (!entry || entry.id !== msg.id) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    if (entry.hardTimer) clearTimeout(entry.hardTimer);
+    entry.timer = null;
+    entry.hardTimer = null;
+    this.running = null;
+    this.healthy = true;
+    this.spawnFailures = 0;
+    this.nextSpawnAt = 0;
+    if (!entry.settled) {
+      entry.settled = true;
+      entry.status = 'done';
+      if (msg.ok) entry.resolve(msg.data);
+      else entry.reject(new AgentError(msg.code || 'INTERNAL', msg.error || 'Kesalahan PowerShell tidak diketahui.'));
+    }
+    this._drain();
   }
 
-  _onExit(child, reason) {
+  _onTimeout(entry) {
+    if (entry.settled) return;
+    entry.settled = true;
+    entry.timer = null;
+    if (entry.isWrite) {
+      entry.reject(
+        new AgentError(
+          'INDETERMINATE',
+          `Timeout menunggu respon agent PowerShell (${entry.cmd}). Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`,
+          { indeterminate: true, command: entry.cmd },
+        ),
+      );
+      return;
+    }
+    entry.reject(
+      new AgentError('AGENT_TIMEOUT', `Timeout menunggu respon agent PowerShell (${entry.cmd}).`, {
+        command: entry.cmd,
+      }),
+    );
+    if (this.running === entry && !this.disposed) {
+      entry.hardTimer = setTimeout(() => this._onHardTimeout(entry), this.readHardGraceMs);
+    }
+  }
+
+  _onHardTimeout(entry) {
+    entry.hardTimer = null;
+    if (this.running !== entry) return;
+    if (entry.isWrite) {
+      // Operasi tulis mungkin masih berjalan di host; jangan restart paksa.
+      entry.hardTimer = setTimeout(() => this._onHardTimeout(entry), this.readHardGraceMs);
+      return;
+    }
+    const child = this.child;
+    this.child = null;
+    this.running = null;
+    if (child) {
+      try {
+        child.kill();
+      } catch {}
+    }
+    this._drain();
+  }
+
+  _onExit(child, reason, options = {}) {
     if (this.child !== child) return;
     this.child = null;
-    for (const [, pending] of this.pending) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error(reason));
+    if (this.healthy) {
+      this.spawnFailures = 0;
+      this.nextSpawnAt = 0;
+    } else {
+      this._recordSpawnFailure();
     }
-    this.pending.clear();
+    this.healthy = false;
+
+    const running = this.running;
+    this.running = null;
+    if (running) {
+      if (running.timer) clearTimeout(running.timer);
+      if (running.hardTimer) clearTimeout(running.hardTimer);
+      running.timer = null;
+      running.hardTimer = null;
+      if (!running.settled) {
+        running.settled = true;
+        running.status = 'done';
+        if (running.isWrite) {
+          running.reject(
+            new AgentError(
+              'INDETERMINATE',
+              `${reason} Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`,
+              { indeterminate: true, command: running.cmd },
+            ),
+          );
+        } else {
+          running.reject(new AgentError(options.code || 'AGENT_EXITED', reason, { command: running.cmd }));
+        }
+      }
+    }
+
+    if (this.queue.length) {
+      const queued = this.queue.splice(0);
+      for (const entry of queued) {
+        if (entry.settled) continue;
+        entry.settled = true;
+        entry.status = 'done';
+        entry.reject(new AgentError('AGENT_EXITED', reason, { command: entry.cmd }));
+      }
+    }
   }
 
-  request(cmd, args, timeoutMs = 15000) {
+  request(cmd, args, timeoutMs = 15000, options = {}) {
     return new Promise((resolve, reject) => {
-      let child;
-      try {
-        child = this._spawn();
-      } catch (err) {
-        reject(err);
+      if (this.disposed) {
+        reject(new AgentError('AGENT_EXITED', 'Server dihentikan.', { command: cmd }));
         return;
       }
-      const id = this.nextId++;
-      const timer = setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`Timeout menunggu respon agent PowerShell (${cmd}).`));
-          try {
-            this.kill('Agent PowerShell dihentikan karena timeout.');
-          } catch {}
-        }
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      try {
-        child.stdin.write(JSON.stringify({ id, cmd, args }) + '\n');
-      } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(new Error(`Gagal mengirim perintah ke agent PowerShell: ${err.message}`));
+      if (this.queue.length >= this.maxQueue) {
+        reject(
+          new AgentError('AGENT_BUSY', `Agent PowerShell sibuk; antrean penuh untuk perintah (${cmd}).`, {
+            command: cmd,
+          }),
+        );
+        return;
       }
+      const isWrite = options.write != null ? Boolean(options.write) : this.writeCommands.has(cmd);
+      const entry = {
+        id: this.nextId++,
+        cmd,
+        args,
+        timeoutMs,
+        isWrite,
+        resolve,
+        reject,
+        status: 'queued',
+        settled: false,
+        timer: null,
+        hardTimer: null,
+      };
+      this.queue.push(entry);
+      this._drain();
     });
+  }
+
+  _drain() {
+    if (this.running || this.disposed) return;
+    if (!this.queue.length) return;
+    let child;
+    try {
+      child = this._spawn();
+    } catch (err) {
+      const queued = this.queue.splice(0);
+      for (const entry of queued) {
+        if (entry.settled) continue;
+        entry.settled = true;
+        entry.status = 'done';
+        entry.reject(err);
+      }
+      return;
+    }
+    const entry = this.queue.shift();
+    entry.status = 'running';
+    this.running = entry;
+    entry.timer = setTimeout(() => this._onTimeout(entry), entry.timeoutMs);
+    try {
+      child.stdin.write(JSON.stringify({ id: entry.id, cmd: entry.cmd, args: entry.args }) + '\n');
+    } catch (err) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = null;
+      if (this.running === entry) this.running = null;
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.status = 'done';
+        entry.reject(
+          new AgentError('AGENT_EXITED', `Gagal mengirim perintah ke agent PowerShell: ${err.message}`, {
+            command: entry.cmd,
+          }),
+        );
+      }
+      this._drain();
+    }
   }
 
   kill(reason = 'Agent PowerShell dihentikan.') {
     const child = this.child;
     this.child = null;
-    for (const [, pending] of this.pending) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error(reason));
+    const entries = [];
+    if (this.running) {
+      entries.push(this.running);
+      this.running = null;
     }
-    this.pending.clear();
+    entries.push(...this.queue.splice(0));
+    for (const entry of entries) {
+      if (entry.timer) clearTimeout(entry.timer);
+      if (entry.hardTimer) clearTimeout(entry.hardTimer);
+      entry.timer = null;
+      entry.hardTimer = null;
+      if (entry.settled) continue;
+      entry.settled = true;
+      entry.status = 'done';
+      if (entry.isWrite) {
+        entry.reject(
+          new AgentError(
+            'INDETERMINATE',
+            `${reason} Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`,
+            { indeterminate: true, command: entry.cmd },
+          ),
+        );
+      } else {
+        entry.reject(new AgentError('AGENT_EXITED', reason, { command: entry.cmd }));
+      }
+    }
     if (child) {
       try {
         child.kill();
@@ -212,6 +417,7 @@ class Agent {
   }
 
   dispose() {
+    this.disposed = true;
     this.kill('Server dihentikan.');
   }
 }
@@ -238,7 +444,13 @@ function runOpsScript(scriptPath, payload, timeoutMs) {
       try {
         child.kill();
       } catch {}
-      reject(new Error('Operasi timeout — proses PowerShell dihentikan. Periksa status VM sebelum mencoba lagi.'));
+      reject(
+        new AgentError(
+          'INDETERMINATE',
+          'Operasi timeout, proses PowerShell dihentikan. Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.',
+          { indeterminate: true },
+        ),
+      );
     }, timeoutMs);
 
     child.stdout.on('data', (chunk) => {
@@ -252,7 +464,7 @@ function runOpsScript(scriptPath, payload, timeoutMs) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      reject(new Error(`Gagal menjalankan PowerShell: ${err.message}`));
+      reject(new AgentError('INTERNAL', `Gagal menjalankan PowerShell: ${err.message}`));
     });
     child.on('close', (code) => {
       if (finished) return;
@@ -271,13 +483,13 @@ function runOpsScript(scriptPath, payload, timeoutMs) {
       }
       if (!parsed) {
         const detail = stderr.trim() || stdout.trim().slice(-600) || 'Tidak ada output.';
-        reject(new Error(`Operasi gagal dijalankan (kode ${code ?? '?'}): ${detail}`));
+        reject(new AgentError('INTERNAL', `Operasi gagal dijalankan (kode ${code ?? '?'}): ${detail}`));
         return;
       }
       if (parsed.ok) {
         resolve(parsed.data || {});
       } else {
-        reject(new Error(parsed.error || 'Operasi gagal.'));
+        reject(new AgentError(parsed.code || 'INTERNAL', parsed.error || 'Operasi gagal.'));
       }
     });
   });

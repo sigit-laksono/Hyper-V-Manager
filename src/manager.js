@@ -1,5 +1,19 @@
 import { EventEmitter } from 'node:events';
 import { VERSION } from './config.js';
+import {
+  CHECKPOINT_ID_MAX_LENGTH,
+  CHECKPOINT_NAME_MAX_LENGTH,
+  CPU_COUNT_MAX,
+  CPU_COUNT_MIN,
+  DISK_MAX_GB,
+  DISK_MIN_GB,
+  ISO_PATH_MAX_LENGTH,
+  MEMORY_MAX_MB,
+  MEMORY_MIN_MB,
+  STORAGE_PATH_MAX_LENGTH,
+  SWITCH_NAME_MAX_LENGTH,
+  VM_NAME_MAX_LENGTH,
+} from './limits.js';
 
 export const ACTIONS = ['start', 'shutdown', 'turnoff', 'restart', 'reset', 'pause', 'resume', 'save'];
 
@@ -39,18 +53,59 @@ const PERMISSION_RE = /required permission|access is denied|akses ditolak|0x8007
 export function cleanError(err) {
   let msg = (err && err.message ? err.message : String(err ?? 'Kesalahan tidak diketahui.')).trim();
   msg = msg.replace(/\r?\n+/g, ' ').replace(/\s{2,}/g, ' ');
-  if (PERMISSION_RE.test(msg) && !msg.includes('Jalankan server sebagai Administrator')) {
-    msg += ' — Jalankan server sebagai Administrator (gunakan start.ps1) agar dapat mengelola Hyper-V.';
+  const isPermission = err?.code === 'PERMISSION' || PERMISSION_RE.test(msg);
+  if (isPermission && !msg.includes('Jalankan server sebagai Administrator')) {
+    msg += ' Jalankan server sebagai Administrator (gunakan start.ps1) agar dapat mengelola Hyper-V.';
   }
   if (!msg) msg = 'Kesalahan tidak diketahui.';
   return msg;
+}
+
+const CODE_HTTP_STATUS = Object.freeze({
+  INVALID_INPUT: 400,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  PERMISSION: 403,
+  TIMEOUT: 504,
+  AGENT_TIMEOUT: 504,
+  AGENT_BUSY: 503,
+  AGENT_EXITED: 503,
+  INTERNAL: 500,
+});
+
+export function httpStatusForError(err, fallback = 500) {
+  if (err instanceof UserError && Number.isInteger(err.status)) return err.status;
+  if (err?.code && Object.prototype.hasOwnProperty.call(CODE_HTTP_STATUS, err.code)) {
+    return CODE_HTTP_STATUS[err.code];
+  }
+  if (Number.isInteger(err?.status)) return err.status;
+  return fallback;
+}
+
+export function statusForError(err, fallback = 500) {
+  return httpStatusForError(err, fallback);
+}
+
+function errorExtra(err) {
+  const extra = {};
+  if (err?.code) extra.code = err.code;
+  if (err?.indeterminate) extra.indeterminate = true;
+  return extra;
+}
+
+function indeterminateMessage(err, message) {
+  if (!(err?.indeterminate || err?.code === 'INDETERMINATE')) return message;
+  if (/verifikasi status|periksa status/i.test(message)) return message;
+  return `${message} Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`;
 }
 
 export function validateCreateSpec(input) {
   if (!input || typeof input !== 'object') throw new UserError('Data VM tidak valid.', 400);
   const name = String(input.name ?? '').trim();
   if (!name) throw new UserError('Nama VM wajib diisi.', 400);
-  if (name.length > 100) throw new UserError('Nama VM maksimal 100 karakter.', 400);
+  if (name.length > VM_NAME_MAX_LENGTH) {
+    throw new UserError(`Nama VM maksimal ${VM_NAME_MAX_LENGTH} karakter.`, 400);
+  }
   if (/[\\/:*?"<>|]/.test(name)) throw new UserError('Nama VM mengandung karakter yang tidak diizinkan (\\ / : * ? " < > |).', 400);
   if (/^\.+$/.test(name)) throw new UserError('Nama VM tidak boleh hanya berisi titik.', 400);
 
@@ -58,19 +113,19 @@ export function validateCreateSpec(input) {
   if (generation !== 1 && generation !== 2) throw new UserError('Generasi VM harus 1 atau 2.', 400);
 
   const cpuCount = Number(input.cpuCount);
-  if (!Number.isInteger(cpuCount) || cpuCount < 1 || cpuCount > 240) {
-    throw new UserError('Jumlah CPU virtual harus berupa angka bulat antara 1 dan 240.', 400);
+  if (!Number.isInteger(cpuCount) || cpuCount < CPU_COUNT_MIN || cpuCount > CPU_COUNT_MAX) {
+    throw new UserError(`Jumlah CPU virtual harus berupa angka bulat antara ${CPU_COUNT_MIN} dan ${CPU_COUNT_MAX}.`, 400);
   }
 
   const memoryMB = Number(input.memoryMB);
-  if (!Number.isFinite(memoryMB) || memoryMB < 32 || memoryMB > 4194304) {
-    throw new UserError('Memori startup tidak valid (minimal 32 MB).', 400);
+  if (!Number.isFinite(memoryMB) || memoryMB < MEMORY_MIN_MB || memoryMB > MEMORY_MAX_MB) {
+    throw new UserError(`Memori startup tidak valid (minimal ${MEMORY_MIN_MB} MB, maksimal ${MEMORY_MAX_MB} MB).`, 400);
   }
   if (!Number.isInteger(memoryMB)) throw new UserError('Memori startup harus berupa angka bulat (MB).', 400);
 
   const diskGB = Number(input.diskGB);
-  if (!Number.isInteger(diskGB) || diskGB < 1 || diskGB > 65536) {
-    throw new UserError('Ukuran disk harus berupa angka bulat antara 1 dan 65536 GB.', 400);
+  if (!Number.isInteger(diskGB) || diskGB < DISK_MIN_GB || diskGB > DISK_MAX_GB) {
+    throw new UserError(`Ukuran disk harus berupa angka bulat antara ${DISK_MIN_GB} dan ${DISK_MAX_GB} GB.`, 400);
   }
 
   const dynamicMemory = Boolean(input.dynamicMemory);
@@ -82,7 +137,10 @@ export function validateCreateSpec(input) {
     if (!Number.isInteger(memoryMinMB) || !Number.isInteger(memoryMaxMB)) {
       throw new UserError('Memori minimum dan maksimum harus berupa angka bulat (MB).', 400);
     }
-    if (memoryMinMB < 32) throw new UserError('Memori minimum dinamis minimal 32 MB.', 400);
+    if (memoryMinMB < MEMORY_MIN_MB) throw new UserError(`Memori minimum dinamis minimal ${MEMORY_MIN_MB} MB.`, 400);
+    if (memoryMaxMB > MEMORY_MAX_MB) {
+      throw new UserError(`Memori maksimum dinamis maksimal ${MEMORY_MAX_MB} MB.`, 400);
+    }
     if (memoryMaxMB < memoryMinMB) throw new UserError('Memori maksimum harus lebih besar atau sama dengan memori minimum.', 400);
     if (memoryMB < memoryMinMB || memoryMB > memoryMaxMB) {
       throw new UserError('Memori startup harus berada di antara memori minimum dan maksimum.', 400);
@@ -90,11 +148,11 @@ export function validateCreateSpec(input) {
   }
 
   const storagePath = String(input.storagePath ?? '').trim();
-  if (storagePath.length > 500) throw new UserError('Lokasi penyimpanan terlalu panjang.', 400);
+  if (storagePath.length > STORAGE_PATH_MAX_LENGTH) throw new UserError('Lokasi penyimpanan terlalu panjang.', 400);
   const switchName = String(input.switchName ?? '').trim();
-  if (switchName.length > 100) throw new UserError('Nama switch terlalu panjang.', 400);
+  if (switchName.length > SWITCH_NAME_MAX_LENGTH) throw new UserError('Nama switch terlalu panjang.', 400);
   const isoPath = String(input.isoPath ?? '').trim();
-  if (isoPath.length > 500) throw new UserError('Lokasi ISO terlalu panjang.', 400);
+  if (isoPath.length > ISO_PATH_MAX_LENGTH) throw new UserError('Lokasi ISO terlalu panjang.', 400);
 
   return {
     name,
@@ -129,15 +187,37 @@ export class Manager extends EventEmitter {
     this.lastFingerprint = '';
     this.pollTimer = null;
     this.pollPromise = null;
+    this.demand = 0;
     this.stopped = false;
   }
 
   start() {
-    this.poll().catch(() => {});
-    this.pollTimer = setInterval(() => {
-      this.poll().catch(() => {});
-    }, this.config.pollIntervalMs);
-    if (typeof this.pollTimer.unref === 'function') this.pollTimer.unref();
+    this.stopped = false;
+    const shouldPoll = this.demand > 0 && !this.pollTimer;
+    this._syncPollTimer(shouldPoll);
+  }
+
+  setDemand(count) {
+    const next = Number.isFinite(Number(count)) ? Math.max(0, Math.floor(Number(count))) : 0;
+    const prev = this.demand;
+    this.demand = next;
+    if (this.stopped) return;
+    this._syncPollTimer(prev <= 0 && next > 0);
+  }
+
+  _syncPollTimer(triggerImmediate = false) {
+    if (this.stopped || this.demand <= 0) {
+      if (this.pollTimer) clearInterval(this.pollTimer);
+      this.pollTimer = null;
+      return;
+    }
+    if (!this.pollTimer) {
+      this.pollTimer = setInterval(() => {
+        this.poll().catch(() => {});
+      }, this.config.pollIntervalMs);
+      if (typeof this.pollTimer.unref === 'function') this.pollTimer.unref();
+    }
+    if (triggerImmediate) this.poll().catch(() => {});
   }
 
   stop() {
@@ -203,7 +283,7 @@ export class Manager extends EventEmitter {
   }
 
   async refresh() {
-    if (this.pollPromise) {
+    while (this.pollPromise) {
       try {
         await this.pollPromise;
       } catch {}
@@ -262,7 +342,9 @@ export class Manager extends EventEmitter {
       failure = err;
     }
 
+    let failureMessage = null;
     if (failure) {
+      failureMessage = indeterminateMessage(failure, cleanError(failure));
       this.audit.add({
         user: user.username,
         role: user.role,
@@ -270,7 +352,7 @@ export class Manager extends EventEmitter {
         target: canonical,
         detail: auditDetail,
         result: 'error',
-        message: cleanError(failure),
+        message: failureMessage,
         ip,
       });
     } else {
@@ -293,8 +375,11 @@ export class Manager extends EventEmitter {
     this.emit('vmChanged', canonical);
 
     if (failure) {
-      const status = failure instanceof UserError ? failure.status : 500;
-      throw new UserError(cleanError(failure), status);
+      throw new UserError(
+        failureMessage || cleanError(failure),
+        httpStatusForError(failure, 500),
+        errorExtra(failure),
+      );
     }
     return { ok: true, message: result?.message || 'Berhasil.' };
   }
@@ -326,7 +411,9 @@ export class Manager extends EventEmitter {
   async createCheckpoint(vmName, name, user, ip) {
     const vm = this._findVm(vmName);
     const cpName = typeof name === 'string' ? name.trim() : '';
-    if (cpName.length > 100) throw new UserError('Nama checkpoint maksimal 100 karakter.', 400);
+    if (cpName.length > CHECKPOINT_NAME_MAX_LENGTH) {
+      throw new UserError(`Nama checkpoint maksimal ${CHECKPOINT_NAME_MAX_LENGTH} karakter.`, 400);
+    }
     return this._executeLocked({
       vmName: vm.name,
       lockAction: 'checkpoint-create',
@@ -342,7 +429,7 @@ export class Manager extends EventEmitter {
   async applyCheckpoint(vmName, checkpointId, user, ip) {
     const vm = this._findVm(vmName);
     const id = String(checkpointId || '').trim();
-    if (!id || id.length > 80) throw new UserError('ID checkpoint tidak valid.', 400);
+    if (!id || id.length > CHECKPOINT_ID_MAX_LENGTH) throw new UserError('ID checkpoint tidak valid.', 400);
     return this._executeLocked({
       vmName: vm.name,
       lockAction: 'checkpoint-apply',
@@ -357,7 +444,7 @@ export class Manager extends EventEmitter {
   async deleteCheckpoint(vmName, checkpointId, user, ip) {
     const vm = this._findVm(vmName);
     const id = String(checkpointId || '').trim();
-    if (!id || id.length > 80) throw new UserError('ID checkpoint tidak valid.', 400);
+    if (!id || id.length > CHECKPOINT_ID_MAX_LENGTH) throw new UserError('ID checkpoint tidak valid.', 400);
     return this._executeLocked({
       vmName: vm.name,
       lockAction: 'checkpoint-delete',
@@ -385,17 +472,18 @@ export class Manager extends EventEmitter {
       try {
         result = await this.service.createVm(spec);
       } catch (err) {
+        const message = indeterminateMessage(err, cleanError(err));
         this.audit.add({
           user: user.username,
           role: user.role,
           action: 'vm.create',
           target: spec.name,
           result: 'error',
-          message: cleanError(err),
+          message,
           ip,
         });
         await this.refresh().catch(() => {});
-        throw new UserError(cleanError(err), 500);
+        throw new UserError(message, httpStatusForError(err, 500), errorExtra(err));
       }
       this.audit.add({
         user: user.username,
@@ -434,8 +522,7 @@ export class Manager extends EventEmitter {
     try {
       return await this.service.details(vmName);
     } catch (err) {
-      const msg = cleanError(err);
-      throw new UserError(msg, /tidak ditemukan/i.test(msg) ? 404 : 500);
+      throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
     }
   }
 
@@ -443,7 +530,7 @@ export class Manager extends EventEmitter {
     try {
       return await this.service.switches();
     } catch (err) {
-      throw new UserError(cleanError(err), 500);
+      throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
     }
   }
 }
