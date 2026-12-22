@@ -4,7 +4,7 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import { defineConfig, globalIgnores } from 'eslint/config';
 
 export default defineConfig([
-  globalIgnores(['dist/', 'node_modules/', 'anti-slop/', 'Docs/', 'data/', 'coverage/']),
+  globalIgnores(['dist/', 'node_modules/', 'Docs/', 'data/', 'coverage/']),
   js.configs.recommended,
   {
     files: ['**/*.{js,jsx,mjs}'],

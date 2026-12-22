@@ -9,6 +9,7 @@ import { UserStore, SessionStore } from '../src/auth.js';
 import { AuditLog } from '../src/audit.js';
 import { DemoService } from '../src/demo.js';
 import { Manager } from '../src/manager.js';
+import { VERSION } from '../src/config.js';
 import { makeTempDir, removeTempDir, makeTestConfig, delay } from './helpers.js';
 
 const CSRF = { 'x-requested-with': 'hyperv-web' };
@@ -172,6 +173,7 @@ test('integration HTTP: login sukses, cookie HttpOnly, dan logout', async () => 
     assert.equal(res.json.user.username, 'admin');
     assert.equal(res.json.user.role, 'admin');
     assert.equal(res.json.demo, true);
+    assert.equal(res.json.version, VERSION);
     assert.ok(cookie, 'cookie sesi harus dikirim');
     assert.match(setCookie, /HttpOnly/i);
     assert.match(setCookie, /SameSite=Lax/i);
@@ -181,6 +183,7 @@ test('integration HTTP: login sukses, cookie HttpOnly, dan logout', async () => 
     const me = await request(ctx.port, { urlPath: '/api/me', headers: { cookie } });
     assert.equal(me.status, 200);
     assert.equal(me.json.user.username, 'admin');
+    assert.equal(me.json.version, VERSION);
 
     const logout = await request(ctx.port, {
       method: 'POST',

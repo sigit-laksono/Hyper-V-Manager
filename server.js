@@ -1,13 +1,22 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
-import { loadConfig, ensureDataDir, USERS_FILE, AUDIT_FILE, SCRIPTS_DIR, VERSION } from './src/config.js';
+import path from 'node:path';
+import { loadConfig, ensureDataDir, USERS_FILE, AUDIT_FILE, SCRIPTS_DIR, PUBLIC_DIR, VERSION } from './src/config.js';
 import { UserStore, SessionStore, generatePassword } from './src/auth.js';
 import { AuditLog } from './src/audit.js';
 import { HyperVService } from './src/hyperv.js';
 import { DemoService } from './src/demo.js';
 import { Manager, cleanError } from './src/manager.js';
 import { createRequestHandler } from './src/app.js';
+
+const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
+if (!Number.isFinite(nodeMajor) || nodeMajor < 20) {
+  console.error(`HyperV Web Manager membutuhkan Node.js 20 atau lebih baru (terdeteksi v${process.versions.node}).`);
+  console.error('Instal atau upgrade Node.js dari https://nodejs.org lalu jalankan lagi.');
+  process.exit(1);
+}
 
 function parseArgs(argv) {
   const opts = { demo: false, help: false, host: undefined, port: undefined };
@@ -83,12 +92,27 @@ async function main() {
     return;
   }
 
+  const distIndex = path.join(PUBLIC_DIR, 'index.html');
+  if (!fs.existsSync(distIndex)) {
+    console.error('');
+    console.error(`  Frontend belum di-build: ${distIndex} tidak ditemukan.`);
+    console.error('  Jalankan "npm install" (sekali) lalu "npm run build", kemudian jalankan server lagi.');
+    console.error('');
+    process.exit(1);
+  }
+
   ensureDataDir();
   const overrides = {};
   if (opts.host !== undefined) overrides.host = opts.host;
   if (opts.port !== undefined) overrides.port = Number.parseInt(opts.port, 10);
   const config = loadConfig(overrides);
   const demo = opts.demo;
+
+  if ((config.host === '0.0.0.0' || config.host === '::') && !config.cookieSecure) {
+    console.warn('');
+    console.warn(`  [PERINGATAN] Server terikat ke ${config.host} dengan cookieSecure=false.`);
+    console.warn('                HTTP tidak terenkripsi; gunakan hanya di LAN tepercaya atau di belakang reverse proxy HTTPS.');
+  }
 
   let users;
   try {

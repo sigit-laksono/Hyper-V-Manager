@@ -11,6 +11,7 @@
     "user": "node cli.js user",
     "dev": "vite",
     "build": "vite build",
+    "build:check": "npm run build && git diff --exit-code -- dist",
     "preview": "vite preview",
     "test": "node --test",
     "test:watch": "node --test --watch",

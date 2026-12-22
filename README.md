@@ -274,11 +274,19 @@ File `config.json` dibuat otomatis saat pertama kali server dijalankan (contoh a
 
 Argumen CLI `--port` / `--host` menimpa nilai di `config.json`.
 
+> Jika `host` diisi `0.0.0.0` atau `::` sementara `cookieSecure` masih `false`, server mencetak peringatan di konsol karena trafik HTTP tidak terenkripsi.
+
 Folder `data/` berisi:
 
 - `users.json` — akun pengguna & hash password (dibuat saat pertama run / lewat CLI).
 - `audit.log` — catatan audit JSON Lines aktif (login, logout, aksi VM, checkpoint, error, aksi pengguna CLI).
 - `audit.log.1`, `audit.log.2`, … — file audit hasil rotasi (maksimal `auditMaxFiles` total file). Salin folder `data/` bila perlu backup sebelum file lama terbuang oleh rotasi.
+
+Batasi izin folder `data/` agar hanya akun yang menjalankan server dan administrator yang bisa membacanya. Contoh di PowerShell (jalankan sekali; `S-1-5-18` = SYSTEM, `S-1-5-32-544` = Administrators):
+
+```powershell
+icacls data /inheritance:r /grant:r "$env:USERNAME:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F"
+```
 
 ---
 
@@ -292,6 +300,8 @@ Folder `data/` berisi:
 | **Port sudah dipakai** | Jalankan dengan port lain: `.\start.ps1 -Port 9000` atau ubah `config.json`. |
 | Script `start.ps1` diblokir execution policy | Jalankan `powershell -ExecutionPolicy Bypass -File .\start.ps1`. |
 | Lupa password admin / tidak bisa login | Saat server berhenti: `node cli.js user passwd admin` lalu ketik password baru saat diminta (tersembunyi), atau pakai `HV_PASSWORD`. Jika file pengguna rusak/hilang, hapus `data/users.json` saat server berhenti lalu jalankan lagi untuk membuat admin acak baru. |
+| Pesan **"Frontend belum di-build"** / `dist/index.html` tidak ditemukan | Jalankan `npm install` lalu `npm run build` (atau `.\start.ps1` yang menawarkan build otomatis), kemudian jalankan server lagi. |
+| Node.js terlalu lama | `start.ps1` dan `server.js` menolak Node.js di bawah versi 20. Upgrade dari <https://nodejs.org>. |
 | **"Terlalu banyak percobaan login yang gagal"** (HTTP 429) | Batas 8 kegagalan/10 menit per IP atau 10 kegagalan/15 menit per username. Tunggu jendela waktu berakhir, atau restart server untuk mereset penghitung di memori (map juga dipangkas otomatis dan dibatasi 1000 entri). |
 | Semua pengguna logout sendiri setelah server di-restart | Normal: sesi disimpan di memori server. Login kembali. |
 | **Shutdown** tidak mematikan VM | Guest OS tidak merespons perintah shutdown (integration services belum aktif / OS belum siap). Gunakan **Turn Off** bila terpaksa, atau instal/aktifkan Integration Services di guest. |
@@ -307,8 +317,12 @@ Folder `data/` berisi:
 hyperv-manager/
 ├─ server.js            # Entry point HTTP server + CLI (--demo, --port, --host)
 ├─ cli.js               # Manajemen pengguna (add/list/passwd/role/remove)
-├─ start.ps1            # Helper Windows: elevasi UAC, firewall, jalankan server
+├─ start.ps1            # Helper Windows: cek Node/build, elevasi UAC, firewall, jalankan server
 ├─ config.example.json  # Contoh konfigurasi
+├─ DESIGN.md            # Arah desain & alasan keputusan visual
+├─ eslint.config.js     # Konfigurasi ESLint backend + frontend
+├─ .github/workflows/ci.yml # CI: lint, test, build + cek sinkronisasi dist
+├─ Docs/                # Roadmap milestone (ard.md + task.md) dan Docs/audit/
 ├─ scripts/
 │  ├─ agent.ps1         # Agent PowerShell persisten (JSON-line): snapshot, details, switches, aksi cepat
 │  └─ ops.ps1           # Operasi panjang/atomik: restart graceful, checkpoint, create/delete VM
@@ -319,8 +333,10 @@ hyperv-manager/
 │  ├─ demo.js           # Layanan tiruan untuk mode demo
 │  ├─ auth.js           # Hash scrypt, UserStore, SessionStore
 │  ├─ audit.js          # Audit log JSONL berotasi + ring buffer & antrean tulis async
-│  └─ config.js         # Path & pemuatan konfigurasi
-├─ web/                  # Sumber frontend React + Astryx (Vite)
+│  ├─ limits.js         # Batas validasi input yang dipakai Node & PowerShell
+│  └─ config.js         # Path, versi dari package.json, dan pemuatan konfigurasi
+├─ test/                # Unit + integration test (node:test), memakai data sementara
+├─ web/                 # Sumber frontend React + Astryx (Vite)
 │  ├─ index.html
 │  ├─ public/favicon.svg
 │  └─ src/
@@ -330,8 +346,9 @@ hyperv-manager/
 │     ├─ api.js          # fetch wrapper + header CSRF
 │     ├─ constants.js    # Metadata status, filter, label aksi
 │     ├─ format.js       # Format byte, waktu, uptime, persen
+│     ├─ reconcile.js    # Rekonsiliasi daftar VM agar referensi stabil
 │     ├─ styles/app.css  # Penyesuaian layout di atas token tema Astryx
-│     └─ components/     # TopBar, StatsCards, VmGrid/VmCard, VmDrawer, Modals, dll.
+│     └─ components/     # TopBar, StatsCards, VmGrid/VmCard, VmDrawer, Modals, ErrorBoundary, dll.
 ├─ dist/                 # Hasil build Vite (di-commit; disajikan server)
 ├─ vite.config.js        # Build ke ../dist, dev server + proxy /api
 └─ data/                 # Dibuat saat runtime: users.json, audit.log (jangan di-commit)
@@ -349,9 +366,10 @@ npm run test:watch  # test mode watch saat mengembangkan
 npm run lint        # cek lint backend + frontend
 npm run lint:fix    # perbaiki error lint yang bisa otomatis
 npm run build       # build ulang frontend ke dist/
+npm run build:check # build lalu gagal bila dist/ berbeda dari source
 ```
 
-Test mencakup autentikasi/sesi, konfigurasi, audit log + rotasi, manajemen VM (validasi, lock 409, audit), normalisasi/parsing agent, handler HTTP (login, CSRF, role, SSE, rate limit, header statis), dan aset statis. CI di `.github/workflows/ci.yml` menjalankan `npm ci`, `npm run lint`, `npm test`, dan `npm run build` pada Node 22 dan 24 untuk setiap push/PR.
+Test mencakup autentikasi/sesi, konfigurasi, audit log + rotasi, manajemen VM (validasi, lock 409, audit), normalisasi/parsing agent, handler HTTP (login, CSRF, role, SSE, rate limit, header statis), dan aset statis. CI di `.github/workflows/ci.yml` menjalankan `npm ci`, `npm run lint`, `npm test`, dan `npm run build:check` pada Node 22 dan 24 untuk setiap push/PR.
 
 Untuk mengarahkan data atau config ke lokasi lain (mis. saat pengujian manual), gunakan variabel lingkungan `HV_DATA_DIR` dan `HV_CONFIG_FILE`.
 
@@ -369,7 +387,8 @@ npx astryx doctor --built dist
 ```
 
 - Jalankan backend terpisah saat development: `node server.js --demo` (port 8787), lalu buka `http://localhost:5173`.
-- Setelah mengubah kode di `web/`, jalankan `npm run build` dan **commit folder `dist/`** agar deployment tanpa npm tetap jalan.
+- Kebijakan `dist/`: folder ini **tetap di-commit** agar deployment tanpa npm tetap jalan. Setelah mengubah kode di `web/`, jalankan `npm run build` dan commit `dist/`. Untuk memastikan build tidak tertinggal, `npm run build:check` membangun ulang lalu gagal bila ada perbedaan di `dist/`; CI menjalankan langkah yang sama.
+- Arah desain dan alasan keputusan visual ada di `DESIGN.md`; laporan audit desain lama ada di `Docs/audit/`.
 - Ikuti panduan Astryx di `AGENTS.md` (komponen Astryx, token tema, tanpa `<div>` mentah / warna hex). Ikon memakai `lucide-react`.
 
 ---
@@ -379,6 +398,7 @@ npx astryx doctor --built dist
 - **Tidak ada konsol VM tertanam** (VMConnect/noVNC) — untuk melihat layar/console VM gunakan Hyper-V Manager/VMConnect, RDP, atau SSH ke guest.
 - Fokus pada siklus hidup VM, checkpoint, dan pembuatan VM dasar. Belum ada: ubah CPU/RAM/disk setelah VM dibuat, kelola virtual switch/hardware tambahan, live migration, export/import, rename VM, atau pengaturan checkpoint otomatis.
 - Mengelola Hyper-V di **satu host lokal** (tempat server berjalan); belum multi-host.
+- Manajemen pengguna (tambah, ubah peran, hapus, ganti password) hanya lewat CLI `node cli.js`; belum ada halaman admin pengguna di UI.
 - Pembuatan VM: satu hard disk dinamis (VHDX), satu adapter jaringan pada virtual switch yang dipilih, ISO opsional. Untuk Generasi 2 gunakan ISO yang mendukung UEFI.
 - Semua operasi berjalan di bawah akun Windows yang menjalankan server (Administrator), bukan impersonasi per pengguna aplikasi.
 - Sesi login hilang saat server di-restart — sesi memang sengaja disimpan di memori untuk alat LAN ini. Mengganti password atau menghapus pengguna langsung memutus sesi pengguna tersebut tanpa restart.
@@ -397,6 +417,7 @@ node server.js --demo
 # Frontend (hanya saat mengubah UI)
 npm run dev                 # dev server Vite + proxy /api
 npm run build               # build ulang dist/
+npm run build:check         # build + pastikan dist/ sinkron dengan source
 
 # Pengujian & kualitas kode
 npm test

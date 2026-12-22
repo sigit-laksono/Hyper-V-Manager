@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig, ensureDataDir, DEFAULT_CONFIG } from '../src/config.js';
+import { loadConfig, ensureDataDir, DEFAULT_CONFIG, VERSION } from '../src/config.js';
 import { makeTempDir, removeTempDir, makeTestConfig } from './helpers.js';
 
 function setup() {
@@ -133,6 +133,16 @@ test('ensureDataDir membuat direktori data yang diberikan', () => {
   } finally {
     ctx.cleanup();
   }
+});
+
+test('VERSION dibaca dari package.json', () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(VERSION, pkg.version);
+});
+
+test('config.example.json sinkron dengan DEFAULT_CONFIG', () => {
+  const example = JSON.parse(fs.readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
+  assert.deepEqual(example, DEFAULT_CONFIG);
 });
 
 test('makeTestConfig menghasilkan konfigurasi uji yang aman', () => {

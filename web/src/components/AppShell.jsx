@@ -43,7 +43,7 @@ export default function AppShell() {
         </HStack>
       </Stack>
       <Stack as="footer" className="app-footer" direction="horizontal" hAlign="center" gap={2}>
-        <Text type="supporting">HyperV Web Manager v{version || '1.0.0'}</Text>
+        <Text type="supporting">HyperV Web Manager{version ? ` v${version}` : ''}</Text>
       </Stack>
       <Suspense fallback={lazyOpen ? <LazyFallback /> : null}>
         <VmDrawer />

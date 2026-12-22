@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PACKAGE_JSON = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 export const ROOT = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(ROOT, 'dist');
@@ -15,7 +16,7 @@ export const CONFIG_FILE = process.env.HV_CONFIG_FILE
   : path.join(ROOT, 'config.json');
 export const USERS_FILE = path.join(DATA_DIR, 'users.json');
 export const AUDIT_FILE = path.join(DATA_DIR, 'audit.log');
-export const VERSION = '1.0.0';
+export const VERSION = String(PACKAGE_JSON.version ?? '');
 
 export const DEFAULT_CONFIG = {
   host: '0.0.0.0',

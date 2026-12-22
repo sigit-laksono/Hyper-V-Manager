@@ -33,5 +33,5 @@ jobs:
       - name: Test coverage (opsional, tanpa threshold)
         run: npm run test:coverage
 
-      - name: Build
-        run: npm run build
+      - name: Build & verifikasi dist
+        run: npm run build:check

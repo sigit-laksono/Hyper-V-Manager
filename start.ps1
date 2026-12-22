@@ -111,6 +111,58 @@ if (-not (Test-Path -LiteralPath $serverJs)) {
   exit 1
 }
 
+# --- Cek versi Node.js (>= 20) ----------------------------------------------
+$nodeVersionText = ''
+try { $nodeVersionText = ([string](& $nodeExe -v 2>$null | Select-Object -First 1)).Trim() } catch {}
+$nodeMajor = 0
+if ($nodeVersionText -match '^v?(\d+)') { $nodeMajor = [int]$Matches[1] }
+if ($nodeMajor -lt 20) {
+  $found = if ($nodeVersionText) { $nodeVersionText } else { 'tidak diketahui' }
+  Write-Host "Node.js yang ditemukan versi $found; HyperV Web Manager membutuhkan Node.js 20 atau lebih baru." -ForegroundColor Red
+  Write-Host 'Instal atau upgrade Node.js dari https://nodejs.org lalu coba lagi.' -ForegroundColor Red
+  Read-Host 'Tekan Enter untuk menutup'
+  exit 1
+}
+
+# --- Cek build frontend & dependensi build ----------------------------------
+$distIndex = Join-Path $scriptDir 'dist\index.html'
+$nodeModules = Join-Path $scriptDir 'node_modules'
+if (-not (Test-Path -LiteralPath $distIndex)) {
+  Write-Host 'Frontend belum di-build: dist\index.html tidak ditemukan.' -ForegroundColor Yellow
+  if (-not (Test-Path -LiteralPath $nodeModules)) {
+    Write-Host 'Dependensi build juga belum terpasang (node_modules tidak ditemukan).' -ForegroundColor Yellow
+    Write-Host 'Jalankan dari folder proyek:' -ForegroundColor Yellow
+    Write-Host '  npm install' -ForegroundColor Cyan
+    Write-Host '  npm run build' -ForegroundColor Cyan
+    Read-Host 'Tekan Enter untuk menutup'
+    exit 1
+  }
+  $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+  if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+  if (-not $npmCmd) {
+    Write-Host 'npm tidak ditemukan di PATH. Instal Node.js (termasuk npm), lalu jalankan: npm install; npm run build' -ForegroundColor Red
+    Read-Host 'Tekan Enter untuk menutup'
+    exit 1
+  }
+  Write-Host 'Menjalankan "npm run build" otomatis...' -ForegroundColor Yellow
+  Push-Location -LiteralPath $scriptDir
+  $buildExit = 0
+  try {
+    & $npmCmd.Source run build
+    $buildExit = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
+  if ($buildExit -ne 0 -or -not (Test-Path -LiteralPath $distIndex)) {
+    Write-Host 'Build frontend gagal. Jalankan "npm run build" secara manual lalu periksa pesan error di atas.' -ForegroundColor Red
+    Read-Host 'Tekan Enter untuk menutup'
+    exit 1
+  }
+  Write-Host 'Build frontend selesai.' -ForegroundColor Green
+} elseif (-not (Test-Path -LiteralPath $nodeModules)) {
+  Write-Host 'Catatan: node_modules tidak ditemukan. Server tetap jalan memakai dist yang ada; untuk build ulang jalankan: npm install' -ForegroundColor DarkGray
+}
+
 # --- Tentukan port efektif ---------------------------------------------------
 $effectivePort = $Port
 if (-not $effectivePort -or $effectivePort -le 0) {

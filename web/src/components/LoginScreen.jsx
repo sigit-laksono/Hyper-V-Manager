@@ -109,7 +109,7 @@ export default function LoginScreen() {
         </VStack>
       </Card>
       <Text as="footer" type="supporting" className="login-credit">
-        HyperV Web Manager v{state.version || '1.0.0'} · butuh hak Administrator di server Hyper-V
+        HyperV Web Manager{state.version ? ` v${state.version}` : ''} · butuh hak Administrator di server Hyper-V
       </Text>
     </Stack>
   );
