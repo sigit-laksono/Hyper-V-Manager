@@ -28,6 +28,8 @@ $Limits = @{
   DiskMinGB        = 1
   DiskMaxGB        = 65536
   StoragePathMax   = 500
+  StorageRootMax   = 400
+  ImageIdMax       = 160
   SwitchNameMax    = 100
   AdapterNameMax   = 100
   IsoPathMax       = 500
@@ -57,6 +59,17 @@ function Find-VMSwitchByName([string]$Name) {
   if (-not $match) { $match = $all | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1 }
   if (-not $match) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Virtual switch '$Name' tidak ditemukan.") }
   return $match
+}
+
+function Find-NetAdapterByName([string]$Name) {
+  $all = @(Get-NetAdapter -ErrorAction SilentlyContinue)
+  $match = $all | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+  if (-not $match) { $match = $all | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1 }
+  return $match
+}
+
+function ConvertTo-WildcardLiteral([string]$Value) {
+  return [System.Management.Automation.WildcardPattern]::Escape($Value)
 }
 
 function Test-HasField($obj, [string]$Name) {
@@ -115,6 +128,158 @@ function New-OpsError {
   $exception = New-Object System.Exception -ArgumentList $Message
   $exception.Data['OpsCode'] = $Code
   return $exception
+}
+
+function Get-StrictBool($obj, [string]$Name, [bool]$Default = $false) {
+  if (-not (Test-HasField $obj $Name)) { return $Default }
+  $value = $obj.$Name
+  if ($value -is [bool]) { return [bool]$value }
+  throw (New-OpsError -Code 'INVALID_INPUT' -Message "$Name harus berupa boolean.")
+}
+
+function Normalize-DiskPath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+  $value = $Path.Trim()
+  try { $value = [System.IO.Path]::GetFullPath($value) } catch {}
+  return $value.TrimEnd('\').ToLowerInvariant()
+}
+
+function Normalize-StorageRoot([string]$Path) {
+  $value = ([string]$Path).Trim()
+  if ([string]::IsNullOrWhiteSpace($value)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Folder root penyimpanan wajib diisi.')
+  }
+  if ($value.Length -gt $Limits.StorageRootMax) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Folder root penyimpanan maksimal $($Limits.StorageRootMax) karakter.")
+  }
+  if ($value -match '[\x00-\x1F]') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Folder root penyimpanan mengandung karakter kontrol.')
+  }
+  if ($value.StartsWith('\\')) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Folder root harus berupa path lokal pada volume tetap, bukan path jaringan.')
+  }
+  if ($value -notmatch '^[A-Za-z]:[\\/]') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Folder root harus berupa path absolut, misalnya D:\Hyper-V.")
+  }
+
+  $fullPath = ''
+  try { $fullPath = [System.IO.Path]::GetFullPath($value) } catch {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Folder root penyimpanan tidak valid: $($_.Exception.Message)")
+  }
+  $driveRoot = [System.IO.Path]::GetPathRoot($fullPath)
+  if ([string]::IsNullOrWhiteSpace($driveRoot) -or $driveRoot -notmatch '^[A-Za-z]:\\$') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Folder root harus berada pada drive lokal Windows.')
+  }
+  $tail = $fullPath.Substring($driveRoot.Length)
+  if ($tail -match '[:*?"<>|]') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Folder root mengandung karakter yang tidak diizinkan.')
+  }
+  foreach ($segment in @($tail -split '\\')) {
+    if ($segment.EndsWith(' ') -or $segment.EndsWith('.')) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Folder root tidak boleh memiliki segmen yang diakhiri spasi atau titik.')
+    }
+  }
+  if ($fullPath.Length -gt $Limits.StorageRootMax) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Folder root penyimpanan maksimal $($Limits.StorageRootMax) karakter.")
+  }
+  if ($fullPath -eq $driveRoot) { return $driveRoot }
+  return $fullPath.TrimEnd('\')
+}
+
+function Get-StorageDriveFacts([string]$Path) {
+  $driveRoot = ''
+  try { $driveRoot = [System.IO.Path]::GetPathRoot($Path) } catch {}
+  if ($driveRoot -notmatch '^([A-Za-z]):\\$') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Lokasi penyimpanan harus berada pada drive lokal Windows.')
+  }
+  $letter = $Matches[1].ToUpperInvariant()
+  $disk = $null
+  try {
+    $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='${letter}:'" -ErrorAction Stop
+  } catch {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Drive ${letter}: tidak dapat dibaca: $($_.Exception.Message)")
+  }
+  if ($null -eq $disk) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Drive ${letter}: tidak ditemukan di host.")
+  }
+  if ([int]$disk.DriveType -ne 3) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Drive ${letter}: bukan volume lokal tetap.")
+  }
+  return [ordered]@{
+    name  = "${letter}:"
+    label = [string]$disk.VolumeName
+    total = [int64]$disk.Size
+    free  = [int64]$disk.FreeSpace
+  }
+}
+
+function Resolve-StorageDirectory([string]$Path) {
+  if (Test-Path -LiteralPath $Path -PathType Container) { return }
+  if (Test-Path -LiteralPath $Path) {
+    throw (New-OpsError -Code 'CONFLICT' -Message "Path penyimpanan sudah ada sebagai file: $Path")
+  }
+  try {
+    New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null
+  } catch {
+    $code = Get-OpsErrorCode -ErrorRecord $_ -Default 'INVALID_INPUT'
+    throw (New-OpsError -Code $code -Message "Folder penyimpanan tidak dapat dibuat: $Path. $($_.Exception.Message)")
+  }
+}
+
+function Get-ManagedStorageRoot([string]$VmPath, [string]$VhdPath) {
+  if ([string]::IsNullOrWhiteSpace($VmPath) -or [string]::IsNullOrWhiteSpace($VhdPath)) { return '' }
+  $vmTrim = $VmPath.Trim().TrimEnd('\')
+  $vhdTrim = $VhdPath.Trim().TrimEnd('\')
+  if ($vmTrim.Length -lt 3 -or $vhdTrim.Length -lt 3) { return '' }
+  $vmLeaf = ''
+  $vhdLeaf = ''
+  $vmParent = ''
+  $vhdParent = ''
+  try {
+    $vmLeaf = [System.IO.Path]::GetFileName($vmTrim)
+    $vhdLeaf = [System.IO.Path]::GetFileName($vhdTrim)
+    $vmParent = [System.IO.Path]::GetDirectoryName($vmTrim)
+    $vhdParent = [System.IO.Path]::GetDirectoryName($vhdTrim)
+  } catch {
+    return ''
+  }
+  if ($vmLeaf -ine 'VMs' -or $vhdLeaf -ine 'Virtual Hard Disks') { return '' }
+  if ([string]::IsNullOrWhiteSpace($vmParent) -or [string]::IsNullOrWhiteSpace($vhdParent)) { return '' }
+  if ($vmParent.TrimEnd('\') -ine $vhdParent.TrimEnd('\')) { return '' }
+  return $vmParent
+}
+
+function Get-StorageSettingsData {
+  $vmHost = Get-VMHost -ErrorAction Stop
+  $vmPath = [string]$vmHost.VirtualMachinePath
+  $vhdPath = [string]$vmHost.VirtualHardDiskPath
+  $rootPath = Get-ManagedStorageRoot -VmPath $vmPath -VhdPath $vhdPath
+  $volumePath = if ($rootPath) { $rootPath } else { $vmPath }
+  $volume = $null
+  try { $volume = Get-StorageDriveFacts -Path $volumePath } catch {}
+  $result = [ordered]@{
+    rootPath             = $rootPath
+    virtualMachinePath   = $vmPath
+    virtualHardDiskPath  = $vhdPath
+    imagePath            = $(if ($rootPath) { Join-Path -Path $rootPath -ChildPath 'Images' } else { '' })
+    isManagedRoot        = -not [string]::IsNullOrWhiteSpace($rootPath)
+  }
+  if ($null -ne $volume) { $result['volume'] = $volume }
+  return $result
+}
+
+function Get-VmAndSnapshotDiskPaths($vm, [bool]$Strict = $false) {
+  $paths = [System.Collections.Generic.List[string]]::new()
+  $errorAction = if ($Strict) { 'Stop' } else { 'SilentlyContinue' }
+  foreach ($d in @(Get-VMHardDiskDrive -VM $vm -ErrorAction $errorAction)) {
+    if ($d.Path) { $paths.Add([string]$d.Path) }
+  }
+  foreach ($s in @(Get-VMSnapshot -VM $vm -ErrorAction $errorAction)) {
+    foreach ($d in @(Get-VMHardDiskDrive -VMSnapshot $s -ErrorAction $errorAction)) {
+      if ($d.Path) { $paths.Add([string]$d.Path) }
+    }
+  }
+  return $paths
 }
 
 function Get-OpsErrorCode {
@@ -182,6 +347,76 @@ function Get-VmSnapshotById($vm, [string]$Id) {
     throw (New-OpsError -Code 'NOT_FOUND' -Message 'Checkpoint tidak ditemukan (mungkin sudah dihapus oleh pengguna lain).')
   }
   return $snap
+}
+
+function Get-ImageCatalogData {
+  $settings = Get-StorageSettingsData
+  $imagePath = [string]$settings.imagePath
+  $result = [ordered]@{
+    imagePath = $imagePath
+    images    = @()
+  }
+  if ([string]::IsNullOrWhiteSpace($imagePath) -or -not (Test-Path -LiteralPath $imagePath -PathType Container)) {
+    return $result
+  }
+
+  $rootFull = [System.IO.Path]::GetFullPath($imagePath).TrimEnd('\')
+  $files = @(
+    Get-ChildItem -LiteralPath $rootFull -Filter '*.vhdx' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+      Sort-Object FullName
+  )
+  $images = @()
+  foreach ($file in $files) {
+    try {
+      $full = [System.IO.Path]::GetFullPath([string]$file.FullName)
+      if (-not $full.StartsWith($rootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+      $relative = $full.Substring($rootFull.Length + 1)
+      $id = $relative.Replace('\', '/')
+      $baseName = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+      $name = $baseName
+      if ($baseName -ieq 'disk') {
+        $parent = Split-Path -Path (Split-Path -Path $full -Parent) -Leaf
+        if ($parent) { $name = $parent }
+      }
+      $vhdSize = 0
+      try {
+        $vhdInfo = Get-VHD -Path $full -ErrorAction Stop
+        $vhdSize = [int64]$vhdInfo.Size
+      } catch {}
+      $images += [ordered]@{
+        id         = $id
+        name       = [string]$name
+        path       = $full
+        sizeBytes  = [int64]$file.Length
+        diskSizeGB = $(if ($vhdSize -gt 0) { [int][math]::Ceiling($vhdSize / 1GB) } else { 0 })
+        updatedAt  = $file.LastWriteTimeUtc.ToString('o')
+      }
+    } catch {}
+  }
+  $result.images = @($images)
+  return $result
+}
+
+function Resolve-ImageById([string]$Id) {
+  $id = ([string]$Id).Trim()
+  if ([string]::IsNullOrWhiteSpace($id)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Image wajib dipilih.')
+  }
+  if ($id.Length -gt $Limits.ImageIdMax) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "ID image maksimal $($Limits.ImageIdMax) karakter.")
+  }
+  if ($id -match '[\x00-\x1F]') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'ID image mengandung karakter yang tidak diizinkan.')
+  }
+  if ($id.StartsWith('/') -or $id.StartsWith('\') -or $id -match '(^|/)\.\.(/|$)' -or $id -notmatch '\.vhdx$') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'ID image tidak valid.')
+  }
+  $catalog = Get-ImageCatalogData
+  $match = @($catalog.images | Where-Object { [string]$_.id -ieq $id } | Select-Object -First 1)
+  if ($match.Count -eq 0) {
+    throw (New-OpsError -Code 'NOT_FOUND' -Message "Image '$id' tidak ditemukan di folder Images.")
+  }
+  return $match[0]
 }
 
 $result = $null
@@ -267,6 +502,37 @@ try {
       $data = [ordered]@{ message = "Checkpoint '$snapName' dihapus dari VM '$($vm.Name)'." }
     }
 
+    'storage-settings-get' {
+      $data = Get-StorageSettingsData
+    }
+
+    'image-list' {
+      $data = Get-ImageCatalogData
+    }
+
+    'storage-settings-set' {
+      $rootPath = Normalize-StorageRoot -Path ([string]$p.rootPath)
+      $vmPath = Join-Path -Path $rootPath -ChildPath 'VMs'
+      $vhdPath = Join-Path -Path $rootPath -ChildPath 'Virtual Hard Disks'
+      $imagePath = Join-Path -Path $rootPath -ChildPath 'Images'
+      if ($vmPath.Length -gt $Limits.StoragePathMax -or $vhdPath.Length -gt $Limits.StoragePathMax -or $imagePath.Length -gt $Limits.StoragePathMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Path turunan folder root terlalu panjang (maksimal $($Limits.StoragePathMax) karakter).")
+      }
+
+      # Validasi drive sebelum membuat folder supaya root di volume jaringan/removable ditolak.
+      $null = Get-StorageDriveFacts -Path $rootPath
+      Resolve-StorageDirectory -Path $rootPath
+      Resolve-StorageDirectory -Path $vmPath
+      Resolve-StorageDirectory -Path $vhdPath
+      Resolve-StorageDirectory -Path $imagePath
+      Set-VMHost -VirtualMachinePath $vmPath -VirtualHardDiskPath $vhdPath -ErrorAction Stop
+      $settings = Get-StorageSettingsData
+      $data = [ordered]@{
+        message  = "Lokasi default VM dan VHD diperbarui ke '$rootPath'."
+        settings = $settings
+      }
+    }
+
     'create-vm' {
       $spec = $p.spec
       if (-not $spec) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Spesifikasi VM tidak boleh kosong.') }
@@ -281,7 +547,16 @@ try {
       $existing = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ieq $name })
       if ($existing.Count -gt 0) { throw (New-OpsError -Code 'CONFLICT' -Message "VM dengan nama '$name' sudah ada.") }
 
+      $imageId = ([string]$spec.imageId).Trim()
+      $image = $null
+      if ($imageId) {
+        $image = Resolve-ImageById -Id $imageId
+      }
+
       $gen = [int]$spec.generation
+      if ($image -and $gen -ne 2) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Deployment dari image saat ini hanya mendukung VM Generasi 2.')
+      }
       if ($gen -notin @(1, 2)) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Generasi VM harus 1 atau 2.') }
 
       $hasSecureBoot = Test-HasField $spec 'secureBoot'
@@ -290,9 +565,9 @@ try {
         throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Pengaturan Secure Boot hanya berlaku untuk VM Generasi 2.')
       }
       $createSecureBoot = $true
-      $createSecureBootTemplate = 'MicrosoftWindows'
+      $createSecureBootTemplate = $(if ($image) { 'MicrosoftUEFICertificateAuthority' } else { 'MicrosoftWindows' })
       if ($gen -eq 2) {
-        if ($hasSecureBoot) { $createSecureBoot = [bool]$spec.secureBoot }
+        if ($hasSecureBoot) { $createSecureBoot = Get-StrictBool $spec 'secureBoot' }
         if ($hasSecureBootTemplate) {
           $tpl = ([string]$spec.secureBootTemplate).Trim()
           if ($Limits.SecureBootTemplates -notcontains $tpl) {
@@ -300,6 +575,10 @@ try {
           }
           $createSecureBootTemplate = $tpl
         }
+      }
+      if ($image) {
+        $createSecureBoot = $true
+        $createSecureBootTemplate = 'MicrosoftUEFICertificateAuthority'
       }
 
       $cpu = [int]$spec.cpuCount
@@ -320,7 +599,8 @@ try {
         throw (New-OpsError -Code 'INVALID_INPUT' -Message "Ukuran disk harus antara $($Limits.DiskMinGB) dan $($Limits.DiskMaxGB) GB.")
       }
 
-      $dynamic = [bool]$spec.dynamicMemory
+      $dynamic = Get-StrictBool $spec 'dynamicMemory'
+      $startAfterCreate = Get-StrictBool $spec 'startAfterCreate'
       $minMB = $memMB
       $maxMB = $memMB
       if ($dynamic) {
@@ -357,6 +637,12 @@ try {
       if ($isoPath -and -not (Test-Path -LiteralPath $isoPath -PathType Leaf)) {
         throw (New-OpsError -Code 'NOT_FOUND' -Message "File ISO tidak ditemukan di host: $isoPath")
       }
+      if ($image -and $isoPath) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'ISO tidak dapat digabung dengan deployment dari image.')
+      }
+      if ($image -and $createSecureBoot -and -not $hasSecureBootTemplate) {
+        $createSecureBootTemplate = 'MicrosoftUEFICertificateAuthority'
+      }
 
       $vmHost = Get-VMHost -ErrorAction Stop
       $dir = ([string]$spec.storagePath).Trim()
@@ -371,14 +657,40 @@ try {
       if (Test-Path -LiteralPath $vhdFile) {
         throw (New-OpsError -Code 'CONFLICT' -Message "File VHDX sudah ada: $vhdFile")
       }
+      $vhdExistedBefore = $false
 
       $sizeBytes = [uint64]$diskGB * 1GB
       $startupBytes = [int64]$memMB * 1MB
+      $sourceVhdSize = 0
+      if ($image) {
+        try {
+          $sourceVhd = Get-VHD -Path ([string]$image.path) -ErrorAction Stop
+          $sourceVhdSize = [int64]$sourceVhd.Size
+        } catch {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Ukuran disk image tidak dapat dibaca: $($_.Exception.Message)")
+        }
+        if ($sizeBytes -lt [uint64]$sourceVhdSize) {
+          $minimumGB = [math]::Ceiling($sourceVhdSize / 1GB)
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Disk untuk image ini minimal $minimumGB GB.")
+        }
+      }
 
       $vm = $null
+      $vhdCreatedByOperation = $false
       try {
-        $vm = New-VM -Name $name -MemoryStartupBytes $startupBytes -Generation ([int16]$gen) `
-          -NewVHDPath $vhdFile -NewVHDSizeBytes $sizeBytes -ErrorAction Stop
+        if ($image) {
+          $vhdCreatedByOperation = $true
+          Copy-Item -LiteralPath ([string]$image.path) -Destination $vhdFile -ErrorAction Stop
+          if ($sizeBytes -gt [uint64]$sourceVhdSize) {
+            Resize-VHD -Path $vhdFile -SizeBytes $sizeBytes -ErrorAction Stop
+          }
+          $vm = New-VM -Name $name -MemoryStartupBytes $startupBytes -Generation ([int16]$gen) `
+            -VHDPath $vhdFile -ErrorAction Stop
+        } else {
+          $vm = New-VM -Name $name -MemoryStartupBytes $startupBytes -Generation ([int16]$gen) `
+            -NewVHDPath $vhdFile -NewVHDSizeBytes $sizeBytes -ErrorAction Stop
+        }
+        $vhdCreatedByOperation = $true
 
         if ($gen -eq 2) {
           $fwCreate = @{ VM = $vm; EnableSecureBoot = $(if ($createSecureBoot) { 'On' } else { 'Off' }) }
@@ -407,25 +719,51 @@ try {
           }
         }
 
-        if ([bool]$spec.startAfterCreate) {
+        if ($startAfterCreate) {
           Start-VM -VM $vm -ErrorAction Stop
         }
       } catch {
         $original = $_.Exception.Message
         $failureCode = Get-OpsErrorCode -ErrorRecord $_ -Default 'INTERNAL'
+        $cleanupNote = ''
+        $cleanupUncertain = $false
         try {
           $leftover = Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $name } | Select-Object -First 1
           if ($leftover) {
+            $vhdCreatedByOperation = $true
             if ($leftover.State.ToString() -ne 'Off') {
               Stop-VM -VM $leftover -TurnOff -Force -ErrorAction SilentlyContinue
             }
             Remove-VM -VM $leftover -Force -Confirm:$false -ErrorAction SilentlyContinue
           }
-        } catch {}
+        } catch {
+          $cleanupUncertain = $true
+        }
+        $vmStillExists = $false
         try {
-          if (Test-Path -LiteralPath $vhdFile) { Remove-Item -LiteralPath $vhdFile -Force -ErrorAction SilentlyContinue }
-        } catch {}
-        throw (New-OpsError -Code $failureCode -Message "Gagal membuat VM: $original")
+          $remaining = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ieq $name })
+          $vmStillExists = $remaining.Count -gt 0
+        } catch {
+          $cleanupUncertain = $true
+        }
+        if ($cleanupUncertain -or $vmStillExists) {
+          $cleanupNote = " VM '$name' atau statusnya belum dapat dipastikan hilang; file VHD dipertahankan. Periksa VM dan file disk secara manual."
+        } elseif ($vhdExistedBefore) {
+          $cleanupNote = ' File VHD sudah ada sebelum operasi dan dipertahankan.'
+        } elseif (-not (Test-Path -LiteralPath $vhdFile)) {
+          $cleanupNote = ''
+        } elseif (-not $vhdCreatedByOperation) {
+          $cleanupNote = ' File VHD tidak dapat dipastikan dibuat oleh operasi ini; file dipertahankan. Periksa dan hapus secara manual.'
+        } else {
+          try {
+            if (Test-Path -LiteralPath $vhdFile) {
+              Remove-Item -LiteralPath $vhdFile -Force -ErrorAction Stop
+            }
+          } catch {
+            $cleanupNote = ' File VHD tidak dapat dihapus; periksa dan hapus secara manual.'
+          }
+        }
+        throw (New-OpsError -Code $failureCode -Message "Gagal membuat VM: $original$cleanupNote")
       }
 
       $data = [ordered]@{
@@ -780,22 +1118,48 @@ try {
         throw (New-OpsError -Code 'CONFLICT' -Message "VM '$($vm.Name)' harus dalam keadaan Off sebelum dihapus (status: $state).")
       }
       $vmName = $vm.Name
+      $deleteVhds = Get-StrictBool $p 'deleteVhds'
       $files = [System.Collections.Generic.List[string]]::new()
-      try {
-        foreach ($d in @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue)) {
-          if ($d.Path) { $files.Add([string]$d.Path) }
+      if ($deleteVhds) {
+        try {
+          foreach ($path in @(Get-VmAndSnapshotDiskPaths $vm $true)) { $files.Add($path) }
+        } catch {
+          throw (New-OpsError -Code 'CONFLICT' -Message "Tidak dapat memverifikasi disk VM '$vmName'; penghapusan dengan opsi hapus file disk dibatalkan. Coba lagi atau hapus VM tanpa opsi hapus file disk.")
         }
-        foreach ($s in @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue)) {
-          foreach ($d in @(Get-VMHardDiskDrive -VMSnapshot $s -ErrorAction SilentlyContinue)) {
-            if ($d.Path) { $files.Add([string]$d.Path) }
+
+        $targetPaths = @{}
+        foreach ($f in $files) {
+          $key = Normalize-DiskPath $f
+          if ($key) { $targetPaths[$key] = $true }
+        }
+        if ($targetPaths.Count -gt 0) {
+          $otherPaths = [System.Collections.Generic.List[string]]::new()
+          try {
+            foreach ($other in @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ine $vmName })) {
+              foreach ($path in @(Get-VmAndSnapshotDiskPaths $other $true)) { $otherPaths.Add($path) }
+            }
+          } catch {
+            throw (New-OpsError -Code 'CONFLICT' -Message "Tidak dapat memverifikasi kepemilikan disk pada host; penghapusan VM '$vmName' dengan opsi hapus file disk dibatalkan. Coba lagi atau hapus VM tanpa opsi hapus file disk.")
+          }
+          $shared = $false
+          foreach ($path in $otherPaths) {
+            $key = Normalize-DiskPath $path
+            if ($key -and $targetPaths.ContainsKey($key)) { $shared = $true; break }
+          }
+          if ($shared) {
+            throw (New-OpsError -Code 'CONFLICT' -Message "Disk VM '$vmName' masih direferensikan oleh VM atau snapshot lain. Lepaskan disk dari VM/snapshot lain terlebih dahulu, atau hapus VM tanpa opsi hapus file disk.")
           }
         }
-      } catch {}
+      } else {
+        try {
+          foreach ($path in @(Get-VmAndSnapshotDiskPaths $vm $false)) { $files.Add($path) }
+        } catch {}
+      }
       Remove-VM -VM $vm -Force -Confirm:$false -ErrorAction Stop
 
       $deletedFiles = 0
       $failedFiles = @()
-      if ([bool]$p.deleteVhds) {
+      if ($deleteVhds) {
         $seen = @{}
         foreach ($f in $files) {
           $key = $f.ToLowerInvariant()
@@ -813,7 +1177,7 @@ try {
       }
 
       $msg = "VM '$vmName' dihapus."
-      if ([bool]$p.deleteVhds) {
+      if ($deleteVhds) {
         $msg += " $deletedFiles file VHD dihapus."
         if ($failedFiles.Count -gt 0) { $msg += " Gagal menghapus $($failedFiles.Count) file (mungkin masih terkunci)." }
       }
@@ -891,19 +1255,19 @@ try {
         if ($adapterName.Length -gt $Limits.SwitchNameMax) {
           throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama network adapter maksimal $($Limits.SwitchNameMax) karakter.")
         }
-        $adapter = Get-NetAdapter -Name $adapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+        $adapter = Find-NetAdapterByName -Name $adapterName
         if (-not $adapter) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Network adapter '$adapterName' tidak ditemukan di host.") }
         $bound = @(Get-VMSwitch -ErrorAction Stop | Where-Object { [string]$_.NetAdapterInterfaceDescription -eq [string]$adapter.InterfaceDescription })
         if ($bound.Count -gt 0) {
           throw (New-OpsError -Code 'CONFLICT' -Message "Network adapter '$adapterName' sudah dipakai oleh virtual switch '$($bound[0].Name)'.")
         }
-        $params = @{ Name = $switchName; SwitchType = 'External'; NetAdapterName = $adapter.Name; AllowManagementOS = $allowMgmt }
+        $params = @{ Name = $switchName; SwitchType = 'External'; NetAdapterName = (ConvertTo-WildcardLiteral $adapter.Name); AllowManagementOS = $allowMgmt }
         $sw = New-VMSwitch @params -ErrorAction Stop
       } else {
         $sw = New-VMSwitch -Name $switchName -SwitchType $switchType -ErrorAction Stop
       }
       if ($notes) {
-        try { Set-VMSwitch -Name $switchName -Notes $notes -ErrorAction Stop } catch {}
+        try { Set-VMSwitch -VMSwitch $sw -Notes $notes -ErrorAction Stop } catch {}
       }
       $data = [ordered]@{ message = "Virtual switch '$switchName' ($switchType) berhasil dibuat."; switchName = $switchName }
     }
@@ -943,7 +1307,7 @@ try {
         if ($adapterName.Length -gt $Limits.SwitchNameMax) {
           throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama network adapter maksimal $($Limits.SwitchNameMax) karakter.")
         }
-        $adapter = Get-NetAdapter -Name $adapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+        $adapter = Find-NetAdapterByName -Name $adapterName
         if (-not $adapter) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Network adapter '$adapterName' tidak ditemukan di host.") }
         $bound = @(Get-VMSwitch -ErrorAction Stop | Where-Object {
           $_.Name -ine $currentName -and [string]$_.NetAdapterInterfaceDescription -eq [string]$adapter.InterfaceDescription
@@ -958,14 +1322,14 @@ try {
         if ($notes.Length -gt $Limits.NotesMax) { throw (New-OpsError -Code 'INVALID_INPUT' -Message "Catatan switch maksimal $($Limits.NotesMax) karakter.") }
       }
 
-      $setParams = @{ Name = $currentName }
-      if ($adapterName) { $setParams['NetAdapterName'] = $adapterName }
+      $setParams = @{}
+      if ($adapterName) { $setParams['NetAdapterName'] = (ConvertTo-WildcardLiteral $adapter.Name) }
       if (Test-HasField $cfg 'allowManagementOS') { $setParams['AllowManagementOS'] = [bool]$cfg.allowManagementOS }
       if ($null -ne $notes) { $setParams['Notes'] = $notes }
-      if ($setParams.Count -gt 1) { Set-VMSwitch @setParams -ErrorAction Stop }
+      if ($setParams.Count -gt 0) { Set-VMSwitch -VMSwitch $sw @setParams -ErrorAction Stop }
       $finalName = $currentName
       if ($renameTo) {
-        Rename-VMSwitch -Name $currentName -NewName $renameTo -ErrorAction Stop
+        Rename-VMSwitch -VMSwitch $sw -NewName $renameTo -ErrorAction Stop
         $finalName = $renameTo
       }
       $data = [ordered]@{ message = "Virtual switch '$currentName' diperbarui."; switchName = $finalName }
@@ -974,13 +1338,13 @@ try {
     'switch-delete' {
       $sw = Find-VMSwitchByName -Name ([string]$p.name)
       $swName = [string]$sw.Name
-      $attached = @(Get-VMNetworkAdapter -SwitchName $swName -ErrorAction SilentlyContinue)
+      $attached = @(Get-VMNetworkAdapter -All -ErrorAction SilentlyContinue | Where-Object { [string]$_.SwitchName -ieq $swName })
       if ($attached.Count -gt 0) {
         $vmNames = @($attached | ForEach-Object { [string]$_.VMName } | Where-Object { $_ } | Select-Object -Unique)
         $list = if ($vmNames.Count -gt 0) { $vmNames -join ', ' } else { "$($attached.Count) adapter" }
         throw (New-OpsError -Code 'CONFLICT' -Message "Virtual switch '$swName' masih dipakai oleh: $list. Pindahkan/lepaskan adapter VM terlebih dahulu.")
       }
-      Remove-VMSwitch -Name $swName -Confirm:$false -ErrorAction Stop
+      Remove-VMSwitch -VMSwitch $sw -Confirm:$false -ErrorAction Stop
       $data = [ordered]@{ message = "Virtual switch '$swName' dihapus."; switchName = $swName }
     }
 

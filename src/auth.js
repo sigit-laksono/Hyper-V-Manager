@@ -23,13 +23,13 @@ export class UserStoreError extends Error {
 
 export function validatePassword(password, username = '') {
   if (typeof password !== 'string' || password.length < PASSWORD_MIN_LENGTH) {
-    throw new Error(`Password minimal ${PASSWORD_MIN_LENGTH} karakter.`);
+    throw new Error(`Password must be at least ${PASSWORD_MIN_LENGTH} characters.`);
   }
   if (password.length > PASSWORD_MAX_LENGTH) {
-    throw new Error(`Password maksimal ${PASSWORD_MAX_LENGTH} karakter.`);
+    throw new Error(`Password must be at most ${PASSWORD_MAX_LENGTH} characters.`);
   }
   if (username && password.toLowerCase() === String(username).toLowerCase()) {
-    throw new Error('Password tidak boleh sama dengan username.');
+    throw new Error("Password can't be the same as the username.");
   }
 }
 
@@ -82,11 +82,50 @@ export function generatePassword(length = 14) {
   return out;
 }
 
+const USER_LOCK_RETRY_MS = 25;
+const USER_LOCK_TIMEOUT_MS = 10_000;
+const USER_LOCK_STALE_MS = 30_000;
+
+function sleepSync(ms) {
+  if (!(ms > 0)) return;
+  const waitArray = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(waitArray, 0, 0, ms);
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function findInUsers(users, username) {
+  const key = String(username || '').toLowerCase();
+  return users.find((u) => u.username.toLowerCase() === key) || null;
+}
+
+function countAdminsIn(users) {
+  return users.filter((u) => u.role === 'admin').length;
+}
+
 export class UserStore {
-  constructor(file) {
+  constructor(file, options = {}) {
     this.file = file;
     this.users = [];
     this.mtimeMs = -1;
+    this.lockFile = `${file}.lock`;
+    this.lockRetryMs = Number.isFinite(options.lockRetryMs)
+      ? Math.max(1, options.lockRetryMs)
+      : USER_LOCK_RETRY_MS;
+    this.lockTimeoutMs = Number.isFinite(options.lockTimeoutMs)
+      ? Math.max(0, options.lockTimeoutMs)
+      : USER_LOCK_TIMEOUT_MS;
+    this.lockStaleMs = Number.isFinite(options.lockStaleMs)
+      ? Math.max(1000, options.lockStaleMs)
+      : USER_LOCK_STALE_MS;
     this.load();
   }
 
@@ -94,7 +133,7 @@ export class UserStore {
    * Memuat ulang users.json bila file diubah proses lain (mis. cli.js)
    * sehingga pengguna/peran baru langsung berlaku tanpa restart server.
    */
-  load() {
+  load(force = false) {
     let stat;
     try {
       stat = fs.statSync(this.file);
@@ -103,7 +142,7 @@ export class UserStore {
       this.mtimeMs = -1;
       return;
     }
-    if (stat.mtimeMs === this.mtimeMs) return;
+    if (!force && stat.mtimeMs === this.mtimeMs) return;
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       const list = Array.isArray(raw) ? raw : Array.isArray(raw?.users) ? raw.users : [];
@@ -118,20 +157,191 @@ export class UserStore {
         }));
       this.mtimeMs = stat.mtimeMs;
     } catch (err) {
-      throw new Error(`Gagal membaca data pengguna (${this.file}): ${err.message}`, { cause: err });
+      throw new Error(`Couldn't read user data (${this.file}): ${err.message}`, { cause: err });
     }
   }
 
-  save() {
+  /**
+   * Baca metadata lock untuk stale recovery. Konten disertakan dalam signature
+   * agar lock baru yang kebetulan punya ukuran/mtime sama tidak ikut terhapus.
+   */
+  _readLockInfo() {
+    try {
+      const raw = fs.readFileSync(this.lockFile, 'utf8');
+      const stat = fs.statSync(this.lockFile);
+      let meta = null;
+      try {
+        meta = JSON.parse(raw);
+      } catch {}
+      return {
+        raw,
+        stat,
+        meta,
+        signature: `${stat.mtimeMs}:${stat.size}:${raw}`,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _isAbandonedLock(info) {
+    if (!info) return false;
+    const pid = Number(info.meta?.pid);
+    if (Number.isInteger(pid) && pid > 0) {
+      // PID hidup tidak dianggap stale walaupun lambat: lebih baik timeout
+      // daripada dua proses sama-sama menulis. PID mati berarti lock yatim.
+      return !isProcessAlive(pid);
+    }
+    return Date.now() - info.stat.mtimeMs >= this.lockStaleMs;
+  }
+
+  /**
+   * Rebut lock yatim secara berseri. Guard `.reap` mencegah dua proses sama-sama
+   * menghapus lock, lalu signature diperiksa ulang sebelum lock disentuh.
+   */
+  _clearAbandonedLock() {
+    const before = this._readLockInfo();
+    if (!before || !this._isAbandonedLock(before)) return false;
+
+    const reaperFile = `${this.lockFile}.reap`;
+    let reaperFd = null;
+    try {
+      reaperFd = fs.openSync(reaperFile, 'wx');
+      fs.writeFileSync(
+        reaperFd,
+        JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+        'utf8',
+      );
+    } catch {
+      if (reaperFd != null) {
+        try {
+          fs.closeSync(reaperFd);
+        } catch {}
+      }
+      // Reaper yang ikut mati tidak boleh memblokir recovery selamanya.
+      try {
+        const stat = fs.statSync(reaperFile);
+        if (Date.now() - stat.mtimeMs >= this.lockStaleMs) fs.unlinkSync(reaperFile);
+      } catch {}
+      return false;
+    }
+
+    try {
+      const current = this._readLockInfo();
+      if (!current || current.signature !== before.signature || !this._isAbandonedLock(current)) {
+        return false;
+      }
+      fs.unlinkSync(this.lockFile);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      try {
+        fs.closeSync(reaperFd);
+      } catch {}
+      try {
+        fs.unlinkSync(reaperFile);
+      } catch {}
+    }
+  }
+
+  _acquireLock() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = this.file + '.tmp';
+    const startedAt = Date.now();
+    for (;;) {
+      const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(8).toString('hex')}`;
+      let fd = null;
+      let created = false;
+      try {
+        fd = fs.openSync(this.lockFile, 'wx');
+        created = true;
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token, createdAt: new Date().toISOString() }),
+          'utf8',
+        );
+        return token;
+      } catch (err) {
+        if (created) {
+          try {
+            fs.unlinkSync(this.lockFile);
+          } catch {}
+        }
+        if (err?.code !== 'EEXIST') throw err;
+      } finally {
+        if (fd != null) {
+          try {
+            fs.closeSync(fd);
+          } catch {}
+        }
+      }
+
+      if (Date.now() - startedAt >= this.lockTimeoutMs) break;
+      const cleared = this._clearAbandonedLock();
+      if (!cleared) {
+        const remaining = this.lockTimeoutMs - (Date.now() - startedAt);
+        sleepSync(Math.min(this.lockRetryMs, Math.max(1, remaining)));
+      }
+    }
+    throw new UserStoreError(
+      'User data is in use by another process. Try again in a moment.',
+      503,
+      'STORE_BUSY',
+    );
+  }
+
+  _releaseLock(token) {
+    try {
+      const info = this._readLockInfo();
+      if (!info || info.meta?.token !== token) return;
+      fs.unlinkSync(this.lockFile);
+    } catch {
+      // Best-effort: stale recovery akan menangani lock yang tertinggal.
+    }
+  }
+
+  _writeUsers() {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
     const payload = { users: this.users };
-    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, this.file);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' });
+      fs.renameSync(tmp, this.file);
+    } finally {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+    }
     try {
       this.mtimeMs = fs.statSync(this.file).mtimeMs;
     } catch {
       this.mtimeMs = -1;
+    }
+  }
+
+  /**
+   * Semua mutasi dilakukan sebagai transaksi read-modify-write di bawah lock
+   * lintas proses. File dibaca ulang agar update proses lain tidak tertimpa.
+   */
+  _mutate(mutator) {
+    const token = this._acquireLock();
+    try {
+      this.load(true);
+      const result = mutator(this.users);
+      this._writeUsers();
+      return result;
+    } finally {
+      this._releaseLock(token);
+    }
+  }
+
+  /** Dipertahankan untuk kompatibilitas internal; tetap memakai lock. */
+  save() {
+    const token = this._acquireLock();
+    try {
+      this._writeUsers();
+    } finally {
+      this._releaseLock(token);
     }
   }
 
@@ -142,88 +352,93 @@ export class UserStore {
 
   find(username) {
     this.load();
-    const key = String(username || '').toLowerCase();
-    return this.users.find((u) => u.username.toLowerCase() === key) || null;
+    return findInUsers(this.users, username);
   }
 
   add(username, role, password) {
     const name = String(username || '').trim();
     if (!validateUsername(name)) {
       throw new UserStoreError(
-        'Username harus 2-32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah, atau tanda hubung.',
+        'Username must be 2-32 characters and contain only letters, digits, dots, underscores or hyphens.',
         400,
         'INVALID_INPUT',
       );
     }
     if (!ROLES.includes(role)) {
-      throw new UserStoreError(`Peran harus salah satu dari: ${ROLES.join(', ')}.`, 400, 'INVALID_INPUT');
-    }
-    if (this.find(name)) {
-      throw new UserStoreError(`Pengguna '${name}' sudah ada.`, 409, 'CONFLICT');
+      throw new UserStoreError(`Role must be one of: ${ROLES.join(', ')}.`, 400, 'INVALID_INPUT');
     }
     try {
       validatePassword(password, name);
     } catch (err) {
       throw new UserStoreError(err.message, 400, 'INVALID_INPUT');
     }
-    const now = new Date().toISOString();
-    const user = {
-      username: name,
-      role,
-      passwordHash: hashPassword(password),
-      createdAt: now,
-      passwordChangedAt: now,
-    };
-    this.users.push(user);
-    this.save();
-    return { username: user.username, role: user.role, createdAt: user.createdAt };
+    return this._mutate((users) => {
+      if (findInUsers(users, name)) {
+        throw new UserStoreError(`User '${name}' already exists.`, 409, 'CONFLICT');
+      }
+      const now = new Date().toISOString();
+      const user = {
+        username: name,
+        role,
+        passwordHash: hashPassword(password),
+        createdAt: now,
+        passwordChangedAt: now,
+      };
+      users.push(user);
+      return { username: user.username, role: user.role, createdAt: user.createdAt };
+    });
   }
 
   setPassword(username, password) {
-    const user = this.find(username);
-    if (!user) {
-      throw new UserStoreError(`Pengguna '${username}' tidak ditemukan.`, 404, 'NOT_FOUND');
-    }
-    try {
-      validatePassword(password, user.username);
-    } catch (err) {
-      throw new UserStoreError(err.message, 400, 'INVALID_INPUT');
-    }
-    user.passwordHash = hashPassword(password);
-    user.passwordChangedAt = new Date().toISOString();
-    this.save();
+    this._mutate((users) => {
+      const user = findInUsers(users, username);
+      if (!user) {
+        throw new UserStoreError(`User '${username}' not found.`, 404, 'NOT_FOUND');
+      }
+      try {
+        validatePassword(password, user.username);
+      } catch (err) {
+        throw new UserStoreError(err.message, 400, 'INVALID_INPUT');
+      }
+      user.passwordHash = hashPassword(password);
+      user.passwordChangedAt = new Date().toISOString();
+    });
   }
 
   setRole(username, role) {
-    const user = this.find(username);
-    if (!user) {
-      throw new UserStoreError(`Pengguna '${username}' tidak ditemukan.`, 404, 'NOT_FOUND');
-    }
     if (!ROLES.includes(role)) {
-      throw new UserStoreError(`Peran harus salah satu dari: ${ROLES.join(', ')}.`, 400, 'INVALID_INPUT');
+      throw new UserStoreError(`Role must be one of: ${ROLES.join(', ')}.`, 400, 'INVALID_INPUT');
     }
-    if (user.role === 'admin' && role !== 'admin' && this.countAdmins() <= 1) {
-      throw new UserStoreError('Tidak dapat menurunkan peran admin terakhir.', 409, 'CONFLICT');
-    }
-    user.role = role;
-    this.save();
+    this._mutate((users) => {
+      const user = findInUsers(users, username);
+      if (!user) {
+        throw new UserStoreError(`User '${username}' not found.`, 404, 'NOT_FOUND');
+      }
+      if (user.role === 'admin' && role !== 'admin' && countAdminsIn(users) <= 1) {
+        throw new UserStoreError("Can't change the role of the last administrator.", 409, 'CONFLICT');
+      }
+      user.role = role;
+    });
   }
 
   remove(username) {
-    const user = this.find(username);
-    if (!user) {
-      throw new UserStoreError(`Pengguna '${username}' tidak ditemukan.`, 404, 'NOT_FOUND');
-    }
-    if (user.role === 'admin' && this.countAdmins() <= 1) {
-      throw new UserStoreError('Tidak dapat menghapus admin terakhir.', 409, 'CONFLICT');
-    }
-    this.users = this.users.filter((u) => u !== user);
-    this.save();
-    return true;
+    return this._mutate((users) => {
+      const user = findInUsers(users, username);
+      if (!user) {
+        throw new UserStoreError(`User '${username}' not found.`, 404, 'NOT_FOUND');
+      }
+      if (user.role === 'admin' && countAdminsIn(users) <= 1) {
+        throw new UserStoreError("Can't delete the last administrator.", 409, 'CONFLICT');
+      }
+      const index = users.indexOf(user);
+      if (index >= 0) users.splice(index, 1);
+      return true;
+    });
   }
 
   countAdmins() {
-    return this.users.filter((u) => u.role === 'admin').length;
+    this.load();
+    return countAdminsIn(this.users);
   }
 }
 

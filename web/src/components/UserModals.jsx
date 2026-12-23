@@ -27,29 +27,29 @@ export function ChangePasswordDialog({ state }) {
     if (pending) return;
     setError('');
     if (!currentPassword) {
-      setError('Password saat ini wajib diisi.');
+      setError('Enter your current password.');
       return;
     }
     if (newPassword.length < 8) {
-      setError('Password baru minimal 8 karakter.');
+      setError('New password must be at least 8 characters.');
       return;
     }
     if (username && newPassword.toLowerCase() === username.toLowerCase()) {
-      setError('Password tidak boleh sama dengan username.');
+      setError("Password can't be the same as the username.");
       return;
     }
     if (newPassword !== confirmPassword) {
-      setError('Konfirmasi password tidak cocok.');
+      setError("Passwords don't match.");
       return;
     }
     setPending(true);
     try {
       await api('POST', '/api/me/password', { currentPassword, newPassword });
-      store.toast('success', 'Password diubah', 'Password berhasil diganti. Sesi lain telah diputus.');
+      store.toast('success', 'Password changed', 'Your password was changed. Other sessions were signed out.');
       store.closeModal();
       setPending(false);
     } catch (err) {
-      if (err.status !== 401) setError(err.message || 'Gagal mengganti password.');
+      if (err.status !== 401) setError(err.message || "Couldn't change password.");
       setPending(false);
     }
   }
@@ -66,7 +66,7 @@ export function ChangePasswordDialog({ state }) {
       <Layout
         header={
           <DialogHeader
-            title="Ganti password"
+            title="Change password"
             onOpenChange={(open) => {
               if (!open) close();
             }}
@@ -76,16 +76,9 @@ export function ChangePasswordDialog({ state }) {
           <LayoutContent>
             <form id="change-password-form" onSubmit={handleSubmit} noValidate>
               <VStack gap={4}>
-                {error ? (
-                  <Banner status="error" title="Gagal ganti password" description={error} />
-                ) : null}
-                <Text type="body">
-                  Masukkan password saat ini, lalu pilih password baru minimal 8 karakter dan tidak
-                  sama dengan username. Semua sesi Anda di perangkat lain akan diputus setelah
-                  password berhasil diganti.
-                </Text>
+                {error ? <Banner status="error" title={error} /> : null}
                 <TextInput
-                  label="Password saat ini"
+                  label="Current password"
                   type="password"
                   value={currentPassword}
                   onChange={setCurrentPassword}
@@ -95,17 +88,18 @@ export function ChangePasswordDialog({ state }) {
                   width="100%"
                 />
                 <TextInput
-                  label="Password baru"
+                  label="New password"
                   type="password"
                   value={newPassword}
                   onChange={setNewPassword}
                   isRequired
+                  description="At least 8 characters, not your username."
                   autoComplete="new-password"
                   isDisabled={pending}
                   width="100%"
                 />
                 <TextInput
-                  label="Konfirmasi password baru"
+                  label="Confirm new password"
                   type="password"
                   value={confirmPassword}
                   onChange={setConfirmPassword}
@@ -114,6 +108,7 @@ export function ChangePasswordDialog({ state }) {
                   isDisabled={pending}
                   width="100%"
                 />
+                <Text type="supporting">Other devices will be signed out.</Text>
               </VStack>
             </form>
           </LayoutContent>
@@ -121,11 +116,11 @@ export function ChangePasswordDialog({ state }) {
         footer={
           <LayoutFooter>
             <HStack gap={2} hAlign="end">
-              <Button label="Batal" variant="secondary" isDisabled={pending} onClick={close} />
+              <Button label="Cancel" variant="secondary" isDisabled={pending} onClick={close} />
               <Button
                 type="submit"
                 form="change-password-form"
-                label="Ganti password"
+                label="Change password"
                 variant="primary"
                 icon={<KeyRound size={16} />}
                 isLoading={pending}

@@ -5,6 +5,8 @@ Kumpulan milestone perbaikan berdasarkan analisis project. Setiap milestone memi
 - `ard.md` - Analisis & Rancangan Dokumen: latar belakang, tujuan, ruang lingkup, rancangan teknis, risiko, dan kriteria penerimaan.
 - `task.md` - Checklist implementasi yang bisa dicentang, termasuk file terdampak dan langkah verifikasi.
 
+Nomor 90-99 dipakai untuk milestone yang ditunda (hold). Jangan kerjakan sebelum prioritas produk mengaktifkannya kembali.
+
 ## Daftar Milestone
 
 | # | Folder | Prioritas | Ringkasan |
@@ -24,6 +26,11 @@ Kumpulan milestone perbaikan berdasarkan analisis project. Setiap milestone memi
 | 13 | `13.Edit Konfigurasi VM` | Sedang | Edit CPU/RAM/disk/NIC/ISO, rename, catatan |
 | 14 | `14.Riwayat Metrik dan Ringkasan Storage` | Rendah | Riwayat CPU/memori, grafik ringan, ringkasan storage host |
 | 15 | `15.Dukungan Multi-Host` | Rendah | Registry host, manager per host, UI pemilih host |
+| 16 | `16.Keamanan Operasi Destruktif` | Kritis | Proteksi disk bersama, validasi boolean ketat, rollback create-vm |
+| 17 | `17.Isolasi Target dan Konkurensi` | Tinggi | Scope single-host: switch literal, UserStore lintas proses, role/SSE, dan URL/navigasi |
+| 18 | `18.Hardening dan Verifikasi Pra-Fitur` | Sedang | Scope single-host: rate limit, build check, cakupan test, dan versi Node |
+| 90 | `90.Isolasi Target Multi-Host (hold)` | Ditunda | `(hold)` Kunci host bulk action dan deep link lintas host; aktifkan saat multi-host dipakai |
+| 91 | `91.Hardening Multi-Host (hold)` | Ditunda | `(hold)` Fail-fast konfigurasi host dan kredensial WinRM; aktifkan saat host remote dipakai |
 
 ## Urutan Pengerjaan yang Disarankan
 
@@ -31,5 +38,11 @@ Kumpulan milestone perbaikan berdasarkan analisis project. Setiap milestone memi
 2. **Gelombang 2 (kualitas & performa):** 6, 7, 8.
 3. **Gelombang 3 (fitur):** 11, 12, 13.
 4. **Gelombang 4 (ekspansi):** 14, 15.
+5. **Gelombang 5 (pra-fitur berikutnya):** 16, 17, 18.
+6. **Ditunda (hold):** 90, 91.
+
+Milestone 16-18 berasal dari audit 2026-12-23. Kerjakan 16 paling awal karena menyangkut kehilangan data. Milestone 17 dan 18 kini hanya mencakup pekerjaan single-host. Bagian multi-host dipisahkan ke 90/91 dan di-hold sampai multi-host/WinRM benar-benar diprioritaskan.
+
+Status 2026-12-23: milestone 16, 17, dan 18 selesai diimplementasikan dan diuji otomatis. Verifikasi destruktif milestone 16 pada host Hyper-V uji masih menunggu lingkungan sekali pakai. Verifikasi manual browser dan operasi switch milestone 17/18 pada host Hyper-V uji belum dijalankan. Build check milestone 18 sudah menangkap perubahan dan aset untracked `dist/`; workspace akan tetap merah sampai aset tersebut disertakan saat user memutuskan commit. Milestone 90 dan 91 berstatus hold.
 
 Milestone 9 (Testing) dan 10 (Kebersihan Repo) bisa dikerjakan lebih awal karena memudahkan verifikasi milestone lain.

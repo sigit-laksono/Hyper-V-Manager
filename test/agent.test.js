@@ -109,7 +109,7 @@ test('timeout aksi tulis ditandai INDETERMINATE tanpa restart agent', async () =
       (err) =>
         err.code === 'INDETERMINATE' &&
         err.indeterminate === true &&
-        /verifikasi status/i.test(err.message),
+        /check the VM state/i.test(err.message),
     );
     assert.equal(spawn.count(), 1);
     assert.equal(child.killed, false);

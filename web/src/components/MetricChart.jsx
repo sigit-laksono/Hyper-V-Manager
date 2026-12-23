@@ -11,12 +11,13 @@ import {
 } from '../metricChart.js';
 
 const Y_TICKS = [100, 75, 50, 25, 0];
+const EMPTY_RANGE_LABEL = chartRangeLabel([]);
 
 function shortTime(value) {
   const d = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(d.getTime())) return '-';
   try {
-    return d.toLocaleTimeString('id-ID', {
+    return d.toLocaleTimeString('en-GB', {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
@@ -60,15 +61,15 @@ export const MetricChart = memo(function MetricChart({
   const unit = maxValue === 100 ? '%' : '';
   const rangeText = chartSeries
     .map((item) => chartRangeLabel(item.points, item.valueKey, formatValue, unit))
-    .filter((text) => text && text !== 'Belum ada sampel.')
+    .filter((text) => text && text !== EMPTY_RANGE_LABEL)
     .join(' ');
-  const ariaLabel = `${label || 'Grafik metrik'} - ${rangeText || 'belum ada sampel.'}`;
+  const ariaLabel = `${label || 'Metric chart'} - ${rangeText || EMPTY_RANGE_LABEL}`;
 
   if (isLoading && !data.length) {
     return (
       <VStack gap={1} className="metric-chart">
         <Text type="supporting" className="metric-chart-empty">
-          Memuat tren…
+          Loading trend…
         </Text>
       </VStack>
     );
@@ -77,7 +78,7 @@ export const MetricChart = memo(function MetricChart({
     return (
       <VStack gap={1} className="metric-chart">
         <Text type="supporting" className="metric-chart-empty">
-          Menunggu sampel tren…
+          Waiting for trend samples…
         </Text>
       </VStack>
     );

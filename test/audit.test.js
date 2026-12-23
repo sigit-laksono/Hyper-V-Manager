@@ -35,7 +35,7 @@ test('AuditLog.add langsung emit entry dan list tanpa menunggu disk', async () =
       role: 'admin',
       action: 'vm.start',
       target: 'Vm-1',
-      message: 'Berhasil.',
+      message: 'Done.',
     });
     assert.equal(events.length, 1);
     assert.equal(events[0], entry);
@@ -68,7 +68,7 @@ test('AuditLog list menyinkronkan entri dari proses lain dan nextId ikut menyesu
       target: 'operator',
       detail: null,
       result: 'ok',
-      message: 'Pengguna ditambahkan.',
+      message: 'User was added.',
       ip: null,
     };
     fs.appendFileSync(file, JSON.stringify(external) + '\n', 'utf8');
@@ -249,7 +249,7 @@ test('CLI mencatat add/role/passwd/remove dan kegagalan validasi tanpa membocork
       assert.equal(results[i].status, 0, results[i].stderr);
     }
     assert.notEqual(results[5].status, 0);
-    assert.match(results[5].stderr, /minimal 8 karakter/i);
+    assert.match(results[5].stderr, /at least 8 characters/i);
 
     const auditFile = path.join(dir, 'data', 'audit.log');
     assert.ok(fs.existsSync(auditFile));
@@ -278,7 +278,7 @@ test('CLI mencatat add/role/passwd/remove dan kegagalan validasi tanpa membocork
       assert.equal(entry.role, 'system');
       assert.ok(entry.user);
     }
-    assert.match(entries[5].message, /minimal 8 karakter/i);
+    assert.match(entries[5].message, /at least 8 characters/i);
     assert.equal(raw.includes('TesterPass1'), false);
     assert.equal(raw.includes('NewPass456'), false);
     assert.equal(raw.includes('scrypt$'), false);

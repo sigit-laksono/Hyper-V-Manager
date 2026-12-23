@@ -5,16 +5,17 @@ import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
+import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Layout, LayoutContent, LayoutFooter, HStack, VStack } from '@astryxdesign/core/Layout';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
-import { Table } from '@astryxdesign/core/Table';
+import { pixel, proportional, Table } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Network, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Ellipsis, Network, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api.js';
 import { store } from '../store.js';
 import { useStoreSelector } from '../components/useStoreState.js';
@@ -23,9 +24,9 @@ const selectHostId = (state) => state.selectedHostId || state.state?.hostId || '
 const selectRole = (state) => state.me?.role || '';
 
 const SWITCH_TYPE_OPTIONS = [
-  { value: 'External', label: 'External (tersambung ke adapter fisik)' },
-  { value: 'Internal', label: 'Internal (host + VM)' },
-  { value: 'Private', label: 'Private (hanya antar-VM)' },
+  { value: 'External', label: 'External', description: 'Bound to a physical adapter' },
+  { value: 'Internal', label: 'Internal', description: 'Host and VMs' },
+  { value: 'Private', label: 'Private', description: 'VMs only' },
 ];
 
 const SWITCH_TYPE_LABELS = {
@@ -34,9 +35,159 @@ const SWITCH_TYPE_LABELS = {
   Private: 'Private',
 };
 
+const NAME_HINT = 'No \\ / : * ? " < > | characters';
+
 function apiError(err, fallback) {
   if (err?.status === 401) return '';
   return err?.message || fallback;
+}
+
+function adapterOptionsFor(adapters, extraName = '') {
+  return [
+    ...(extraName && !adapters.some((a) => a.name === extraName)
+      ? [{ value: extraName, label: extraName }]
+      : []),
+    ...adapters.map((a) => ({
+      value: a.name,
+      label: a.name,
+      description: [a.status, a.interfaceDescription].filter(Boolean).join(' · ') || undefined,
+    })),
+  ];
+}
+
+function SwitchDialog({ title, subtitle, formId, submitLabel, submitIcon, busy, error, onClose, children, onSubmit }) {
+  const handleOpenChange = (open) => {
+    if (!open) onClose();
+  };
+  return (
+    <Dialog isOpen onOpenChange={handleOpenChange} width={480} purpose="form">
+      <Layout
+        header={<DialogHeader title={title} subtitle={subtitle} onOpenChange={handleOpenChange} />}
+        content={
+          <LayoutContent>
+            <form id={formId} onSubmit={onSubmit} noValidate>
+              <VStack gap={4}>
+                {error ? <Banner status="error" title={error} /> : null}
+                {children}
+              </VStack>
+            </form>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="secondary" isDisabled={busy} onClick={onClose} />
+              <Button
+                type="submit"
+                form={formId}
+                label={submitLabel}
+                variant="primary"
+                icon={submitIcon}
+                isLoading={busy}
+                isDisabled={busy}
+              />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}
+
+function CreateSwitchDialog({ adapters, adaptersLoading, busy, error, onClose, onSubmit }) {
+  const [name, setName] = useState('');
+  const [switchType, setSwitchType] = useState('External');
+  const [adapterName, setAdapterName] = useState('');
+  const [allowManagementOS, setAllowManagementOS] = useState(true);
+  const [notes, setNotes] = useState('');
+  const isExternal = switchType === 'External';
+
+  function handleSubmit(e) {
+    e?.preventDefault();
+    if (busy) return;
+    const trimmed = name.trim();
+    if (!trimmed) {
+      onSubmit(null, 'Enter a switch name.');
+      return;
+    }
+    if (isExternal && !adapterName) {
+      onSubmit(null, 'Select a physical adapter.');
+      return;
+    }
+    const payload = { name: trimmed, switchType, notes: notes.trim() };
+    if (isExternal) {
+      payload.netAdapterName = adapterName;
+      payload.allowManagementOS = Boolean(allowManagementOS);
+    }
+    onSubmit(payload);
+  }
+
+  return (
+    <SwitchDialog
+      title="Create switch"
+      formId="create-switch-form"
+      submitLabel="Create switch"
+      submitIcon={<Plus size={16} />}
+      busy={busy}
+      error={error}
+      onClose={onClose}
+      onSubmit={handleSubmit}
+    >
+      <TextInput
+        label="Name"
+        value={name}
+        onChange={setName}
+        isRequired
+        placeholder="External-LAN"
+        description={NAME_HINT}
+        maxLength={100}
+        autoComplete="off"
+        hasSpellCheck={false}
+        isDisabled={busy}
+        width="100%"
+      />
+      <Selector
+        label="Type"
+        isRequired
+        value={switchType}
+        onChange={(value) => setSwitchType(value || 'External')}
+        options={SWITCH_TYPE_OPTIONS}
+        isDisabled={busy}
+      />
+      {isExternal ? (
+        <>
+          <Selector
+            label="Physical adapter"
+            isRequired
+            value={adapterName || undefined}
+            placeholder="Select an adapter"
+            onChange={(value) => setAdapterName(value || '')}
+            options={adapterOptionsFor(adapters)}
+            emptyText="No physical adapters found"
+            isLoading={adaptersLoading}
+            isDisabled={busy}
+          />
+          <CheckboxInput
+            label="Share with the host (management OS)"
+            value={allowManagementOS}
+            onChange={setAllowManagementOS}
+            isDisabled={busy}
+          />
+        </>
+      ) : null}
+      <TextInput
+        label="Notes"
+        isOptional
+        value={notes}
+        onChange={setNotes}
+        maxLength={1000}
+        autoComplete="off"
+        hasSpellCheck={false}
+        isDisabled={busy}
+        width="100%"
+      />
+    </SwitchDialog>
+  );
 }
 
 function EditSwitchDialog({ item, adapters, busy, error, onClose, onSubmit }) {
@@ -63,103 +214,77 @@ function EditSwitchDialog({ item, adapters, busy, error, onClose, onSubmit }) {
     const nextNotes = notes.trim();
     if (nextNotes !== (item.notes || '').trim()) patch.notes = nextNotes;
     if (Object.keys(patch).length === 0) {
-      onSubmit(null, 'Tidak ada perubahan yang diminta.');
+      onSubmit(null, 'No changes to save.');
       return;
     }
     onSubmit(patch);
   }
 
-  const adapterOptions = [
-    ...(adapterName && !adapters.some((a) => a.name === adapterName)
-      ? [{ value: adapterName, label: adapterName }]
-      : []),
-    ...adapters.map((a) => ({
-      value: a.name,
-      label: `${a.name}${a.status ? ` (${a.status})` : ''}`,
-    })),
-  ];
-
   return (
-    <Dialog
-      isOpen
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-      width={560}
-      purpose="form"
+    <SwitchDialog
+      title="Edit switch"
+      subtitle={item.name}
+      formId="edit-switch-form"
+      submitLabel="Save changes"
+      busy={busy}
+      error={error}
+      onClose={onClose}
+      onSubmit={handleSubmit}
     >
-      <Layout
-        header={<DialogHeader title={`Edit switch: ${item.name}`} onOpenChange={(open) => { if (!open) onClose(); }} />}
-        content={
-          <LayoutContent>
-            <form id="edit-switch-form" onSubmit={handleSubmit} noValidate>
-              <VStack gap={4}>
-                {error ? (
-                  <Banner status="error" title="Gagal memperbarui switch" description={error} />
-                ) : null}
-                <TextInput
-                  label="Nama switch"
-                  value={name}
-                  onChange={setName}
-                  isRequired
-                  maxLength={100}
-                  autoComplete="off"
-                  hasSpellCheck={false}
-                  isDisabled={busy}
-                  width="100%"
-                />
-                {isExternal ? (
-                  <>
-                    <Selector
-                      label="Network adapter fisik"
-                      value={adapterName}
-                      onChange={(value) => setAdapterName(value || '')}
-                      options={adapterOptions}
-                      isDisabled={busy}
-                    />
-                    <CheckboxInput
-                      label="Izinkan management OS (host) memakai switch ini"
-                      value={allowManagementOS}
-                      onChange={setAllowManagementOS}
-                      isDisabled={busy}
-                    />
-                  </>
-                ) : (
-                  <Text type="supporting">
-                    Tipe switch ({SWITCH_TYPE_LABELS[item.switchType] || item.switchType}) tidak dapat diubah.
-                  </Text>
-                )}
-                <TextInput
-                  label="Catatan (opsional)"
-                  value={notes}
-                  onChange={setNotes}
-                  maxLength={1000}
-                  autoComplete="off"
-                  hasSpellCheck={false}
-                  isDisabled={busy}
-                  width="100%"
-                />
-              </VStack>
-            </form>
-          </LayoutContent>
-        }
-        footer={
-          <LayoutFooter>
-            <HStack gap={2} hAlign="end">
-              <Button label="Batal" variant="secondary" isDisabled={busy} onClick={onClose} />
-              <Button
-                type="submit"
-                form="edit-switch-form"
-                label="Simpan perubahan"
-                variant="primary"
-                isLoading={busy}
-                isDisabled={busy}
-              />
-            </HStack>
-          </LayoutFooter>
-        }
+      <TextInput
+        label="Name"
+        value={name}
+        onChange={setName}
+        isRequired
+        description={NAME_HINT}
+        maxLength={100}
+        autoComplete="off"
+        hasSpellCheck={false}
+        isDisabled={busy}
+        width="100%"
       />
-    </Dialog>
+      <Selector
+        label="Type"
+        value={item.switchType}
+        options={
+          SWITCH_TYPE_LABELS[item.switchType]
+            ? SWITCH_TYPE_OPTIONS
+            : [{ value: item.switchType, label: item.switchType || '-' }]
+        }
+        isDisabled
+        disabledMessage="The switch type can't be changed."
+      />
+      {isExternal ? (
+        <>
+          <Selector
+            label="Physical adapter"
+            value={adapterName || undefined}
+            placeholder="Select an adapter"
+            onChange={(value) => setAdapterName(value || '')}
+            options={adapterOptionsFor(adapters, adapterName)}
+            emptyText="No physical adapters found"
+            isDisabled={busy}
+          />
+          <CheckboxInput
+            label="Share with the host (management OS)"
+            value={allowManagementOS}
+            onChange={setAllowManagementOS}
+            isDisabled={busy}
+          />
+        </>
+      ) : null}
+      <TextInput
+        label="Notes"
+        isOptional
+        value={notes}
+        onChange={setNotes}
+        maxLength={1000}
+        autoComplete="off"
+        hasSpellCheck={false}
+        isDisabled={busy}
+        width="100%"
+      />
+    </SwitchDialog>
   );
 }
 
@@ -174,13 +299,8 @@ export default function NetworkPage() {
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(null);
-  const [form, setForm] = useState({
-    name: '',
-    switchType: 'External',
-    netAdapterName: '',
-    allowManagementOS: true,
-    notes: '',
-  });
+  const [isCreateOpen, setCreateOpen] = useState(false);
+  const [createError, setCreateError] = useState('');
   const [editItem, setEditItem] = useState(null);
   const [editError, setEditError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(null);
@@ -196,7 +316,7 @@ export default function NetworkPage() {
       setSwitches(Array.isArray(swRes?.switches) ? swRes.switches : []);
       setAdapters(Array.isArray(adRes?.adapters) ? adRes.adapters : []);
     } catch (err) {
-      const message = apiError(err, 'Gagal memuat virtual switch.');
+      const message = apiError(err, "Couldn't load virtual switches.");
       if (message) setLoadError(message);
     } finally {
       setLoading(false);
@@ -212,45 +332,29 @@ export default function NetworkPage() {
     if (store.state.switches?.loaded) store.loadSwitches();
   }
 
-  async function handleCreate(e) {
-    e?.preventDefault();
+  function openCreate() {
+    setCreateError('');
+    setCreateOpen(true);
+  }
+
+  async function handleCreateSubmit(payload, validationMessage = '') {
     if (busy) return;
-    setActionError('');
-    const name = form.name.trim();
-    if (!name) {
-      setActionError('Nama switch wajib diisi.');
+    if (validationMessage) {
+      setCreateError(validationMessage);
       return;
-    }
-    if (form.switchType === 'External' && !form.netAdapterName) {
-      setActionError('Pilih network adapter fisik untuk switch External.');
-      return;
-    }
-    const payload = {
-      name,
-      switchType: form.switchType,
-      notes: form.notes.trim(),
-    };
-    if (form.switchType === 'External') {
-      payload.netAdapterName = form.netAdapterName;
-      payload.allowManagementOS = Boolean(form.allowManagementOS);
     }
     setBusy('create');
+    setCreateError('');
     try {
       const res = await api('POST', store.hostApi('/switches', hostId), payload, {
         timeoutMs: 130000,
       });
-      store.toast('success', 'Switch dibuat', res?.message || `Virtual switch '${name}' dibuat.`);
-      setForm({
-        name: '',
-        switchType: form.switchType,
-        netAdapterName: '',
-        allowManagementOS: true,
-        notes: '',
-      });
+      store.toast('success', 'Switch created', res?.message || `Virtual switch '${payload.name}' created.`);
+      setCreateOpen(false);
       await afterMutation();
     } catch (err) {
-      const message = apiError(err, 'Gagal membuat virtual switch.');
-      if (message) setActionError(message);
+      const message = apiError(err, "Couldn't create virtual switch.");
+      if (message) setCreateError(message);
     } finally {
       setBusy(null);
     }
@@ -272,11 +376,11 @@ export default function NetworkPage() {
         patch,
         { timeoutMs: 130000 },
       );
-      store.toast('success', 'Switch diperbarui', res?.message || `Virtual switch '${name}' diperbarui.`);
+      store.toast('success', 'Switch updated', res?.message || `Virtual switch '${name}' updated.`);
       setEditItem(null);
       await afterMutation();
     } catch (err) {
-      const message = apiError(err, 'Gagal memperbarui virtual switch.');
+      const message = apiError(err, "Couldn't update virtual switch.");
       if (message) setEditError(message);
     } finally {
       setBusy(null);
@@ -295,11 +399,11 @@ export default function NetworkPage() {
         {},
         { timeoutMs: 130000 },
       );
-      store.toast('success', 'Switch dihapus', res?.message || `Virtual switch '${name}' dihapus.`);
+      store.toast('success', 'Switch deleted', res?.message || `Virtual switch '${name}' deleted.`);
       setConfirmDelete(null);
       await afterMutation();
     } catch (err) {
-      const message = apiError(err, 'Gagal menghapus virtual switch.');
+      const message = apiError(err, "Couldn't delete virtual switch.");
       if (message) setActionError(message);
       setConfirmDelete(null);
     } finally {
@@ -307,259 +411,198 @@ export default function NetworkPage() {
     }
   }
 
-  const adapterOptions = [
-    { value: '', label: 'Pilih network adapter fisik' },
-    ...adapters.map((a) => ({
-      value: a.name,
-      label: `${a.name}${a.status ? ` (${a.status})` : ''}${a.interfaceDescription ? ` · ${a.interfaceDescription}` : ''}`,
-    })),
-  ];
-
   const columns = [
     {
       key: 'name',
-      header: 'Nama',
-      width: 180,
+      header: 'Name',
+      width: proportional(3, { minWidth: 180 }),
       renderCell: (sw) => (
         <VStack gap={0}>
-          <Text as="span" weight="medium">{sw.name}</Text>
-          {sw.notes ? <Text as="span" type="supporting">{sw.notes}</Text> : null}
+          <Text as="span" weight="medium" maxLines={1}>
+            {sw.name}
+          </Text>
+          {sw.notes ? (
+            <Text as="span" type="supporting" maxLines={1}>
+              {sw.notes}
+            </Text>
+          ) : null}
         </VStack>
       ),
     },
     {
       key: 'switchType',
-      header: 'Tipe',
-      width: 110,
-      renderCell: (sw) => <Text as="span">{SWITCH_TYPE_LABELS[sw.switchType] || sw.switchType || '-'}</Text>,
+      header: 'Type',
+      width: pixel(110),
+      renderCell: (sw) => (
+        <Text as="span">{SWITCH_TYPE_LABELS[sw.switchType] || sw.switchType || '-'}</Text>
+      ),
     },
     {
       key: 'netAdapter',
-      header: 'Adapter fisik',
+      header: 'Physical adapter',
+      width: proportional(4, { minWidth: 200 }),
       renderCell: (sw) => (
-        <Text as="span" type="supporting">{sw.netAdapter || '-'}</Text>
+        <Text as="span" type="supporting" maxLines={1}>
+          {sw.netAdapter || '-'}
+        </Text>
       ),
     },
     {
       key: 'allowManagementOS',
-      header: 'Management OS',
-      width: 130,
+      header: 'Host access',
+      width: pixel(120),
       renderCell: (sw) => (
         <Text as="span" type="supporting">
-          {sw.switchType === 'External' ? (sw.allowManagementOS ? 'Ya' : 'Tidak') : '-'}
+          {sw.switchType === 'External' ? (sw.allowManagementOS ? 'Shared' : 'Not shared') : '-'}
         </Text>
       ),
     },
-    ...(isAdmin
-      ? [
-          {
-            key: 'actions',
-            header: 'Aksi',
-            width: 120,
-            renderCell: (sw) => (
-              <HStack gap={1} vAlign="center" wrap="nowrap">
-                <IconButton
-                  label={`Edit switch ${sw.name}`}
-                  tooltip="Edit"
-                  icon={<Pencil size={16} />}
-                  variant="ghost"
-                  size="sm"
-                  isDisabled={Boolean(busy)}
-                  onClick={() => {
-                    setEditError('');
-                    setEditItem(sw);
-                  }}
-                />
-                <IconButton
-                  label={`Hapus switch ${sw.name}`}
-                  tooltip="Hapus"
-                  icon={<Trash2 size={16} />}
-                  variant="ghost"
-                  size="sm"
-                  isDisabled={Boolean(busy)}
-                  onClick={() => setConfirmDelete(sw)}
-                />
-              </HStack>
-            ),
-          },
-        ]
-      : []),
   ];
 
+  if (isAdmin) {
+    columns.push({
+      key: 'actions',
+      header: '',
+      width: pixel(56),
+      renderCell: (sw) => (
+        <DropdownMenu
+          button={{
+            label: `More actions ${sw.name}`,
+            isIconOnly: true,
+            icon: <Ellipsis size={16} />,
+            variant: 'ghost',
+            size: 'sm',
+            tooltip: 'More actions',
+            isDisabled: Boolean(busy),
+          }}
+          placement="below"
+          alignment="end"
+          items={[
+            {
+              id: 'edit',
+              label: 'Edit',
+              icon: <Pencil size={16} />,
+              onClick: () => {
+                setEditError('');
+                setEditItem(sw);
+              },
+            },
+            { type: 'divider' },
+            {
+              id: 'delete',
+              label: 'Delete',
+              icon: <Trash2 size={16} />,
+              variant: 'destructive',
+              onClick: () => setConfirmDelete(sw),
+            },
+          ]}
+        />
+      ),
+    });
+  }
+
   return (
-    <VStack gap={5} className="users-page">
-      <VStack gap={1}>
-        <Heading level={1}>Jaringan</Heading>
-        <Text type="supporting">
-          Kelola virtual switch host Hyper-V. VM dapat dipasang ke switch ini lewat menu Buat VM atau Edit konfigurasi.
-        </Text>
-      </VStack>
+    <VStack gap={5}>
+      <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap">
+        <Heading level={1}>Network</Heading>
+        <HStack gap={2} vAlign="center">
+          <IconButton
+            label="Reload"
+            tooltip="Reload"
+            icon={<RefreshCw size={16} />}
+            variant="ghost"
+            size="sm"
+            isLoading={loading && switches.length > 0}
+            isDisabled={Boolean(busy) || loading}
+            onClick={loadData}
+          />
+          {isAdmin ? (
+            <Button
+              label="Create switch"
+              variant="primary"
+              size="sm"
+              icon={<Plus size={16} />}
+              isDisabled={Boolean(busy)}
+              onClick={openCreate}
+            />
+          ) : null}
+        </HStack>
+      </HStack>
 
       {actionError ? (
         <Banner
           status="error"
-          title="Operasi gagal"
-          description={actionError}
+          title={actionError}
           isDismissable
-          dismissLabel="Tutup pesan"
+          dismissLabel="Dismiss"
           onDismiss={() => setActionError('')}
         />
       ) : null}
 
-      <HStack className="users-layout" gap={6} vAlign="start" wrap="wrap">
-        <VStack className="users-main" gap={4}>
-          <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-            <HStack gap={2} vAlign="center">
-              <Text as="h2" weight="medium" className="section-title">
-                Virtual switch
-              </Text>
-              {!loadError ? (
-                <Text as="span" type="supporting" className="mono">
-                  {loading ? 'Memuat…' : `${switches.length} switch`}
-                </Text>
-              ) : null}
-            </HStack>
-            <Button
-              label="Muat ulang"
-              variant="ghost"
-              size="sm"
-              icon={<RefreshCw size={16} />}
-              isLoading={loading && switches.length > 0}
-              isDisabled={Boolean(busy) || loading}
-              onClick={loadData}
-            />
-          </HStack>
+      {loadError ? (
+        <Banner
+          status="error"
+          title={loadError}
+          endContent={
+            <Button label="Retry" variant="ghost" size="sm" isLoading={loading} onClick={loadData} />
+          }
+        />
+      ) : null}
 
-          {loadError ? (
-            <Banner
-              status="error"
-              title="Gagal memuat virtual switch"
-              description={loadError}
-              endContent={
-                <Button
-                  label="Coba lagi"
-                  variant="ghost"
-                  size="sm"
-                  isLoading={loading}
-                  onClick={loadData}
-                />
-              }
-            />
-          ) : null}
-
-          {loading && switches.length === 0 ? (
-            <HStack gap={2} vAlign="center">
-              <Spinner size="sm" aria-label="Memuat virtual switch" />
-              <Text type="supporting">Memuat virtual switch…</Text>
-            </HStack>
-          ) : (
-            <Card padding={0} className="users-table-card">
-              <Table
-                data={switches}
-                columns={columns}
-                idKey="name"
-                density="compact"
-                hasHover
-                emptyState={
-                  <EmptyState
-                    icon={<Network size={20} />}
-                    title="Belum ada virtual switch"
-                    description={
-                      isAdmin
-                        ? 'Buat switch pertama melalui formulir di samping.'
-                        : 'Admin belum membuat virtual switch di host ini.'
-                    }
-                    isCompact
-                  />
+      {loading && switches.length === 0 ? (
+        <HStack gap={2} vAlign="center">
+          <Spinner size="sm" aria-label="Loading virtual switches" />
+          <Text type="supporting">Loading virtual switches…</Text>
+        </HStack>
+      ) : (
+        <Card padding={0} className="users-table-card">
+          <Table
+            data={switches}
+            columns={columns}
+            idKey="name"
+            density="compact"
+            hasHover
+            emptyState={
+              <EmptyState
+                icon={<Network size={20} />}
+                title="No virtual switches"
+                description={
+                  isAdmin
+                    ? 'Create a switch to connect VMs to a network.'
+                    : "An admin hasn't created a switch on this host yet."
                 }
+                actions={
+                  isAdmin ? (
+                    <Button
+                      label="Create switch"
+                      variant="secondary"
+                      size="sm"
+                      icon={<Plus size={16} />}
+                      onClick={openCreate}
+                    />
+                  ) : null
+                }
+                isCompact
               />
-            </Card>
-          )}
-        </VStack>
+            }
+          />
+        </Card>
+      )}
 
-        {isAdmin ? (
-          <Card padding={5} className="user-add-card">
-            <VStack gap={4}>
-              <VStack gap={1}>
-                <Text as="h2" weight="medium" className="section-title">
-                  Buat virtual switch
-                </Text>
-                <Text type="supporting">Switch baru langsung dapat dipakai VM.</Text>
-              </VStack>
-              <form id="add-switch-form" onSubmit={handleCreate} noValidate>
-                <VStack gap={3}>
-                  <TextInput
-                    label="Nama switch"
-                    value={form.name}
-                    onChange={(name) => setForm((prev) => ({ ...prev, name }))}
-                    isRequired
-                    placeholder="contoh: External-LAN"
-                    description={'Tanpa karakter \\ / : * ? " < > |'}
-                    maxLength={100}
-                    autoComplete="off"
-                    hasSpellCheck={false}
-                    isDisabled={Boolean(busy)}
-                    width="100%"
-                  />
-                  <Selector
-                    label="Tipe switch"
-                    isRequired
-                    value={form.switchType}
-                    onChange={(switchType) =>
-                      setForm((prev) => ({ ...prev, switchType: switchType || 'External' }))
-                    }
-                    options={SWITCH_TYPE_OPTIONS}
-                    isDisabled={Boolean(busy)}
-                  />
-                  {form.switchType === 'External' ? (
-                    <>
-                      <Selector
-                        label="Network adapter fisik"
-                        isRequired
-                        value={form.netAdapterName}
-                        onChange={(netAdapterName) =>
-                          setForm((prev) => ({ ...prev, netAdapterName: netAdapterName || '' }))
-                        }
-                        options={adapterOptions}
-                        isLoading={loading && adapters.length === 0}
-                        isDisabled={Boolean(busy)}
-                      />
-                      <CheckboxInput
-                        label="Izinkan management OS (host) memakai switch ini"
-                        value={form.allowManagementOS}
-                        onChange={(allowManagementOS) =>
-                          setForm((prev) => ({ ...prev, allowManagementOS }))
-                        }
-                        isDisabled={Boolean(busy)}
-                      />
-                    </>
-                  ) : null}
-                  <TextInput
-                    label="Catatan (opsional)"
-                    value={form.notes}
-                    onChange={(notes) => setForm((prev) => ({ ...prev, notes }))}
-                    maxLength={1000}
-                    autoComplete="off"
-                    hasSpellCheck={false}
-                    isDisabled={Boolean(busy)}
-                    width="100%"
-                  />
-                  <Button
-                    type="submit"
-                    form="add-switch-form"
-                    label="Buat switch"
-                    variant="primary"
-                    icon={<Plus size={16} />}
-                    isLoading={busy === 'create'}
-                    isDisabled={Boolean(busy)}
-                    width="100%"
-                  />
-                </VStack>
-              </form>
-            </VStack>
-          </Card>
-        ) : null}
-      </HStack>
+      {isCreateOpen ? (
+        <CreateSwitchDialog
+          adapters={adapters}
+          adaptersLoading={loading && adapters.length === 0}
+          busy={busy === 'create'}
+          error={createError}
+          onClose={() => {
+            if (busy === 'create') return;
+            setCreateOpen(false);
+            setCreateError('');
+          }}
+          onSubmit={handleCreateSubmit}
+        />
+      ) : null}
 
       {editItem ? (
         <EditSwitchDialog
@@ -583,12 +626,12 @@ export default function NetworkPage() {
           onOpenChange={(open) => {
             if (!open && busy !== 'delete') setConfirmDelete(null);
           }}
-          title="Hapus virtual switch?"
-          description={`Virtual switch '${confirmDelete.name}' akan dihapus dari host. Switch yang masih dipakai adapter VM akan ditolak sampai adapter dipindahkan atau dilepas.`}
-          actionLabel="Hapus"
+          title="Delete switch?"
+          description={`'${confirmDelete.name}' will be removed from the host. Disconnect any VM adapters that use it first.`}
+          actionLabel="Delete"
           actionVariant="destructive"
           isActionLoading={busy === 'delete'}
-          cancelLabel="Batal"
+          cancelLabel="Cancel"
           onAction={handleDelete}
         />
       ) : null}

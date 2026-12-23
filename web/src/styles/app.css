@@ -36,68 +36,25 @@ svg.lucide {
 
 .login-card {
   width: 100%;
-  max-width: 28rem;
+  max-width: 24rem;
 }
 
 .login-shell {
   position: relative;
   width: 100%;
   min-height: 100dvh;
+  padding: var(--spacing-6) var(--spacing-4);
 }
 
 .login-theme-toggle {
   position: absolute;
-  top: 16px;
-  right: 16px;
+  top: var(--spacing-4);
+  right: var(--spacing-4);
   z-index: 10;
 }
 
-.login-brand {
-  flex: 1 1 42%;
-  min-width: 0;
-  min-height: 100dvh;
-  padding: 48px;
-  background: var(--color-surface-deep);
-  border-inline-end: var(--border-width) solid var(--color-border);
-}
-
-.login-title {
-  max-width: 11ch;
-  margin: 0;
-  font-size: clamp(2rem, 3.2vw, 2.75rem);
+.login-wordmark {
   font-weight: 500;
-  line-height: 1.08;
-  letter-spacing: -0.02em;
-}
-
-.login-tagline {
-  max-width: 34ch;
-  font-size: var(--font-size-lg);
-  line-height: 1.5;
-  color: var(--color-text-secondary);
-}
-
-.login-meta {
-  max-width: 42ch;
-  color: var(--color-text-secondary);
-}
-
-.login-meta svg {
-  flex: none;
-  margin-top: var(--spacing-0-5);
-  color: var(--color-text-secondary);
-}
-
-.login-panel {
-  flex: 1 1 58%;
-  min-width: 0;
-  min-height: 100dvh;
-  padding: 48px var(--spacing-6);
-}
-
-.login-form-wrap {
-  width: 100%;
-  max-width: 22rem;
 }
 
 .login-form-title {
@@ -109,10 +66,27 @@ svg.lucide {
   width: 100%;
 }
 
-.login-credit {
-  text-align: center;
-  font-family: var(--font-family-code);
-  font-size: var(--font-size-xs);
+/* Tombol lihat password ditempatkan di dalam kotak input. */
+.password-field {
+  position: relative;
+}
+
+.password-control input {
+  padding-inline-end: var(--spacing-8);
+}
+
+.password-toggle {
+  position: absolute;
+  right: var(--spacing-1);
+  bottom: var(--spacing-1);
+}
+
+.login-footer {
+  color: var(--color-text-secondary);
+}
+
+.login-footer svg {
+  flex: none;
 }
 
 /* ---------- application shell -------------------------------------------- */
@@ -131,8 +105,10 @@ svg.lucide {
   pointer-events: none;
 }
 
-.sidenav-footer {
+.sidenav-top {
+  width: 100%;
   min-width: 0;
+  padding-inline-start: var(--spacing-2);
 }
 
 .error-stack {
@@ -198,7 +174,7 @@ svg.lucide {
 
 .stat-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   width: 100%;
 }
 
@@ -209,6 +185,11 @@ svg.lucide {
 
 .stat {
   min-width: 0;
+  height: 100%;
+}
+
+.stat-sub {
+  margin-top: auto;
 }
 
 .stat-value {
@@ -220,11 +201,13 @@ svg.lucide {
   font-variant-numeric: tabular-nums;
 }
 
+.stat-unit {
+  font-size: var(--font-size-base);
+}
+
 .stat-sub {
   max-width: 100%;
-  line-height: 1.45;
   overflow-wrap: anywhere;
-  text-wrap: balance;
 }
 
 .section-title {
@@ -236,8 +219,8 @@ svg.lucide {
   width: 100%;
 }
 
-.trend-legend {
-  padding-top: var(--spacing-1);
+.trend-panel .metric-chart-svg {
+  height: 200px;
 }
 
 .legend-swatch {
@@ -263,18 +246,12 @@ svg.lucide {
   min-width: 0;
 }
 
-.storage-list {
-  border-top: var(--border-width) solid var(--color-border);
-}
-
+/* Satu baris per volume: nama | bar | ruang bebas | persen. */
 .storage-row {
-  padding-block: 12px;
-  border-bottom: var(--border-width) solid var(--color-border);
-}
-
-.storage-row:last-child {
-  border-bottom: none;
-  padding-bottom: 0;
+  display: grid;
+  grid-template-columns: minmax(6rem, 10rem) minmax(0, 1fr) minmax(5.5rem, auto) 3.5ch;
+  padding-block: var(--spacing-3);
+  border-top: var(--border-width) solid var(--color-border);
 }
 
 .storage-name {
@@ -282,15 +259,26 @@ svg.lucide {
 }
 
 .storage-detail {
-  line-height: 1.45;
+  white-space: nowrap;
+  text-align: end;
 }
 
 .storage-pct {
-  min-width: 4ch;
   text-align: end;
   font-size: var(--font-size-sm);
 }
 
+@media (max-width: 36rem) {
+  .storage-row {
+    grid-template-columns: minmax(0, 1fr) auto 3.5ch;
+    row-gap: var(--spacing-2);
+  }
+
+  .storage-row > :nth-child(2) {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
 /* ---------- metric chart ------------------------------------------------- */
 
 .metric-chart {
@@ -333,8 +321,8 @@ svg.lucide {
   grid-row: 2;
 }
 
-.drawer-body .metric-chart-svg {
-  height: 168px;
+.vm-detail-page .metric-chart-svg {
+  height: 180px;
 }
 
 .metric-chart-grid {
@@ -378,27 +366,21 @@ svg.lucide {
 /* ---------- activity panel ----------------------------------------------- */
 
 .activity-panel {
-  flex: 0 1 20rem;
+  flex: 0 1 22rem;
   width: 100%;
   min-width: 18rem;
-  max-width: 22rem;
-  position: sticky;
-  top: 5rem;
-  max-height: calc(100dvh - 6rem);
-  overflow-y: auto;
+  max-width: 24rem;
 }
 
 @media (max-width: 70rem) {
   .activity-panel {
     flex-basis: 100%;
     max-width: none;
-    position: static;
-    max-height: none;
   }
 }
 
 .activity-empty {
-  padding: 16px 8px;
+  padding: var(--spacing-4) var(--spacing-2);
   text-align: center;
 }
 
@@ -418,7 +400,7 @@ svg.lucide {
 }
 
 .activity-text {
-  line-height: 1.5;
+  line-height: 1.45;
 }
 
 .activity-time {
@@ -426,7 +408,6 @@ svg.lucide {
   font-size: var(--font-size-xs);
   color: var(--color-text-secondary);
 }
-
 /* ---------- VM toolbar --------------------------------------------------- */
 
 .toolbar {
@@ -438,16 +419,9 @@ svg.lucide {
 }
 
 .toolbar-search {
-  flex: 0 1 22rem;
+  flex: 1 1 14rem;
   min-width: 12rem;
-}
-
-.toolbar-actions {
-  margin-left: auto;
-}
-
-.toolbar-filterbar {
-  width: 100%;
+  max-width: 22rem;
 }
 
 .toolbar-filters {
@@ -592,30 +566,33 @@ svg.lucide {
 
 /* ---------- VM detail ---------------------------------------------------- */
 
-.drawer-body {
-  min-height: 0;
-}
-
-.vm-detail-col {
+.vm-detail-page {
+  width: 100%;
+  max-width: 72rem;
   min-width: 0;
 }
 
-.drawer-actions {
-  padding-bottom: var(--spacing-1);
+.vm-detail-fallback {
+  width: 100%;
+  padding: 48px 0;
 }
 
-.drawer-actions > * {
+.vm-detail-stack {
+  width: 100%;
+  min-width: 0;
+}
+
+.detail-card {
+  width: 100%;
+  min-width: 0;
+}
+
+.detail-table-card {
+  overflow: hidden;
+}
+
+.vm-detail-actions > * {
   flex: none;
-}
-
-.detail-section {
-  padding-bottom: 20px;
-  border-bottom: var(--border-width) solid var(--color-border);
-}
-
-.detail-section:last-child {
-  border-bottom: none;
-  padding-bottom: 0;
 }
 
 .detail-title {
@@ -623,19 +600,17 @@ svg.lucide {
   line-height: 1.4;
 }
 
-.detail-section .astryx-metadata-list {
+.detail-card .astryx-metadata-list {
   width: 100%;
 }
 
-.drawer-id {
+.vm-detail-id {
   word-break: break-all;
   font-size: var(--font-size-sm);
   line-height: 1.5;
 }
 
-.cp-item,
-.disk-item,
-.net-item {
+.cp-item {
   padding-block: 12px;
   border-bottom: var(--border-width) solid var(--color-border);
 }
@@ -649,8 +624,7 @@ svg.lucide {
   padding-bottom: 0;
 }
 
-.cp-main,
-.net-main {
+.cp-main {
   flex: 1;
   min-width: 0;
 }
@@ -659,29 +633,30 @@ svg.lucide {
   flex: none;
 }
 
-.disk-path {
+.disk-cell {
+  min-width: 0;
+}
+
+.disk-file,
+.disk-dir {
   font-family: var(--font-family-code);
   font-size: var(--font-size-sm);
-  line-height: 1.5;
-  color: var(--color-text-primary);
   word-break: break-all;
-}
-
-.disk-meta,
-.net-meta {
-  color: var(--color-text-secondary);
-}
-
-.net-ip {
-  color: var(--color-text-secondary);
 }
 
 .empty-hint {
   padding: var(--spacing-1) 0;
 }
 
-.drawer-error {
+.vm-detail-error {
+  width: 100%;
   padding: 24px 16px;
+}
+
+@media (max-width: 56rem) {
+  .vm-detail-meta dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
 }
 
 @media (max-width: 36rem) {
@@ -692,33 +667,8 @@ svg.lucide {
 
 /* ---------- users page --------------------------------------------------- */
 
-.users-page {
-  width: 100%;
-  max-width: 82rem;
-}
-
-.users-layout {
-  width: 100%;
-}
-
-.users-main {
-  flex: 1 1 36rem;
-  min-width: 0;
-}
-
-.user-add-card {
-  flex: 0 1 21rem;
-  width: 100%;
-  min-width: 18rem;
-  max-width: 24rem;
-}
-
 .users-table-card {
   overflow: hidden;
-}
-
-.users-table-card .astryx-selector {
-  min-width: 11rem;
 }
 
 /* ---------- toast -------------------------------------------------------- */
@@ -740,39 +690,23 @@ svg.lucide {
 
 /* ---------- responsive --------------------------------------------------- */
 
-@media (max-width: 60rem) {
-  .stat-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 52rem) {
-  .login-shell {
-    flex-wrap: wrap;
-  }
-
-  .login-brand {
-    flex-basis: 100%;
-    min-height: auto;
-    gap: 24px;
-    padding: 32px 24px 24px;
-    border-inline-end: none;
-    border-bottom: var(--border-width) solid var(--color-border);
-  }
-
-  .login-panel {
-    min-height: auto;
-    padding: 32px 24px 48px;
-  }
-}
 
 @media (max-width: 44rem) {
   .page-container {
     padding: 16px;
   }
 
+  /* Ponsel: VM satu baris penuh, CPU dan memori berdampingan. */
   .stat-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .stat-grid > :first-child {
+    grid-column: 1 / -1;
+  }
+
+  .stat-value {
+    font-size: 1.375rem;
   }
 
   .conn-label {
@@ -784,14 +718,9 @@ svg.lucide {
     max-width: none;
   }
 
-  .toolbar-actions {
-    margin-left: 0;
-    width: 100%;
-  }
-
   .toolbar-filters {
-    flex-basis: 100%;
-    min-width: 0;
+    flex: 1 1 7rem;
+    min-width: 7rem;
     max-width: none;
   }
 
@@ -799,9 +728,8 @@ svg.lucide {
     margin-left: 0;
   }
 
-  .user-add-card {
-    flex-basis: 100%;
-    max-width: none;
+  .toolbar-sort-select {
+    width: 6.5rem;
   }
 
   /* Touch target minimal 44px (R-03) untuk semua kontrol yang tampil di ponsel. */

@@ -10,16 +10,35 @@ import { chartSummary } from '../metricChart.js';
 import MetricChart from './MetricChart.jsx';
 import { shallowEqual, useStoreSelector } from './useStoreState.js';
 
-function Stat({ label, value, sub }) {
+// Merah hanya untuk pemakaian kritis (lihat DESIGN.md, volume >= 90%).
+const usageVariant = (pct) => (pct >= 90 ? 'error' : 'accent');
+
+function Stat({ label, value, unit, sub, pct }) {
   return (
-    <Card padding={4} className="stat-card">
-      <VStack gap={2} className="stat">
+    <Card padding={5} className="stat-card">
+      <VStack gap={3} className="stat">
         <Text type="supporting" className="stat-label">
           {label}
         </Text>
-        <Text as="span" className="stat-value">
-          {value}
-        </Text>
+        <HStack gap={1} vAlign="baseline">
+          <Text as="span" className="stat-value">
+            {value}
+          </Text>
+          {unit ? (
+            <Text as="span" type="supporting" className="mono stat-unit">
+              {unit}
+            </Text>
+          ) : null}
+        </HStack>
+        {pct != null ? (
+          <ProgressBar
+            label={label}
+            isLabelHidden
+            hasValueLabel={false}
+            value={pct}
+            variant={usageVariant(pct)}
+          />
+        ) : null}
         <Text type="supporting" className="stat-sub">
           {sub}
         </Text>
@@ -57,7 +76,6 @@ const selectHostMetrics = (state) => {
 };
 
 const selectHostStorage = (state) => state.state.host?.storage || null;
-const selectUpdatedAt = (state) => state.state.updatedAt || null;
 
 function TrendLegendItem({ tone, label, value }) {
   return (
@@ -81,21 +99,23 @@ function HostTrend() {
   }));
   const cpuLast = chartSummary(points, 'cpuLoad').last;
   const memLast = chartSummary(memPoints, 'value').last;
-  const formatPct = (value) => (value == null ? '—' : `${Math.round(value)}%`);
+  const formatPct = (value) => (value == null ? '-' : `${Math.round(value)}%`);
 
   return (
     <Card padding={5} className="trend-panel">
       <VStack gap={4}>
-        <HStack hAlign="between" vAlign="start" gap={3} wrap="wrap">
-          <VStack gap={1}>
+        <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap">
+          <HStack gap={2} vAlign="baseline">
             <Text as="h2" weight="medium" className="section-title">
-              Tren host
+              Host trend
             </Text>
-            <Text type="supporting">Beban CPU dan memori, 15 menit terakhir</Text>
-          </VStack>
-          <HStack gap={4} vAlign="center" wrap="wrap" className="trend-legend">
+            <Text as="span" type="supporting">
+              last 15 min
+            </Text>
+          </HStack>
+          <HStack gap={4} vAlign="center" wrap="wrap">
             <TrendLegendItem tone="accent" label="CPU" value={formatPct(cpuLast)} />
-            <TrendLegendItem tone="neutral" label="Memori" value={formatPct(memLast)} />
+            <TrendLegendItem tone="neutral" label="Memory" value={formatPct(memLast)} />
           </HStack>
         </HStack>
         <MetricChart
@@ -105,7 +125,7 @@ function HostTrend() {
             { key: 'memory', valueKey: 'value', tone: 'neutral', points: memPoints },
           ]}
           maxValue={100}
-          label="Tren beban CPU dan memori host 15 menit terakhir"
+          label="Host CPU and memory load, last 15 min"
           isLoading={isLoading}
         />
       </VStack>
@@ -113,55 +133,50 @@ function HostTrend() {
   );
 }
 
-function StorageSummary({ volumes, updatedAt }) {
+function StorageSummary({ volumes }) {
   const list = Array.isArray(volumes) ? volumes.filter((v) => Number(v.total) > 0) : [];
   if (!list.length) return null;
   return (
     <Card padding={5} className="storage-section">
-      <VStack gap={4}>
-        <VStack gap={1}>
-          <Text as="h2" weight="medium" className="section-title">
-            Penyimpanan host
-          </Text>
-          <Text type="supporting">
-            {updatedAt
-              ? `Pemakaian volume disk · diperbarui ${new Date(updatedAt).toLocaleTimeString('id-ID', { hour12: false })}`
-              : 'Pemakaian volume disk'}
-          </Text>
-        </VStack>
-        <VStack gap={0} className="storage-list">
+      <VStack gap={3}>
+        <Text as="h2" weight="medium" className="section-title">
+          Storage
+        </Text>
+        <VStack gap={0} className="storage-list" role="list">
           {list.map((volume) => {
             const total = Number(volume.total) || 0;
             const free = Math.min(total, Math.max(0, Number(volume.free) || 0));
-            const usedRaw = Number(volume.used);
-            const used = Number.isFinite(usedRaw)
-              ? Math.min(total, Math.max(0, usedRaw))
-              : total - free;
             const usedPct = storageUsedPct(volume);
             const title = storageVolumeTitle(volume);
             return (
-              <VStack key={volume.name || title} gap={2} className="storage-row">
-                <HStack hAlign="between" vAlign="baseline" gap={3} wrap="wrap">
-                  <Text as="span" weight="medium" className="storage-name">
-                    {title}
-                  </Text>
-                  <HStack gap={3} vAlign="baseline">
-                    <Text as="span" type="supporting" className="storage-detail">
-                      {`${fmtBytes(used)} dari ${fmtBytes(total)} · tersisa ${fmtBytes(free)}`}
-                    </Text>
-                    <Text as="span" weight="medium" className="mono storage-pct">
-                      {`${usedPct}%`}
-                    </Text>
-                  </HStack>
-                </HStack>
+              <HStack
+                key={volume.name || title}
+                gap={4}
+                vAlign="center"
+                className="storage-row"
+                role="listitem"
+              >
+                <Text as="span" weight="medium" className="storage-name" maxLines={1}>
+                  {title}
+                </Text>
                 <ProgressBar
-                  label={`Pemakaian volume ${title}`}
+                  label={`Volume usage ${title}`}
                   isLabelHidden
                   hasValueLabel={false}
                   value={usedPct}
-                  variant={usedPct >= 90 ? 'error' : 'accent'}
+                  variant={usageVariant(usedPct)}
                 />
-              </VStack>
+                <Text as="span" type="supporting" className="storage-detail">
+                  {`${fmtBytes(free)} free`}
+                </Text>
+                <Text
+                  as="span"
+                  weight="medium"
+                  className={`mono storage-pct${usedPct >= 90 ? ' text-error' : ''}`}
+                >
+                  {`${usedPct}%`}
+                </Text>
+              </HStack>
             );
           })}
         </VStack>
@@ -170,39 +185,46 @@ function StorageSummary({ volumes, updatedAt }) {
   );
 }
 
-export const StatsCards = memo(function StatsCards({ summary, storage, updatedAt }) {
-  const { cpuPct, logicalProcessors, memTotal, memFree, total, running, paused, saved, off } =
-    summary;
-  const memUsed = memTotal > 0 ? Math.max(0, memTotal - memFree) : 0;
+function vmSub({ total, running, paused, saved, off }) {
+  if (!total) return 'No VMs yet';
+  const parts = [];
+  if (paused) parts.push(`${paused} paused`);
+  if (saved) parts.push(`${saved} saved`);
+  if (off) parts.push(`${off} off`);
+  const other = total - running - paused - saved - off;
+  if (other > 0) parts.push(`${other} other`);
+  return parts.length ? parts.join(' · ') : 'All running';
+}
 
-  const memSub =
-    memTotal > 0
-      ? `dari ${fmtBytes(memTotal)} · tersisa ${fmtBytes(memFree)}`
-      : 'Menunggu data host';
-  const cpuSub = logicalProcessors
-    ? `${logicalProcessors} prosesor logis · ${clampPct(100 - (cpuPct ?? 0))}% idle`
-    : 'Menunggu data host';
+export const StatsCards = memo(function StatsCards({ summary, storage }) {
+  const { cpuPct, logicalProcessors, memTotal, memFree, total, running } = summary;
+  const memUsed = memTotal > 0 ? Math.max(0, memTotal - memFree) : 0;
+  const memPct = memTotal > 0 ? clampPct((memUsed / memTotal) * 100) : null;
 
   return (
-    <VStack gap={6} className="stats">
-      <HStack className="stat-grid" gap={4} role="group" aria-label="Ringkasan host">
-        <Stat label="Total VM" value={total} sub={`${running} berjalan · ${off} mati`} />
+    <VStack gap={5} className="stats">
+      <HStack className="stat-grid" gap={4} role="group" aria-label="Host summary">
         <Stat
-          label="VM berjalan"
+          label="Running VMs"
           value={running}
-          sub={`${paused} dijeda · ${saved} tersimpan`}
+          unit={`/ ${total}`}
+          sub={vmSub(summary)}
         />
-        <Stat label="Beban CPU host" value={cpuPct == null ? '—' : `${cpuPct}%`} sub={cpuSub} />
         <Stat
-          label="Memori host terpakai"
-          value={memTotal > 0 ? fmtBytes(memUsed) : '—'}
-          sub={memSub}
+          label="Host CPU"
+          value={cpuPct == null ? '-' : `${cpuPct}%`}
+          pct={cpuPct}
+          sub={logicalProcessors ? `${logicalProcessors} logical processors` : 'Waiting for host data'}
+        />
+        <Stat
+          label="Host memory"
+          value={memTotal > 0 ? fmtBytes(memUsed) : '-'}
+          pct={memPct}
+          sub={memTotal > 0 ? `of ${fmtBytes(memTotal)}` : 'Waiting for host data'}
         />
       </HStack>
-      <VStack gap={6}>
-        <HostTrend />
-        <StorageSummary volumes={storage} updatedAt={updatedAt} />
-      </VStack>
+      <HostTrend />
+      <StorageSummary volumes={storage} />
     </VStack>
   );
 });
@@ -210,6 +232,5 @@ export const StatsCards = memo(function StatsCards({ summary, storage, updatedAt
 export default function StatsCardsConnected() {
   const summary = useStoreSelector(selectStatsSummary, shallowEqual);
   const storage = useStoreSelector(selectHostStorage);
-  const updatedAt = useStoreSelector(selectUpdatedAt);
-  return <StatsCards summary={summary} storage={storage} updatedAt={updatedAt} />;
+  return <StatsCards summary={summary} storage={storage} />;
 }

@@ -18,12 +18,14 @@ import {
   CPU_COUNT_MIN,
   DISK_MAX_GB,
   DISK_MIN_GB,
+  IMAGE_ID_MAX_LENGTH,
   ISO_PATH_MAX_LENGTH,
   MEMORY_MAX_MB,
   MEMORY_MIN_MB,
   NOTES_MAX_LENGTH,
   SECURE_BOOT_TEMPLATES,
   STORAGE_PATH_MAX_LENGTH,
+  STORAGE_ROOT_MAX_LENGTH,
   SWITCH_NAME_MAX_LENGTH,
   SWITCH_TYPES,
   VM_NAME_MAX_LENGTH,
@@ -126,13 +128,13 @@ export class UserError extends Error {
 const PERMISSION_RE = /required permission|access is denied|akses ditolak|0x80070005|unauthorized operation|cannot find the file specified.*permission/i;
 
 export function cleanError(err) {
-  let msg = (err && err.message ? err.message : String(err ?? 'Kesalahan tidak diketahui.')).trim();
+  let msg = (err && err.message ? err.message : String(err ?? 'Unknown error.')).trim();
   msg = msg.replace(/\r?\n+/g, ' ').replace(/\s{2,}/g, ' ');
   const isPermission = err?.code === 'PERMISSION' || PERMISSION_RE.test(msg);
-  if (isPermission && !msg.includes('Jalankan server sebagai Administrator')) {
-    msg += ' Jalankan server sebagai Administrator (gunakan start.ps1) agar dapat mengelola Hyper-V.';
+  if (isPermission && !msg.includes('Run the server as Administrator')) {
+    msg += ' Run the server as Administrator (use start.ps1) to manage Hyper-V.';
   }
-  if (!msg) msg = 'Kesalahan tidak diketahui.';
+  if (!msg) msg = 'Unknown error.';
   return msg;
 }
 
@@ -170,64 +172,69 @@ function errorExtra(err) {
 
 function indeterminateMessage(err, message) {
   if (!(err?.indeterminate || err?.code === 'INDETERMINATE')) return message;
-  if (/verifikasi status|periksa status/i.test(message)) return message;
-  return `${message} Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`;
+  if (/verifikasi status|periksa status|check the VM state/i.test(message)) return message;
+  return `${message} The outcome is unknown; check the VM state before trying again.`;
 }
 
 export function validateCreateSpec(input) {
-  if (!input || typeof input !== 'object') throw new UserError('Data VM tidak valid.', 400);
+  if (!input || typeof input !== 'object') throw new UserError('Invalid VM data.', 400);
   const name = String(input.name ?? '').trim();
-  if (!name) throw new UserError('Nama VM wajib diisi.', 400);
+  if (!name) throw new UserError('VM name is required.', 400);
   if (name.length > VM_NAME_MAX_LENGTH) {
-    throw new UserError(`Nama VM maksimal ${VM_NAME_MAX_LENGTH} karakter.`, 400);
+    throw new UserError(`VM name must be at most ${VM_NAME_MAX_LENGTH} characters.`, 400);
   }
-  if (/[\\/:*?"<>|]/.test(name)) throw new UserError('Nama VM mengandung karakter yang tidak diizinkan (\\ / : * ? " < > |).', 400);
-  if (/^\.+$/.test(name)) throw new UserError('Nama VM tidak boleh hanya berisi titik.', 400);
+  if (/[\\/:*?"<>|]/.test(name)) throw new UserError('VM name contains characters that aren\'t allowed (\\ / : * ? " < > |).', 400);
+  if (/^\.+$/.test(name)) throw new UserError('VM name can\'t consist only of dots.', 400);
 
   const generation = Number(input.generation);
-  if (generation !== 1 && generation !== 2) throw new UserError('Generasi VM harus 1 atau 2.', 400);
+  if (generation !== 1 && generation !== 2) throw new UserError('VM generation must be 1 or 2.', 400);
 
   const cpuCount = Number(input.cpuCount);
   if (!Number.isInteger(cpuCount) || cpuCount < CPU_COUNT_MIN || cpuCount > CPU_COUNT_MAX) {
-    throw new UserError(`Jumlah CPU virtual harus berupa angka bulat antara ${CPU_COUNT_MIN} dan ${CPU_COUNT_MAX}.`, 400);
+    throw new UserError(`Virtual CPU count must be a whole number between ${CPU_COUNT_MIN} and ${CPU_COUNT_MAX}.`, 400);
   }
 
   const memoryMB = Number(input.memoryMB);
   if (!Number.isFinite(memoryMB) || memoryMB < MEMORY_MIN_MB || memoryMB > MEMORY_MAX_MB) {
-    throw new UserError(`Memori startup tidak valid (minimal ${MEMORY_MIN_MB} MB, maksimal ${MEMORY_MAX_MB} MB).`, 400);
+    throw new UserError(`Startup memory must be between ${MEMORY_MIN_MB} and ${MEMORY_MAX_MB} MB.`, 400);
   }
-  if (!Number.isInteger(memoryMB)) throw new UserError('Memori startup harus berupa angka bulat (MB).', 400);
+  if (!Number.isInteger(memoryMB)) throw new UserError('Startup memory must be a whole number (MB).', 400);
 
   const diskGB = Number(input.diskGB);
   if (!Number.isInteger(diskGB) || diskGB < DISK_MIN_GB || diskGB > DISK_MAX_GB) {
-    throw new UserError(`Ukuran disk harus berupa angka bulat antara ${DISK_MIN_GB} dan ${DISK_MAX_GB} GB.`, 400);
+    throw new UserError(`Disk size must be a whole number between ${DISK_MIN_GB} and ${DISK_MAX_GB} GB.`, 400);
   }
 
-  const dynamicMemory = Boolean(input.dynamicMemory);
+  const dynamicMemory = optionalBooleanField(input, 'dynamicMemory', 'Dynamic memory');
   let memoryMinMB = memoryMB;
   let memoryMaxMB = memoryMB;
   if (dynamicMemory) {
     memoryMinMB = Number(input.memoryMinMB);
     memoryMaxMB = Number(input.memoryMaxMB);
     if (!Number.isInteger(memoryMinMB) || !Number.isInteger(memoryMaxMB)) {
-      throw new UserError('Memori minimum dan maksimum harus berupa angka bulat (MB).', 400);
+      throw new UserError('Minimum and maximum memory must be whole numbers (MB).', 400);
     }
-    if (memoryMinMB < MEMORY_MIN_MB) throw new UserError(`Memori minimum dinamis minimal ${MEMORY_MIN_MB} MB.`, 400);
+    if (memoryMinMB < MEMORY_MIN_MB) throw new UserError(`Dynamic minimum memory must be at least ${MEMORY_MIN_MB} MB.`, 400);
     if (memoryMaxMB > MEMORY_MAX_MB) {
-      throw new UserError(`Memori maksimum dinamis maksimal ${MEMORY_MAX_MB} MB.`, 400);
+      throw new UserError(`Dynamic maximum memory must be at most ${MEMORY_MAX_MB} MB.`, 400);
     }
-    if (memoryMaxMB < memoryMinMB) throw new UserError('Memori maksimum harus lebih besar atau sama dengan memori minimum.', 400);
+    if (memoryMaxMB < memoryMinMB) throw new UserError('Maximum memory must be greater than or equal to minimum memory.', 400);
     if (memoryMB < memoryMinMB || memoryMB > memoryMaxMB) {
-      throw new UserError('Memori startup harus berada di antara memori minimum dan maksimum.', 400);
+      throw new UserError('Startup memory must be between minimum and maximum memory.', 400);
     }
   }
 
   const storagePath = String(input.storagePath ?? '').trim();
-  if (storagePath.length > STORAGE_PATH_MAX_LENGTH) throw new UserError('Lokasi penyimpanan terlalu panjang.', 400);
+  if (storagePath.length > STORAGE_PATH_MAX_LENGTH) throw new UserError('Storage path is too long.', 400);
+  const imageId = String(input.imageId ?? '').trim();
+  if (imageId.length > IMAGE_ID_MAX_LENGTH) {
+    throw new UserError(`Image ID must be at most ${IMAGE_ID_MAX_LENGTH} characters.`, 400);
+  }
+  if (hasControlCharacter(imageId)) throw new UserError('Image ID contains characters that aren\'t allowed.', 400);
   const switchName = String(input.switchName ?? '').trim();
-  if (switchName.length > SWITCH_NAME_MAX_LENGTH) throw new UserError('Nama switch terlalu panjang.', 400);
+  if (switchName.length > SWITCH_NAME_MAX_LENGTH) throw new UserError('Switch name is too long.', 400);
   const isoPath = String(input.isoPath ?? '').trim();
-  if (isoPath.length > ISO_PATH_MAX_LENGTH) throw new UserError('Lokasi ISO terlalu panjang.', 400);
+  if (isoPath.length > ISO_PATH_MAX_LENGTH) throw new UserError('ISO path is too long.', 400);
 
   let secureBoot;
   let secureBootTemplate = '';
@@ -237,12 +244,12 @@ export function validateCreateSpec(input) {
     input.secureBootTemplate !== null &&
     String(input.secureBootTemplate).trim() !== '';
   if (generation === 1 && (hasSecureBootInput || hasSecureBootTemplateInput)) {
-    throw new UserError('Pengaturan Secure Boot hanya berlaku untuk VM Generasi 2.', 400);
+    throw new UserError('Secure Boot settings apply only to Generation 2 VMs.', 400);
   }
   if (generation === 2) {
     if (hasSecureBootInput) {
       if (typeof input.secureBoot !== 'boolean') {
-        throw new UserError('Nilai Secure Boot harus berupa boolean.', 400);
+        throw new UserError('Secure Boot must be a boolean.', 400);
       }
       secureBoot = input.secureBoot;
     }
@@ -250,7 +257,7 @@ export function validateCreateSpec(input) {
       const template = String(input.secureBootTemplate).trim();
       if (!SECURE_BOOT_TEMPLATES.includes(template)) {
         throw new UserError(
-          `Template Secure Boot harus salah satu dari: ${SECURE_BOOT_TEMPLATES.join(', ')}.`,
+          `Secure Boot template must be one of: ${SECURE_BOOT_TEMPLATES.join(', ')}.`,
           400,
         );
       }
@@ -270,152 +277,186 @@ export function validateCreateSpec(input) {
     storagePath,
     switchName,
     isoPath,
-    startAfterCreate: Boolean(input.startAfterCreate),
+    startAfterCreate: optionalBooleanField(input, 'startAfterCreate', 'Start after creation'),
   };
+  if (imageId) spec.imageId = imageId;
   if (secureBoot !== undefined) spec.secureBoot = secureBoot;
   if (secureBootTemplate) spec.secureBootTemplate = secureBootTemplate;
   return spec;
 }
 
+export function validateStorageRootInput(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('Invalid storage settings.', 400);
+  }
+  if (typeof input.rootPath !== 'string') {
+    throw new UserError('Storage root must be text.', 400);
+  }
+  const rootPath = input.rootPath.trim();
+  if (!rootPath) throw new UserError('Storage root is required.', 400);
+  if (rootPath.length > STORAGE_ROOT_MAX_LENGTH) {
+    throw new UserError(
+      `Storage root must be at most ${STORAGE_ROOT_MAX_LENGTH} characters.`,
+      400,
+    );
+  }
+  if (hasControlCharacter(rootPath)) {
+    throw new UserError('Storage root contains characters that aren\'t allowed.', 400);
+  }
+  return rootPath;
+}
+
+function hasControlCharacter(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) < 32) return true;
+  }
+  return false;
+}
+
 function requireBooleanField(value, label) {
-  if (typeof value !== 'boolean') throw new UserError(`${label} harus berupa boolean.`, 400);
+  if (typeof value !== 'boolean') throw new UserError(`${label} must be a boolean.`, 400);
   return value;
 }
 
+function optionalBooleanField(input, key, label) {
+  if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) return false;
+  return requireBooleanField(input[key], label);
+}
+
 function requireStringField(value, label) {
-  if (typeof value !== 'string') throw new UserError(`${label} harus berupa teks.`, 400);
+  if (typeof value !== 'string') throw new UserError(`${label} must be text.`, 400);
   return value;
 }
 
 function requireIntegerInRange(value, min, max, label) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
-    throw new UserError(`${label} harus berupa angka bulat antara ${min} dan ${max}.`, 400);
+    throw new UserError(`${label} must be a whole number between ${min} and ${max}.`, 400);
   }
   return value;
 }
 
 export function validateVmConfig(input, { generation = 2 } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new UserError('Data konfigurasi VM tidak valid.', 400);
+    throw new UserError('Invalid VM configuration data.', 400);
   }
   const keys = Object.keys(input).filter((key) => input[key] !== undefined);
-  if (keys.length === 0) throw new UserError('Tidak ada perubahan yang diminta.', 400);
+  if (keys.length === 0) throw new UserError('No changes were requested.', 400);
   const unknown = keys.filter((key) => !CONFIG_FIELDS.includes(key));
   if (unknown.length > 0) {
-    throw new UserError(`Field konfigurasi tidak dikenal: ${unknown.join(', ')}.`, 400);
+    throw new UserError(`Unknown configuration field: ${unknown.join(', ')}.`, 400);
   }
   const firmwareKeys = keys.filter((key) => FIRMWARE_CONFIG_FIELDS.includes(key));
   if (firmwareKeys.length > 0 && Number(generation) !== 2) {
-    throw new UserError('Pengaturan firmware/boot hanya berlaku untuk VM Generasi 2.', 400);
+    throw new UserError('Firmware and boot settings apply only to Generation 2 VMs.', 400);
   }
   const has = (key) => Object.prototype.hasOwnProperty.call(input, key) && input[key] !== undefined;
   const out = {};
 
   if (has('cpuCount')) {
-    out.cpuCount = requireIntegerInRange(input.cpuCount, CPU_COUNT_MIN, CPU_COUNT_MAX, 'Jumlah CPU virtual');
+    out.cpuCount = requireIntegerInRange(input.cpuCount, CPU_COUNT_MIN, CPU_COUNT_MAX, 'Virtual CPU count');
   }
   if (has('memoryMB')) {
-    out.memoryMB = requireIntegerInRange(input.memoryMB, MEMORY_MIN_MB, MEMORY_MAX_MB, 'Memori startup');
+    out.memoryMB = requireIntegerInRange(input.memoryMB, MEMORY_MIN_MB, MEMORY_MAX_MB, 'Startup memory');
   }
   if (has('dynamicMemory')) {
-    out.dynamicMemory = requireBooleanField(input.dynamicMemory, 'Memori dinamis');
+    out.dynamicMemory = requireBooleanField(input.dynamicMemory, 'Dynamic memory');
   }
   if (has('memoryMinMB')) {
-    out.memoryMinMB = requireIntegerInRange(input.memoryMinMB, MEMORY_MIN_MB, MEMORY_MAX_MB, 'Memori minimum');
+    out.memoryMinMB = requireIntegerInRange(input.memoryMinMB, MEMORY_MIN_MB, MEMORY_MAX_MB, 'Minimum memory');
   }
   if (has('memoryMaxMB')) {
-    out.memoryMaxMB = requireIntegerInRange(input.memoryMaxMB, MEMORY_MIN_MB, MEMORY_MAX_MB, 'Memori maksimum');
+    out.memoryMaxMB = requireIntegerInRange(input.memoryMaxMB, MEMORY_MIN_MB, MEMORY_MAX_MB, 'Maximum memory');
   }
   const minMB = has('memoryMinMB') ? out.memoryMinMB : null;
   const maxMB = has('memoryMaxMB') ? out.memoryMaxMB : null;
   const startupMB = has('memoryMB') ? out.memoryMB : null;
   if (minMB != null && maxMB != null && maxMB < minMB) {
-    throw new UserError('Memori maksimum harus lebih besar atau sama dengan memori minimum.', 400);
+    throw new UserError('Maximum memory must be greater than or equal to minimum memory.', 400);
   }
   if (startupMB != null && minMB != null && startupMB < minMB) {
-    throw new UserError('Memori startup harus lebih besar atau sama dengan memori minimum.', 400);
+    throw new UserError('Startup memory must be greater than or equal to minimum memory.', 400);
   }
   if (startupMB != null && maxMB != null && startupMB > maxMB) {
-    throw new UserError('Memori startup harus lebih kecil atau sama dengan memori maksimum.', 400);
+    throw new UserError('Startup memory must be less than or equal to maximum memory.', 400);
   }
   if (has('notes')) {
-    const notes = requireStringField(input.notes, 'Catatan').trim();
+    const notes = requireStringField(input.notes, 'Notes').trim();
     if (notes.length > NOTES_MAX_LENGTH) {
-      throw new UserError(`Catatan maksimal ${NOTES_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`Notes must be at most ${NOTES_MAX_LENGTH} characters.`, 400);
     }
     out.notes = notes;
   }
   if (has('automaticStartAction')) {
-    const value = requireStringField(input.automaticStartAction, 'Aksi start otomatis').trim();
+    const value = requireStringField(input.automaticStartAction, 'Automatic start action').trim();
     if (!AUTOMATIC_START_ACTIONS.includes(value)) {
-      throw new UserError(`Aksi start otomatis harus salah satu dari: ${AUTOMATIC_START_ACTIONS.join(', ')}.`, 400);
+      throw new UserError(`Automatic start action must be one of: ${AUTOMATIC_START_ACTIONS.join(', ')}.`, 400);
     }
     out.automaticStartAction = value;
   }
   if (has('automaticStopAction')) {
-    const value = requireStringField(input.automaticStopAction, 'Aksi stop otomatis').trim();
+    const value = requireStringField(input.automaticStopAction, 'Automatic stop action').trim();
     if (!AUTOMATIC_STOP_ACTIONS.includes(value)) {
-      throw new UserError(`Aksi stop otomatis harus salah satu dari: ${AUTOMATIC_STOP_ACTIONS.join(', ')}.`, 400);
+      throw new UserError(`Automatic stop action must be one of: ${AUTOMATIC_STOP_ACTIONS.join(', ')}.`, 400);
     }
     out.automaticStopAction = value;
   }
   if (has('automaticCheckpointsEnabled')) {
     out.automaticCheckpointsEnabled = requireBooleanField(
       input.automaticCheckpointsEnabled,
-      'Checkpoint otomatis',
+      'Automatic checkpoints',
     );
   }
   if (has('checkpointType')) {
-    const value = requireStringField(input.checkpointType, 'Jenis checkpoint').trim();
+    const value = requireStringField(input.checkpointType, 'Checkpoint type').trim();
     if (!CHECKPOINT_TYPES.includes(value)) {
-      throw new UserError(`Jenis checkpoint harus salah satu dari: ${CHECKPOINT_TYPES.join(', ')}.`, 400);
+      throw new UserError(`Checkpoint type must be one of: ${CHECKPOINT_TYPES.join(', ')}.`, 400);
     }
     out.checkpointType = value;
   }
   if (has('adapterName')) {
-    const adapterName = requireStringField(input.adapterName, 'Nama adapter').trim();
+    const adapterName = requireStringField(input.adapterName, 'Adapter name').trim();
     if (adapterName.length > ADAPTER_NAME_MAX_LENGTH) {
-      throw new UserError(`Nama adapter maksimal ${ADAPTER_NAME_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`Adapter name must be at most ${ADAPTER_NAME_MAX_LENGTH} characters.`, 400);
     }
     out.adapterName = adapterName;
   }
   if (has('switchName')) {
-    const switchName = requireStringField(input.switchName, 'Nama switch').trim();
+    const switchName = requireStringField(input.switchName, 'Switch name').trim();
     if (switchName.length > SWITCH_NAME_MAX_LENGTH) {
-      throw new UserError(`Nama switch maksimal ${SWITCH_NAME_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`Switch name must be at most ${SWITCH_NAME_MAX_LENGTH} characters.`, 400);
     }
     out.switchName = switchName;
   }
   if (out.adapterName && !has('switchName')) {
-    throw new UserError('switchName wajib diisi saat memilih adapterName.', 400);
+    throw new UserError('switchName is required when adapterName is set.', 400);
   }
   if (has('isoPath')) {
-    const isoPath = requireStringField(input.isoPath, 'Lokasi ISO').trim();
+    const isoPath = requireStringField(input.isoPath, 'ISO path').trim();
     if (isoPath.length > ISO_PATH_MAX_LENGTH) {
-      throw new UserError(`Lokasi ISO maksimal ${ISO_PATH_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`ISO path must be at most ${ISO_PATH_MAX_LENGTH} characters.`, 400);
     }
     out.isoPath = isoPath;
   }
   if (has('renameTo')) {
-    const renameTo = requireStringField(input.renameTo, 'Nama VM baru').trim();
-    if (!renameTo) throw new UserError('Nama VM baru wajib diisi.', 400);
+    const renameTo = requireStringField(input.renameTo, 'New VM name').trim();
+    if (!renameTo) throw new UserError('New VM name is required.', 400);
     if (renameTo.length > VM_NAME_MAX_LENGTH) {
-      throw new UserError(`Nama VM maksimal ${VM_NAME_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`VM name must be at most ${VM_NAME_MAX_LENGTH} characters.`, 400);
     }
     if (/[\\/:*?"<>|]/.test(renameTo)) {
-      throw new UserError('Nama VM mengandung karakter yang tidak diizinkan (\\ / : * ? " < > |).', 400);
+      throw new UserError('VM name contains characters that aren\'t allowed (\\ / : * ? " < > |).', 400);
     }
-    if (/^\.+$/.test(renameTo)) throw new UserError('Nama VM tidak boleh hanya berisi titik.', 400);
+    if (/^\.+$/.test(renameTo)) throw new UserError('VM name can\'t consist only of dots.', 400);
     out.renameTo = renameTo;
   }
   if (has('secureBoot')) {
     out.secureBoot = requireBooleanField(input.secureBoot, 'Secure Boot');
   }
   if (has('secureBootTemplate')) {
-    const template = requireStringField(input.secureBootTemplate, 'Template Secure Boot').trim();
+    const template = requireStringField(input.secureBootTemplate, 'Secure Boot template').trim();
     if (!SECURE_BOOT_TEMPLATES.includes(template)) {
       throw new UserError(
-        `Template Secure Boot harus salah satu dari: ${SECURE_BOOT_TEMPLATES.join(', ')}.`,
+        `Secure Boot template must be one of: ${SECURE_BOOT_TEMPLATES.join(', ')}.`,
         400,
       );
     }
@@ -423,18 +464,18 @@ export function validateVmConfig(input, { generation = 2 } = {}) {
   }
   if (has('bootOrder')) {
     if (!Array.isArray(input.bootOrder)) {
-      throw new UserError('Urutan boot harus berupa array perangkat boot.', 400);
+      throw new UserError('Boot order must be an array of boot devices.', 400);
     }
     if (input.bootOrder.length < 1 || input.bootOrder.length > BOOT_ORDER_MAX_ITEMS) {
-      throw new UserError(`Urutan boot harus berisi 1 sampai ${BOOT_ORDER_MAX_ITEMS} perangkat.`, 400);
+      throw new UserError(`Boot order must contain 1 to ${BOOT_ORDER_MAX_ITEMS} devices.`, 400);
     }
     const normalized = [];
     for (const item of input.bootOrder) {
       if (typeof item !== 'string' || !BOOT_DEVICES.includes(item)) {
-        throw new UserError(`Perangkat boot harus salah satu dari: ${BOOT_DEVICES.join(', ')}.`, 400);
+        throw new UserError(`Boot device must be one of: ${BOOT_DEVICES.join(', ')}.`, 400);
       }
       if (normalized.includes(item)) {
-        throw new UserError('Perangkat boot tidak boleh duplikat.', 400);
+        throw new UserError('Boot devices can\'t be repeated.', 400);
       }
       normalized.push(item);
     }
@@ -443,67 +484,67 @@ export function validateVmConfig(input, { generation = 2 } = {}) {
   return out;
 }
 
-function requireSwitchName(value, label = 'Nama switch') {
+function requireSwitchName(value, label = 'Switch name') {
   const name = requireStringField(value, label).trim();
-  if (!name) throw new UserError(`${label} wajib diisi.`, 400);
+  if (!name) throw new UserError(`${label} is required.`, 400);
   if (name.length > SWITCH_NAME_MAX_LENGTH) {
-    throw new UserError(`${label} maksimal ${SWITCH_NAME_MAX_LENGTH} karakter.`, 400);
+    throw new UserError(`${label} must be at most ${SWITCH_NAME_MAX_LENGTH} characters.`, 400);
   }
   if (/[\\/:*?"<>|]/.test(name)) {
-    throw new UserError(`${label} mengandung karakter yang tidak diizinkan (\\ / : * ? " < > |).`, 400);
+    throw new UserError(`${label} contains characters that aren't allowed (\\ / : * ? " < > |).`, 400);
   }
-  if (/^\.+$/.test(name)) throw new UserError(`${label} tidak boleh hanya berisi titik.`, 400);
-  if (/^\s|\s$/.test(name)) throw new UserError(`${label} tidak boleh diawali atau diakhiri spasi.`, 400);
+  if (/^\.+$/.test(name)) throw new UserError(`${label} can't consist only of dots.`, 400);
+  if (/^\s|\s$/.test(name)) throw new UserError(`${label} can't start or end with a space.`, 400);
   return name;
 }
 
 function requireNonNegativeInt(value, label) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 64) {
-    throw new UserError(`${label} tidak valid.`, 400);
+    throw new UserError(`${label} is invalid.`, 400);
   }
   return value;
 }
 
 export function validateDiskResize(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new UserError('Data resize disk tidak valid.', 400);
+    throw new UserError('Invalid disk resize data.', 400);
   }
-  const controllerType = requireStringField(input.controllerType, 'Tipe controller').trim().toUpperCase();
+  const controllerType = requireStringField(input.controllerType, 'Controller type').trim().toUpperCase();
   if (controllerType !== 'IDE' && controllerType !== 'SCSI') {
-    throw new UserError('Tipe controller disk harus IDE atau SCSI.', 400);
+    throw new UserError('Disk controller type must be IDE or SCSI.', 400);
   }
-  const controllerNumber = requireNonNegativeInt(input.controllerNumber, 'Nomor controller');
-  const controllerLocation = requireNonNegativeInt(input.controllerLocation, 'Lokasi controller');
-  const sizeGB = requireIntegerInRange(input.sizeGB, DISK_MIN_GB, DISK_MAX_GB, 'Ukuran disk');
+  const controllerNumber = requireNonNegativeInt(input.controllerNumber, 'Controller number');
+  const controllerLocation = requireNonNegativeInt(input.controllerLocation, 'Controller location');
+  const sizeGB = requireIntegerInRange(input.sizeGB, DISK_MIN_GB, DISK_MAX_GB, 'Disk size');
   return { controllerType, controllerNumber, controllerLocation, sizeGB };
 }
 
 export function validateSwitchSpec(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new UserError('Data virtual switch tidak valid.', 400);
+    throw new UserError('Invalid virtual switch data.', 400);
   }
   const name = requireSwitchName(input.name);
-  const switchType = requireStringField(input.switchType, 'Tipe switch').trim();
+  const switchType = requireStringField(input.switchType, 'Switch type').trim();
   if (!SWITCH_TYPES.includes(switchType)) {
-    throw new UserError(`Tipe switch harus salah satu dari: ${SWITCH_TYPES.join(', ')}.`, 400);
+    throw new UserError(`Switch type must be one of: ${SWITCH_TYPES.join(', ')}.`, 400);
   }
-  const netAdapterName = requireStringField(input.netAdapterName ?? '', 'Nama network adapter').trim();
+  const netAdapterName = requireStringField(input.netAdapterName ?? '', 'Network adapter name').trim();
   if (netAdapterName.length > SWITCH_NAME_MAX_LENGTH) {
-    throw new UserError(`Nama network adapter maksimal ${SWITCH_NAME_MAX_LENGTH} karakter.`, 400);
+    throw new UserError(`Network adapter name must be at most ${SWITCH_NAME_MAX_LENGTH} characters.`, 400);
   }
   let allowManagementOS;
   if (input.allowManagementOS !== undefined && input.allowManagementOS !== null) {
     allowManagementOS = requireBooleanField(input.allowManagementOS, 'AllowManagementOS');
   }
-  const notes = requireStringField(input.notes ?? '', 'Catatan').trim();
+  const notes = requireStringField(input.notes ?? '', 'Notes').trim();
   if (notes.length > NOTES_MAX_LENGTH) {
-    throw new UserError(`Catatan switch maksimal ${NOTES_MAX_LENGTH} karakter.`, 400);
+    throw new UserError(`Switch notes must be at most ${NOTES_MAX_LENGTH} characters.`, 400);
   }
   if (switchType === 'External' && !netAdapterName) {
-    throw new UserError('Switch External memerlukan nama network adapter fisik host.', 400);
+    throw new UserError('An External switch needs the name of a physical network adapter on the host.', 400);
   }
   if (switchType !== 'External' && netAdapterName) {
-    throw new UserError('Network adapter hanya dipakai untuk switch bertipe External.', 400);
+    throw new UserError('A network adapter is used only by External switches.', 400);
   }
   const spec = { name, switchType };
   if (switchType === 'External') {
@@ -516,32 +557,32 @@ export function validateSwitchSpec(input) {
 
 export function validateSwitchPatch(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new UserError('Data konfigurasi switch tidak valid.', 400);
+    throw new UserError('Invalid switch configuration data.', 400);
   }
   const keys = Object.keys(input).filter((key) => input[key] !== undefined);
-  if (keys.length === 0) throw new UserError('Tidak ada perubahan yang diminta.', 400);
+  if (keys.length === 0) throw new UserError('No changes were requested.', 400);
   const allowed = ['renameTo', 'allowManagementOS', 'netAdapterName', 'notes'];
   const unknown = keys.filter((key) => !allowed.includes(key));
   if (unknown.length > 0) {
-    throw new UserError(`Field konfigurasi switch tidak dikenal: ${unknown.join(', ')}.`, 400);
+    throw new UserError(`Unknown switch configuration field: ${unknown.join(', ')}.`, 400);
   }
   const out = {};
-  if (input.renameTo !== undefined) out.renameTo = requireSwitchName(input.renameTo, 'Nama switch baru');
+  if (input.renameTo !== undefined) out.renameTo = requireSwitchName(input.renameTo, 'New switch name');
   if (input.allowManagementOS !== undefined) {
     out.allowManagementOS = requireBooleanField(input.allowManagementOS, 'AllowManagementOS');
   }
   if (input.netAdapterName !== undefined) {
-    const adapter = requireStringField(input.netAdapterName, 'Nama network adapter').trim();
-    if (!adapter) throw new UserError('Nama network adapter wajib diisi.', 400);
+    const adapter = requireStringField(input.netAdapterName, 'Network adapter name').trim();
+    if (!adapter) throw new UserError('Network adapter name is required.', 400);
     if (adapter.length > SWITCH_NAME_MAX_LENGTH) {
-      throw new UserError(`Nama network adapter maksimal ${SWITCH_NAME_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`Network adapter name must be at most ${SWITCH_NAME_MAX_LENGTH} characters.`, 400);
     }
     out.netAdapterName = adapter;
   }
   if (input.notes !== undefined) {
-    const notes = requireStringField(input.notes, 'Catatan').trim();
+    const notes = requireStringField(input.notes, 'Notes').trim();
     if (notes.length > NOTES_MAX_LENGTH) {
-      throw new UserError(`Catatan switch maksimal ${NOTES_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`Switch notes must be at most ${NOTES_MAX_LENGTH} characters.`, 400);
     }
     out.notes = notes;
   }
@@ -551,9 +592,9 @@ export function validateSwitchPatch(input) {
 export function summarizeConfigChanges(patch) {
   const parts = [];
   for (const [key, value] of Object.entries(patch)) {
-    if (key === 'notes') parts.push('notes=diubah');
-    else if (key === 'renameTo') parts.push(`nama=${value}`);
-    else if (key === 'isoPath') parts.push(value ? `isoPath=${value}` : 'isoPath=dilepas');
+    if (key === 'notes') parts.push('notes=changed');
+    else if (key === 'renameTo') parts.push(`name=${value}`);
+    else if (key === 'isoPath') parts.push(value ? `isoPath=${value}` : 'isoPath=ejected');
     else if (Array.isArray(value)) parts.push(`${key}=${value.join(',')}`);
     else parts.push(`${key}=${value}`);
   }
@@ -575,6 +616,7 @@ export class Manager extends EventEmitter {
     this.agentError = null;
     this.locks = new Map();
     this.switchBusy = false;
+    this.storageBusy = false;
     this.pendingNames = new Set();
     this.lastFingerprint = '';
     this.pollTimer = null;
@@ -702,7 +744,7 @@ export class Manager extends EventEmitter {
   _findVm(vmName) {
     const key = String(vmName ?? '').toLowerCase();
     const vm = this.vms.find((v) => v.name.toLowerCase() === key);
-    if (!vm) throw new UserError(`VM '${vmName}' tidak ditemukan.`, 404);
+    if (!vm) throw new UserError(`VM '${vmName}' not found.`, 404);
     return vm;
   }
 
@@ -716,7 +758,7 @@ export class Manager extends EventEmitter {
     const existing = this.locks.get(key);
     if (existing) {
       throw new UserError(
-        `VM '${vmName}' sedang diproses oleh ${existing.username} (${existing.actionLabel}). Tunggu hingga selesai.`,
+        `Another operation is running on VM '${vmName}': ${existing.actionLabel} by ${existing.username}.`,
         409,
         { lock: existing },
       );
@@ -774,7 +816,7 @@ export class Manager extends EventEmitter {
         target: canonical,
         detail: auditDetail || result?.checkpointName || null,
         result: 'ok',
-        message: result?.message || 'Berhasil.',
+        message: result?.message || 'Done.',
         ip,
       });
     }
@@ -792,18 +834,18 @@ export class Manager extends EventEmitter {
         errorExtra(failure),
       );
     }
-    const response = { ok: true, message: result?.message || 'Berhasil.' };
+    const response = { ok: true, message: result?.message || 'Done.' };
     if (result?.vmName) response.vmName = result.vmName;
     return response;
   }
 
   async performAction(vmName, action, user, ip) {
-    if (!ACTIONS.includes(action)) throw new UserError(`Aksi '${action}' tidak dikenal.`, 400);
+    if (!ACTIONS.includes(action)) throw new UserError(`Unknown action '${action}'.`, 400);
     const vm = this._findVm(vmName);
     const allowed = ALLOWED_STATES[action] || [];
     if (!allowed.includes(vm.state)) {
       throw new UserError(
-        `Aksi '${ACTION_LABELS[action] || action}' tidak dapat dilakukan saat VM '${vm.name}' berstatus ${vm.state}.`,
+        `Can't run ${ACTION_LABELS[action] || action} while VM '${vm.name}' is ${vm.state}.`,
         409,
       );
     }
@@ -825,12 +867,12 @@ export class Manager extends EventEmitter {
     const vm = this._findVm(vmName);
     const cpName = typeof name === 'string' ? name.trim() : '';
     if (cpName.length > CHECKPOINT_NAME_MAX_LENGTH) {
-      throw new UserError(`Nama checkpoint maksimal ${CHECKPOINT_NAME_MAX_LENGTH} karakter.`, 400);
+      throw new UserError(`Checkpoint name must be at most ${CHECKPOINT_NAME_MAX_LENGTH} characters.`, 400);
     }
     return this._executeLocked({
       vmName: vm.name,
       lockAction: 'checkpoint-create',
-      lockLabel: 'Buat Checkpoint',
+      lockLabel: 'Create Checkpoint',
       user,
       ip,
       auditAction: 'checkpoint.create',
@@ -842,11 +884,11 @@ export class Manager extends EventEmitter {
   async applyCheckpoint(vmName, checkpointId, user, ip) {
     const vm = this._findVm(vmName);
     const id = String(checkpointId || '').trim();
-    if (!id || id.length > CHECKPOINT_ID_MAX_LENGTH) throw new UserError('ID checkpoint tidak valid.', 400);
+    if (!id || id.length > CHECKPOINT_ID_MAX_LENGTH) throw new UserError('Invalid checkpoint ID.', 400);
     return this._executeLocked({
       vmName: vm.name,
       lockAction: 'checkpoint-apply',
-      lockLabel: 'Terapkan Checkpoint',
+      lockLabel: 'Apply Checkpoint',
       user,
       ip,
       auditAction: 'checkpoint.apply',
@@ -857,11 +899,11 @@ export class Manager extends EventEmitter {
   async deleteCheckpoint(vmName, checkpointId, user, ip) {
     const vm = this._findVm(vmName);
     const id = String(checkpointId || '').trim();
-    if (!id || id.length > CHECKPOINT_ID_MAX_LENGTH) throw new UserError('ID checkpoint tidak valid.', 400);
+    if (!id || id.length > CHECKPOINT_ID_MAX_LENGTH) throw new UserError('Invalid checkpoint ID.', 400);
     return this._executeLocked({
       vmName: vm.name,
       lockAction: 'checkpoint-delete',
-      lockLabel: 'Hapus Checkpoint',
+      lockLabel: 'Delete Checkpoint',
       user,
       ip,
       auditAction: 'checkpoint.delete',
@@ -873,12 +915,12 @@ export class Manager extends EventEmitter {
     const vm = this._findVm(vmName);
     const patch = validateVmConfig(input, { generation: vm.generation });
     if (patch.renameTo && patch.renameTo.toLowerCase() === vm.name.toLowerCase()) {
-      throw new UserError('Nama VM baru harus berbeda dari nama saat ini.', 400);
+      throw new UserError('New VM name must be different from the current name.', 400);
     }
     const hostLp = Number(this.host?.logicalProcessors) || 0;
     if (patch.cpuCount && hostLp > 0 && patch.cpuCount > hostLp) {
       throw new UserError(
-        `Jumlah CPU virtual (${patch.cpuCount}) melebihi jumlah prosesor logis host (${hostLp}).`,
+        `Virtual CPU count (${patch.cpuCount}) exceeds the host's logical processors (${hostLp}).`,
         400,
       );
     }
@@ -886,7 +928,7 @@ export class Manager extends EventEmitter {
       const allowed = ALLOWED_CONFIG_STATES[field] || [];
       if (!allowed.includes(vm.state)) {
         throw new UserError(
-          `Perubahan '${field}' pada VM '${vm.name}' hanya dapat dilakukan saat VM Off (status: ${vm.state}).`,
+          `Turn off VM '${vm.name}' to change '${field}' (state: ${vm.state}).`,
           409,
         );
       }
@@ -894,7 +936,7 @@ export class Manager extends EventEmitter {
     return this._executeLocked({
       vmName,
       lockAction: 'config',
-      lockLabel: 'Ubah Konfigurasi',
+      lockLabel: 'Edit Settings',
       user,
       ip,
       auditAction: 'vm.config',
@@ -907,11 +949,11 @@ export class Manager extends EventEmitter {
     const spec = validateCreateSpec(input);
     const key = spec.name.toLowerCase();
     if (this.pendingNames.has(key)) {
-      throw new UserError(`VM dengan nama '${spec.name}' sedang dalam proses pembuatan.`, 409);
+      throw new UserError(`VM '${spec.name}' is already being created.`, 409);
     }
     const hostLp = Number(this.host?.logicalProcessors) || 0;
     if (hostLp > 0 && spec.cpuCount > hostLp) {
-      throw new UserError(`Jumlah CPU virtual (${spec.cpuCount}) melebihi jumlah prosesor logis host (${hostLp}).`, 400);
+      throw new UserError(`Virtual CPU count (${spec.cpuCount}) exceeds the host's logical processors (${hostLp}).`, 400);
     }
     this.pendingNames.add(key);
     try {
@@ -940,30 +982,31 @@ export class Manager extends EventEmitter {
         action: 'vm.create',
         target: spec.name,
         result: 'ok',
-        message: result?.message || `VM '${spec.name}' dibuat.`,
+        message: result?.message || `VM '${spec.name}' was created.`,
         ip,
       });
       await this.refresh().catch(() => {});
       this.emit('vmChanged', spec.name);
-      return { ok: true, message: result?.message || `VM '${spec.name}' dibuat.`, vmName: spec.name };
+      return { ok: true, message: result?.message || `VM '${spec.name}' was created.`, vmName: spec.name };
     } finally {
       this.pendingNames.delete(key);
     }
   }
 
   async deleteVm(vmName, deleteVhds, user, ip) {
+    const deleteVhdsFlag = deleteVhds === undefined ? false : requireBooleanField(deleteVhds, 'Delete disk files');
     const vm = this._findVm(vmName);
     if (vm.state !== 'Off') {
-      throw new UserError(`VM '${vm.name}' harus dalam keadaan Off sebelum dihapus (status: ${vm.state}).`, 409);
+      throw new UserError(`Turn off VM '${vm.name}' before deleting it (state: ${vm.state}).`, 409);
     }
     return this._executeLocked({
       vmName: vm.name,
       lockAction: 'delete',
-      lockLabel: 'Hapus VM',
+      lockLabel: 'Delete VM',
       user,
       ip,
       auditAction: 'vm.delete',
-      run: (canonical) => this.service.deleteVm(canonical, Boolean(deleteVhds)),
+      run: (canonical) => this.service.deleteVm(canonical, deleteVhdsFlag),
     });
   }
 
@@ -972,7 +1015,7 @@ export class Manager extends EventEmitter {
     const disk = validateDiskResize(input);
     if (vm.state !== 'Off') {
       throw new UserError(
-        `Disk VM '${vm.name}' hanya dapat di-resize saat VM Off (status: ${vm.state}).`,
+        `Turn off VM '${vm.name}' to resize its disk (state: ${vm.state}).`,
         409,
       );
     }
@@ -990,7 +1033,7 @@ export class Manager extends EventEmitter {
 
   async _executeSwitchOp({ action, target, detail = null, user, ip, run }) {
     if (this.switchBusy) {
-      throw new UserError('Operasi virtual switch lain sedang berjalan. Tunggu hingga selesai.', 409);
+      throw new UserError('Another virtual switch operation is running. Wait for it to finish.', 409);
     }
     this.switchBusy = true;
     let result = null;
@@ -1023,7 +1066,7 @@ export class Manager extends EventEmitter {
         target,
         detail,
         result: 'ok',
-        message: result?.message || 'Berhasil.',
+        message: result?.message || 'Done.',
         ip,
       });
     }
@@ -1039,7 +1082,7 @@ export class Manager extends EventEmitter {
         errorExtra(failure),
       );
     }
-    return { ok: true, message: result?.message || 'Berhasil.', switchName: result?.switchName };
+    return { ok: true, message: result?.message || 'Done.', switchName: result?.switchName };
   }
 
   async createSwitch(input, user, ip) {
@@ -1058,7 +1101,7 @@ export class Manager extends EventEmitter {
     const currentName = requireSwitchName(name);
     const patch = validateSwitchPatch(input);
     if (patch.renameTo && patch.renameTo.toLowerCase() === currentName.toLowerCase()) {
-      throw new UserError('Nama switch baru harus berbeda dari nama saat ini.', 400);
+      throw new UserError('New switch name must be different from the current name.', 400);
     }
     return this._executeSwitchOp({
       action: 'switch.update',
@@ -1103,5 +1146,65 @@ export class Manager extends EventEmitter {
     } catch (err) {
       throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
     }
+  }
+
+  async getStorageSettings() {
+    try {
+      return await this.service.getStorageSettings();
+    } catch (err) {
+      throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
+    }
+  }
+
+  async getImages() {
+    try {
+      return await this.service.getImages();
+    } catch (err) {
+      throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
+    }
+  }
+
+  async updateStorageSettings(input, user, ip) {
+    const rootPath = validateStorageRootInput(input);
+    if (this.storageBusy) {
+      throw new UserError('Another storage settings update is running. Wait for it to finish.', 409);
+    }
+    this.storageBusy = true;
+    let result;
+    try {
+      result = await this.service.setStorageSettings(rootPath);
+    } catch (err) {
+      const message = indeterminateMessage(err, cleanError(err));
+      this.audit.add({
+        user: user.username,
+        role: user.role,
+        host: this.hostId || null,
+        action: 'settings.storage',
+        target: rootPath,
+        result: 'error',
+        message,
+        ip,
+      });
+      throw new UserError(message, httpStatusForError(err, 500), errorExtra(err));
+    } finally {
+      this.storageBusy = false;
+    }
+
+    const settings = result?.settings;
+    const message = result?.message || 'Default storage locations were updated.';
+    this.audit.add({
+      user: user.username,
+      role: user.role,
+      host: this.hostId || null,
+      action: 'settings.storage',
+      target: settings?.rootPath || rootPath,
+      detail: settings
+        ? `vm=${settings.virtualMachinePath}; vhd=${settings.virtualHardDiskPath}`
+        : null,
+      result: 'ok',
+      message,
+      ip,
+    });
+    return { ok: true, message, settings };
   }
 }

@@ -1,8 +1,14 @@
 import { memo } from 'react';
-import { SideNav, SideNavItem, SideNavSection } from '@astryxdesign/core/SideNav';
+import {
+  SideNav,
+  SideNavCollapseButton,
+  SideNavItem,
+  SideNavSection,
+  useSideNavCollapse,
+} from '@astryxdesign/core/SideNav';
 import { Text } from '@astryxdesign/core/Text';
-import { VStack } from '@astryxdesign/core/Layout';
-import { LayoutDashboard, Network, Server, Users } from 'lucide-react';
+import { HStack } from '@astryxdesign/core/Layout';
+import { LayoutDashboard, Network, Server, Settings, Users, HardDrive } from 'lucide-react';
 import { pageHash } from '../navigation.js';
 import { store } from '../store.js';
 import { shallowEqual, useStoreSelector } from './useStoreState.js';
@@ -11,7 +17,6 @@ const selectNav = (state) => ({
   page: state.page,
   role: state.me?.role || '',
   vmCount: Array.isArray(state.state.vms) ? state.state.vms.length : 0,
-  version: state.version || '',
 });
 
 function navClick(page) {
@@ -24,23 +29,37 @@ function navClick(page) {
   };
 }
 
+// Baris atas sidebar: judul menu + tombol ciutkan. Saat diciutkan hanya tombol yang tampil.
+function SideNavTop() {
+  const { isCollapsed } = useSideNavCollapse();
+  return (
+    <HStack
+      className="sidenav-top"
+      gap={2}
+      vAlign="center"
+      hAlign={isCollapsed ? 'center' : 'between'}
+    >
+      {isCollapsed ? null : (
+        <Text as="span" type="supporting" weight="medium">
+          Menu
+        </Text>
+      )}
+      <SideNavCollapseButton label="Collapse or expand sidebar" size="sm" />
+    </HStack>
+  );
+}
+
 export default memo(function SideBar() {
-  const { page, role, vmCount, version } = useStoreSelector(selectNav, shallowEqual);
+  const { page, role, vmCount } = useStoreSelector(selectNav, shallowEqual);
   const isAdmin = role === 'admin';
 
   return (
     <SideNav
-      aria-label="Navigasi halaman"
-      collapsible={{ defaultIsCollapsed: false, buttonLabel: 'Ciutkan atau bentangkan sidebar' }}
-      footer={
-        <VStack gap={0} className="sidenav-footer">
-          <Text type="supporting">
-            HyperV Web Manager{version ? ` v${version}` : ''}
-          </Text>
-        </VStack>
-      }
+      aria-label="Page navigation"
+      collapsible={{ defaultIsCollapsed: false, hasButton: false }}
+      header={<SideNavTop />}
     >
-      <SideNavSection title="Menu">
+      <SideNavSection title="Menu" isHeaderHidden>
         <SideNavItem
           label="Dashboard"
           icon={<LayoutDashboard size={16} />}
@@ -49,7 +68,7 @@ export default memo(function SideBar() {
           onClick={navClick('dashboard')}
         />
         <SideNavItem
-          label="Daftar VM"
+          label="Virtual Machine"
           icon={<Server size={16} />}
           href={pageHash('vms')}
           isSelected={page === 'vms'}
@@ -63,7 +82,7 @@ export default memo(function SideBar() {
           }
         />
         <SideNavItem
-          label="Jaringan"
+          label="Network"
           icon={<Network size={16} />}
           href={pageHash('network')}
           isSelected={page === 'network'}
@@ -71,11 +90,29 @@ export default memo(function SideBar() {
         />
         {isAdmin ? (
           <SideNavItem
-            label="Pengguna"
+            label="Images"
+            icon={<HardDrive size={16} />}
+            href={pageHash('images')}
+            isSelected={page === 'images'}
+            onClick={navClick('images')}
+          />
+        ) : null}
+        {isAdmin ? (
+          <SideNavItem
+            label="User management"
             icon={<Users size={16} />}
             href={pageHash('users')}
             isSelected={page === 'users'}
             onClick={navClick('users')}
+          />
+        ) : null}
+        {isAdmin ? (
+          <SideNavItem
+            label="Settings"
+            icon={<Settings size={16} />}
+            href={pageHash('settings')}
+            isSelected={page === 'settings'}
+            onClick={navClick('settings')}
           />
         ) : null}
       </SideNavSection>

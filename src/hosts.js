@@ -13,7 +13,7 @@ export class HostRegistry {
     try {
       hosts = normalizeHostConfigs(config?.hosts);
     } catch (err) {
-      throw new Error(`Konfigurasi host tidak valid: ${err.message}`, { cause: err });
+      throw new Error(`Invalid host configuration: ${err.message}`, { cause: err });
     }
     this.hosts = hosts;
     const requested = String(config?.defaultHostId ?? '').trim();
@@ -32,7 +32,7 @@ export class HostRegistry {
   get(hostId) {
     const host = this.hosts.find((item) => item.id === hostId);
     if (!host) {
-      throw new UserError(`Host '${hostId}' tidak ditemukan.`, 404, { code: 'NOT_FOUND' });
+      throw new UserError(`Host '${hostId}' not found.`, 404, { code: 'NOT_FOUND' });
     }
     return host;
   }
@@ -51,7 +51,7 @@ export function createService(hostConfig, options = {}) {
   const type = String(hostConfig?.type || 'local').toLowerCase();
   if (type === 'local') return new HyperVService(scriptsDir);
   if (type === 'winrm') return new WinrmService(hostConfig, scriptsDir);
-  throw new Error(`Tipe host '${hostConfig?.type}' tidak dikenal.`);
+  throw new Error(`Unknown host type '${hostConfig?.type}'.`);
 }
 
 function pickInjectedService(services, hostId) {
@@ -116,7 +116,7 @@ export class MultiHostManager extends EventEmitter {
     const id = hostId == null || hostId === '' ? this.defaultHostId : String(hostId);
     const context = this.contexts.get(id);
     if (!context) {
-      throw new UserError(`Host '${id}' tidak ditemukan.`, 404, { code: 'NOT_FOUND' });
+      throw new UserError(`Host '${id}' not found.`, 404, { code: 'NOT_FOUND' });
     }
     return context.manager;
   }
@@ -125,7 +125,7 @@ export class MultiHostManager extends EventEmitter {
     const id = hostId == null || hostId === '' ? this.defaultHostId : String(hostId);
     const context = this.contexts.get(id);
     if (!context) {
-      throw new UserError(`Host '${id}' tidak ditemukan.`, 404, { code: 'NOT_FOUND' });
+      throw new UserError(`Host '${id}' not found.`, 404, { code: 'NOT_FOUND' });
     }
     return context;
   }

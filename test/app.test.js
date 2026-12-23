@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
-import { createRequestHandler, SSE_RETRY_MS } from '../src/app.js';
+import { createRequestHandler, loginUsernameRateKey, SSE_RETRY_MS } from '../src/app.js';
 import { UserError } from '../src/manager.js';
 
 function callAction(actionError) {
@@ -77,7 +77,7 @@ test('handler menyertakan code dan indeterminate pada payload error', async () =
   const originalError = console.error;
   console.error = () => {};
   try {
-    const err = new UserError('Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.', 500, {
+    const err = new UserError('The outcome is unknown; check the VM state before trying again.', 500, {
       code: 'INDETERMINATE',
       indeterminate: true,
     });
@@ -85,7 +85,7 @@ test('handler menyertakan code dan indeterminate pada payload error', async () =
     assert.equal(res.status, 500);
     assert.equal(res.body.code, 'INDETERMINATE');
     assert.equal(res.body.indeterminate, true);
-    assert.match(res.body.error, /verifikasi status/i);
+    assert.match(res.body.error, /check the VM state/i);
   } finally {
     console.error = originalError;
   }
@@ -320,4 +320,28 @@ test('klien SSE diputus bila buffer melewati ambang setelah write', async () => 
   } finally {
     ctx.created.close();
   }
+});
+
+test('HARDEN-03: key limiter username hanya dibuat untuk format username valid', () => {
+  const invalid = [
+    '',
+    'a',
+    'a'.repeat(33),
+    'x'.repeat(256 * 1024),
+    'nama tidak valid',
+    'user!name',
+    'user/name',
+    'üsername',
+  ];
+  const keys = new Map();
+  for (const username of invalid) {
+    const key = loginUsernameRateKey(username);
+    assert.equal(key, null);
+    if (key) keys.set(key, true);
+  }
+  assert.equal(keys.size, 0, 'username tidak valid tidak boleh menambah Map limiter');
+
+  assert.equal(loginUsernameRateKey('admin'), 'admin');
+  assert.equal(loginUsernameRateKey('Admin.User-01'), 'admin.user-01');
+  assert.equal(loginUsernameRateKey(` ${"a".repeat(32)} `), 'a'.repeat(32));
 });

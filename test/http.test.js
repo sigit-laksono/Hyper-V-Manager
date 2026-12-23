@@ -22,10 +22,23 @@ function serviceError(code, message) {
   return err;
 }
 
+function storageSettings(rootPath) {
+  const root = String(rootPath || '').replace(/[\\/]+$/, '');
+  return {
+    rootPath: root,
+    virtualMachinePath: `${root}\\VMs`,
+    virtualHardDiskPath: `${root}\\Virtual Hard Disks`,
+    imagePath: `${root}\\Images`,
+    isManagedRoot: Boolean(root),
+    volume: { name: 'D:', label: 'VMs', total: 500 * GB, free: 320 * GB, used: 180 * GB },
+  };
+}
+
 class TestVmService {
   constructor() {
     this.seed = 1;
     this.vms = new Map();
+    this.storageSettings = storageSettings('D:\\Hyper-V');
     this._add({
       name: 'Web-Frontend-01',
       generation: 2,
@@ -103,7 +116,7 @@ class TestVmService {
 
   _find(name) {
     const vm = this.vms.get(String(name || '').toLowerCase());
-    if (!vm) throw serviceError('NOT_FOUND', `VM '${name}' tidak ditemukan.`);
+    if (!vm) throw serviceError('NOT_FOUND', `VM '${name}' not found.`);
     return vm;
   }
 
@@ -221,7 +234,7 @@ class TestVmService {
     if (patch.renameTo) {
       const next = String(patch.renameTo);
       const duplicate = this.vms.get(next.toLowerCase());
-      if (duplicate && duplicate !== vm) throw serviceError('CONFLICT', `VM dengan nama '${next}' sudah ada.`);
+      if (duplicate && duplicate !== vm) throw serviceError('CONFLICT', `A VM named '${next}' already exists.`);
       this.vms.delete(vm.name.toLowerCase());
       vm.name = next;
       vm.id = `test-${next}`;
@@ -232,13 +245,41 @@ class TestVmService {
       message:
         vm.name !== original
           ? `VM '${original}' di-rename menjadi '${vm.name}'.`
-          : `Konfigurasi VM '${vm.name}' diperbarui.`,
+          : `VM '${vm.name}' settings were updated.`,
+    };
+  }
+
+  async getStorageSettings() {
+    return { ...this.storageSettings };
+  }
+
+  async getImages() {
+    return {
+      imagePath: this.storageSettings.imagePath,
+      images: [
+        {
+          id: 'ubuntu-server-24.04-lts/disk.vhdx',
+          name: 'ubuntu-server-24.04-lts',
+          path: `${this.storageSettings.imagePath}\\ubuntu-server-24.04-lts\\disk.vhdx`,
+          sizeBytes: 6 * GB,
+          diskSizeGB: 60,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    };
+  }
+
+  async setStorageSettings(rootPath) {
+    this.storageSettings = storageSettings(rootPath);
+    return {
+      message: `Default storage locations were updated to '${this.storageSettings.rootPath}'.`,
+      settings: { ...this.storageSettings },
     };
   }
 
   async createVm(spec) {
     if (this.vms.has(String(spec.name).toLowerCase())) {
-      throw serviceError('CONFLICT', `VM dengan nama '${spec.name}' sudah ada.`);
+      throw serviceError('CONFLICT', `A VM named '${spec.name}' already exists.`);
     }
     this._add({
       name: spec.name,
@@ -259,11 +300,11 @@ class TestVmService {
       bootOrder: spec.generation === 2 ? ['HardDrive', 'DvdDrive'] : [],
       isoPath: spec.isoPath || null,
     });
-    return { vmName: spec.name, message: `VM '${spec.name}' berhasil dibuat.` };
+    return { vmName: spec.name, message: `VM '${spec.name}' was created.` };
   }
 }
 
-async function startTestServer({ heartbeatMs = 60000 } = {}) {
+async function startTestServer({ heartbeatMs = 60000, configOverrides = {} } = {}) {
   const dir = makeTempDir('hv-http-');
   const publicDir = path.join(dir, 'public');
   fs.mkdirSync(publicDir, { recursive: true });
@@ -274,7 +315,7 @@ async function startTestServer({ heartbeatMs = 60000 } = {}) {
   users.add('admin', 'admin', 'AdminPass123');
   users.add('viewer', 'viewer', 'ViewerPass123');
 
-  const config = makeTestConfig();
+  const config = makeTestConfig(configOverrides);
   const audit = new AuditLog(path.join(dir, 'audit.log'), {
     maxBytes: config.auditMaxBytes,
     maxFiles: config.auditMaxFiles,
@@ -453,7 +494,7 @@ test('integration HTTP: login gagal, CSRF header wajib, dan origin dicek', async
   try {
     const bad = await login(ctx.port, 'admin', 'SalahPass123');
     assert.equal(bad.res.status, 401);
-    assert.match(bad.res.json.error, /salah/i);
+    assert.match(bad.res.json.error, /incorrect/i);
     assert.equal(bad.cookie, null);
 
     const noCsrf = await request(ctx.port, {
@@ -462,7 +503,7 @@ test('integration HTTP: login gagal, CSRF header wajib, dan origin dicek', async
       body: { username: 'admin', password: 'AdminPass123' },
     });
     assert.equal(noCsrf.status, 403);
-    assert.match(noCsrf.json.error, /header keamanan/i);
+    assert.match(noCsrf.json.error, /security header/i);
 
     const { cookie } = await login(ctx.port, 'admin', 'AdminPass123');
     const logoutNoCsrf = await request(ctx.port, {
@@ -478,7 +519,7 @@ test('integration HTTP: login gagal, CSRF header wajib, dan origin dicek', async
       headers: { ...CSRF, cookie, origin: 'http://evil.example' },
     });
     assert.equal(badOrigin.status, 403);
-    assert.match(badOrigin.json.error, /origin tidak sesuai/i);
+    assert.match(badOrigin.json.error, /origin mismatch/i);
 
     const unauthState = await request(ctx.port, { urlPath: '/api/state' });
     assert.equal(unauthState.status, 401);
@@ -541,6 +582,133 @@ test('integration HTTP: viewer mendapat 403 pada endpoint admin tetapi bisa memb
   }
 });
 
+test('integration HTTP: storage settings hanya untuk admin dan menurunkan tiga path', async () => {
+  const ctx = await startTestServer();
+  try {
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+    const viewerGet = await request(ctx.port, {
+      urlPath: '/api/settings/storage',
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(viewerGet.status, 403);
+
+    const admin = await login(ctx.port, 'admin', 'AdminPass123');
+    const current = await request(ctx.port, {
+      urlPath: '/api/hosts/local/settings/storage',
+      headers: { cookie: admin.cookie },
+    });
+    assert.equal(current.status, 200);
+    assert.equal(current.json.settings.rootPath, 'D:\\Hyper-V');
+    assert.equal(current.json.settings.virtualMachinePath, 'D:\\Hyper-V\\VMs');
+    assert.equal(
+      current.json.settings.virtualHardDiskPath,
+      'D:\\Hyper-V\\Virtual Hard Disks',
+    );
+    assert.equal(current.json.settings.imagePath, 'D:\\Hyper-V\\Images');
+
+    const noCsrf = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/settings/storage',
+      headers: { cookie: admin.cookie },
+      body: { rootPath: 'E:\\VMs' },
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const empty = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/settings/storage',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { rootPath: '   ' },
+    });
+    assert.equal(empty.status, 400);
+    assert.match(empty.json.error, /required/i);
+
+    const saved = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/settings/storage',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { rootPath: '  E:\\Storage  ' },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.ok, true);
+    assert.equal(saved.json.settings.rootPath, 'E:\\Storage');
+    assert.equal(saved.json.settings.virtualMachinePath, 'E:\\Storage\\VMs');
+    assert.equal(
+      saved.json.settings.virtualHardDiskPath,
+      'E:\\Storage\\Virtual Hard Disks',
+    );
+    assert.equal(saved.json.settings.imagePath, 'E:\\Storage\\Images');
+    assert.ok(ctx.audit.list(20).some((entry) => entry.action === 'settings.storage'));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: katalog image hanya untuk admin', async () => {
+  const ctx = await startTestServer();
+  try {
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+    const viewerImages = await request(ctx.port, {
+      urlPath: '/api/images',
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(viewerImages.status, 403);
+
+    const admin = await login(ctx.port, 'admin', 'AdminPass123');
+    const images = await request(ctx.port, {
+      urlPath: '/api/hosts/local/images',
+      headers: { cookie: admin.cookie },
+    });
+    assert.equal(images.status, 200);
+    assert.equal(images.json.imagePath, 'D:\\Hyper-V\\Images');
+    assert.equal(images.json.images[0].id, 'ubuntu-server-24.04-lts/disk.vhdx');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: deleteVhds hanya menerima boolean JSON', async () => {
+  const ctx = await startTestServer();
+  try {
+    const { cookie } = await login(ctx.port, 'admin', 'AdminPass123');
+    const calls = [];
+    ctx.manager.deleteVm = async (name, deleteVhds) => {
+      calls.push([name, deleteVhds]);
+      return { ok: true, message: 'ok' };
+    };
+
+    for (const [body, expected] of [
+      [{ deleteVhds: true }, true],
+      [{ deleteVhds: false }, false],
+      [{}, false],
+    ]) {
+      const res = await request(ctx.port, {
+        method: 'DELETE',
+        urlPath: '/api/vms/Legacy-ERP',
+        headers: { ...CSRF, cookie },
+        body,
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual(calls[calls.length - 1], ['Legacy-ERP', expected]);
+    }
+
+    for (const value of ['false', 'true', 0, 1, {}, [], null]) {
+      const before = calls.length;
+      const res = await request(ctx.port, {
+        method: 'DELETE',
+        urlPath: '/api/vms/Legacy-ERP',
+        headers: { ...CSRF, cookie },
+        body: { deleteVhds: value },
+      });
+      assert.equal(res.status, 400, `deleteVhds=${JSON.stringify(value)} harus ditolak`);
+      assert.equal(res.json.code, 'INVALID_INPUT');
+      assert.equal(calls.length, before, 'manager tidak boleh dipanggil untuk boolean tidak valid');
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('integration HTTP: GET state, activity, dan details VM memakai layanan Hyper-V pengganti', async () => {
   const ctx = await startTestServer();
   try {
@@ -575,7 +743,7 @@ test('integration HTTP: GET state, activity, dan details VM memakai layanan Hype
       headers: { cookie },
     });
     assert.equal(missing.status, 404);
-    assert.match(missing.json.error, /tidak ditemukan/i);
+    assert.match(missing.json.error, /not found/i);
   } finally {
     await ctx.close();
   }
@@ -603,7 +771,7 @@ test('integration HTTP: PATCH konfigurasi VM, validasi, lock, audit, rename, dan
       body: { fieldAneh: 1 },
     });
     assert.equal(invalid.status, 400);
-    assert.match(invalid.json.error, /tidak dikenal/i);
+    assert.match(invalid.json.error, /Unknown configuration field/i);
 
     const runningCpu = await request(ctx.port, {
       method: 'PATCH',
@@ -612,7 +780,7 @@ test('integration HTTP: PATCH konfigurasi VM, validasi, lock, audit, rename, dan
       body: { cpuCount: 4 },
     });
     assert.equal(runningCpu.status, 409);
-    assert.match(runningCpu.json.error, /saat VM Off/i);
+    assert.match(runningCpu.json.error, /Turn off VM/i);
 
     const runningNotes = await request(ctx.port, {
       method: 'PATCH',
@@ -629,7 +797,7 @@ test('integration HTTP: PATCH konfigurasi VM, validasi, lock, audit, rename, dan
       body: { secureBoot: false },
     });
     assert.equal(gen1Firmware.status, 400);
-    assert.match(gen1Firmware.json.error, /Generasi 2/i);
+    assert.match(gen1Firmware.json.error, /Generation 2/i);
 
     const fullPatch = {
       cpuCount: 4,
@@ -698,7 +866,7 @@ test('integration HTTP: PATCH konfigurasi VM, validasi, lock, audit, rename, dan
       body: { notes: 'lock kedua' },
     });
     assert.equal(secondLock.status, 409);
-    assert.match(secondLock.json.error, /sedang diproses/i);
+    assert.match(secondLock.json.error, /Another operation is running/i);
     const firstResult = await firstLock;
     assert.equal(firstResult.status, 200);
 
@@ -767,7 +935,7 @@ test('integration HTTP: PATCH konfigurasi VM, validasi, lock, audit, rename, dan
       },
     });
     assert.equal(createGen1Firmware.status, 400);
-    assert.match(createGen1Firmware.json.error, /Generasi 2/i);
+    assert.match(createGen1Firmware.json.error, /Generation 2/i);
   } finally {
     await ctx.close();
   }
@@ -847,7 +1015,54 @@ test('integration HTTP: rate limit login mengembalikan 429 setelah batas kegagal
       body: { username: 'admin', password: 'AdminPass123' },
     });
     assert.equal(limited.status, 429);
-    assert.match(limited.json.error, /terlalu banyak percobaan login/i);
+    assert.match(limited.json.error, /too many failed sign-in attempts/i);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: username tidak valid panjang tidak memicu rate limit per username', async () => {
+  const ctx = await startTestServer({ configOverrides: { trustProxy: true } });
+  try {
+    const invalidUsername = `invalid!${'x'.repeat(200)}`;
+    const attempts = LOGIN_RATE_LIMITS.maxFailsPerUser + 3;
+    for (let i = 0; i < attempts; i++) {
+      const ip = `10.20.${Math.floor(i / 250)}.${(i % 250) + 1}`;
+      const fail = await request(ctx.port, {
+        method: 'POST',
+        urlPath: '/api/login',
+        headers: { ...CSRF, 'x-forwarded-for': ip },
+        body: { username: invalidUsername, password: 'PasswordSalah1' },
+      });
+      assert.equal(fail.status, 401, `percobaan username tidak valid ke-${i + 1}`);
+      assert.equal(fail.json.error, 'Incorrect username or password.');
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: username valid tetap dibatasi walau IP berbeda-beda', async () => {
+  const ctx = await startTestServer({ configOverrides: { trustProxy: true } });
+  try {
+    const max = LOGIN_RATE_LIMITS.maxFailsPerUser;
+    for (let i = 0; i < max; i++) {
+      const fail = await request(ctx.port, {
+        method: 'POST',
+        urlPath: '/api/login',
+        headers: { ...CSRF, 'x-forwarded-for': `10.30.0.${i + 1}` },
+        body: { username: 'tidak-ada', password: 'PasswordSalah1' },
+      });
+      assert.equal(fail.status, 401);
+    }
+    const limited = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/login',
+      headers: { ...CSRF, 'x-forwarded-for': '10.30.0.200' },
+      body: { username: 'tidak-ada', password: 'PasswordSalah1' },
+    });
+    assert.equal(limited.status, 429);
+    assert.match(limited.json.error, /too many failed sign-in attempts/i);
   } finally {
     await ctx.close();
   }
@@ -1086,7 +1301,7 @@ test('integration HTTP: ganti password sendiri memverifikasi password lama dan m
       body: { currentPassword: 'SalahPass123', newPassword: 'NewAdminPass456' },
     });
     assert.equal(wrongOld.status, 400);
-    assert.match(wrongOld.json.error, /password saat ini salah/i);
+    assert.match(wrongOld.json.error, /current password is incorrect/i);
     const stillValid = await request(ctx.port, {
       urlPath: '/api/me',
       headers: { cookie: first.cookie },
@@ -1204,7 +1419,7 @@ test('integration HTTP: endpoint metrik butuh login, mendukung rentang valid, da
       headers: { cookie },
     });
     assert.equal(invalid.status, 400);
-    assert.match(invalid.json.error, /rentang metrik/i);
+    assert.match(invalid.json.error, /metrics range/i);
 
     const clamped = await request(ctx.port, {
       urlPath: '/api/metrics?range=10h',

@@ -18,9 +18,9 @@ import ThemeToggle from './ThemeToggle.jsx';
 const EMPTY_USERS = [];
 
 const CONN = {
-  online: { variant: 'success', label: 'Terhubung', dot: 'Online' },
-  connecting: { variant: 'warning', label: 'Menyambung', dot: 'Menyambung' },
-  offline: { variant: 'error', label: 'Terputus', dot: 'Terputus' },
+  online: { variant: 'success', label: 'Connected', dot: 'Online' },
+  connecting: { variant: 'warning', label: 'Connecting', dot: 'Connecting' },
+  offline: { variant: 'error', label: 'Disconnected', dot: 'Disconnected' },
 };
 
 const selectSubtitle = (state) => {
@@ -35,8 +35,8 @@ const selectSubtitle = (state) => {
     return `${prefix}${computerName} - ${os}`;
   }
   const prefix = multi && hostMeta ? `${hostMeta.name} - ` : '';
-  if (state.state.agentError) return `${prefix}Host Hyper-V tidak terhubung`;
-  return `${prefix}Menghubungkan ke host`;
+  if (state.state.agentError) return `${prefix}Hyper-V host disconnected`;
+  return `${prefix}Connecting to host`;
 };
 
 const selectOnline = (state) => Number(state.presence?.online) || 0;
@@ -64,7 +64,7 @@ export default memo(function TopBar() {
 
   return (
     <TopNav
-      label="Navigasi aplikasi"
+      label="App navigation"
       heading={
         <TopNavHeading
           heading="HyperV Web Manager"
@@ -77,7 +77,7 @@ export default memo(function TopBar() {
           {hosts.length > 1 ? (
             <HStack gap={2} vAlign="center" className="topbar-host">
               <Selector
-                label="Pilih host Hyper-V"
+                label="Select Hyper-V host"
                 isLabelHidden
                 value={selectedHostId}
                 onChange={(value) => store.selectHost(value)}
@@ -88,19 +88,19 @@ export default memo(function TopBar() {
               {selectedHost ? (
                 <StatusDot
                   variant={selectedHost.agentOk ? 'success' : 'error'}
-                  label={selectedHost.agentOk ? 'Host terhubung' : 'Host offline'}
+                  label={selectedHost.agentOk ? 'Host connected' : 'Host disconnected'}
                 />
               ) : null}
             </HStack>
           ) : null}
           <Popover
-            label="Pengguna online"
+            label="Online users"
             placement="below"
             alignment="end"
             width={260}
             content={
               <VStack gap={2}>
-                <Text weight="medium">{`Pengguna online (${online})`}</Text>
+                <Text weight="medium">{`Online users (${online})`}</Text>
                 {onlineUsers.length ? (
                   <VStack gap={1}>
                     {onlineUsers.map((u) => (
@@ -115,13 +115,13 @@ export default memo(function TopBar() {
                     ))}
                   </VStack>
                 ) : (
-                  <Text type="supporting">Tidak ada pengguna online</Text>
+                  <Text type="supporting">No online users</Text>
                 )}
               </VStack>
             }
           >
             <Button
-              label={`Lihat daftar pengguna online (${online} online)`}
+              label={`Show online users (${online} online)`}
               variant="ghost"
               size="sm"
               icon={<Users size={16} />}
@@ -155,25 +155,25 @@ export default memo(function TopBar() {
               </VStack>
               <DropdownMenu
                 button={{
-                  label: 'Menu pengguna',
+                  label: 'User menu',
                   isIconOnly: true,
                   icon: <MoreVertical size={16} />,
                   variant: 'ghost',
                   size: 'sm',
-                  tooltip: 'Menu pengguna',
+                  tooltip: 'User menu',
                 }}
                 placement="below"
                 alignment="end"
                 menuWidth={220}
                 items={[
                   {
-                    label: 'Ganti password',
+                    label: 'Change password',
                     icon: <KeyRound size={16} />,
                     onClick: () => store.openPasswordModal(),
                   },
                   { type: 'divider' },
                   {
-                    label: 'Keluar',
+                    label: 'Sign out',
                     icon: <LogOut size={16} />,
                     variant: 'destructive',
                     onClick: () => store.logout(),

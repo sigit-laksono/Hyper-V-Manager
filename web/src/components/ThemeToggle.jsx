@@ -5,7 +5,7 @@ import { getThemeMode, subscribeThemeMode, toggleThemeMode } from '../themeMode.
 
 export default function ThemeToggle({ className }) {
   const mode = useSyncExternalStore(subscribeThemeMode, getThemeMode, getThemeMode);
-  const label = mode === 'dark' ? 'Gunakan mode terang' : 'Gunakan mode gelap';
+  const label = mode === 'dark' ? 'Light mode' : 'Dark mode';
 
   return (
     <IconButton

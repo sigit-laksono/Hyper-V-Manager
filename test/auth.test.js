@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import {
@@ -111,11 +113,11 @@ function createTestApp(store) {
 }
 
 test('validatePassword menolak 7 karakter dan menerima 8 karakter', () => {
-  assert.throws(() => validatePassword('1234567'), /minimal 8 karakter/i);
+  assert.throws(() => validatePassword('1234567'), /at least 8 characters/i);
   assert.doesNotThrow(() => validatePassword('12345678'));
-  assert.throws(() => validatePassword('a'.repeat(201)), /maksimal 200 karakter/i);
-  assert.throws(() => validatePassword('12345678', '12345678'), /tidak boleh sama dengan username/i);
-  assert.throws(() => validatePassword('USERNAME1', 'username1'), /tidak boleh sama dengan username/i);
+  assert.throws(() => validatePassword('a'.repeat(201)), /at most 200 characters/i);
+  assert.throws(() => validatePassword('12345678', '12345678'), /can't be the same as the username/i);
+  assert.throws(() => validatePassword('USERNAME1', 'username1'), /can't be the same as the username/i);
   assert.doesNotThrow(() => validatePassword('Password123', 'admin'));
 });
 
@@ -124,8 +126,8 @@ test('UserStore menolak password pendek/sama username dan mencatat passwordChang
   try {
     const file = path.join(dir, 'users.json');
     const store = new UserStore(file);
-    assert.throws(() => store.add('tester01', 'viewer', '1234567'), /minimal 8 karakter/i);
-    assert.throws(() => store.add('tester01', 'viewer', 'Tester01'), /tidak boleh sama dengan username/i);
+    assert.throws(() => store.add('tester01', 'viewer', '1234567'), /at least 8 characters/i);
+    assert.throws(() => store.add('tester01', 'viewer', 'Tester01'), /can't be the same as the username/i);
 
     store.add('tester01', 'viewer', 'Password123');
     const created = store.find('tester01');
@@ -138,8 +140,8 @@ test('UserStore menolak password pendek/sama username dan mencatat passwordChang
     assert.notEqual(credentialVersion(updated), firstVersion);
     assert.ok(verifyPassword('NewPassword456', updated.passwordHash));
     assert.equal(verifyPassword('Password123', updated.passwordHash), false);
-    assert.throws(() => store.setPassword('tester01', '1234567'), /minimal 8 karakter/i);
-    assert.throws(() => store.setPassword('tester01', 'Tester01'), /tidak boleh sama dengan username/i);
+    assert.throws(() => store.setPassword('tester01', '1234567'), /at least 8 characters/i);
+    assert.throws(() => store.setPassword('tester01', 'Tester01'), /can't be the same as the username/i);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -304,17 +306,17 @@ test('UserStore CRUD: tambah, ubah peran, hapus, duplikat, dan proteksi admin te
     assert.equal(store.list().length, 2);
     assert.ok(store.find('admin'), 'pencarian username tidak peka huruf besar/kecil');
     assert.equal(store.find('VIEWER01').role, 'viewer');
-    assert.throws(() => store.add('admin', 'viewer', 'AnotherPass1'), /sudah ada/i);
-    assert.throws(() => store.add('bad name', 'viewer', 'AnotherPass1'), /Username harus/);
-    assert.throws(() => store.add('operator', 'superadmin', 'AnotherPass1'), /Peran harus/);
-    assert.throws(() => store.add('operator', 'viewer', 'short'), /minimal 8 karakter/i);
+    assert.throws(() => store.add('admin', 'viewer', 'AnotherPass1'), /already exists/i);
+    assert.throws(() => store.add('bad name', 'viewer', 'AnotherPass1'), /Username must be/);
+    assert.throws(() => store.add('operator', 'superadmin', 'AnotherPass1'), /Role must be/);
+    assert.throws(() => store.add('operator', 'viewer', 'short'), /at least 8 characters/i);
 
     // Admin terakhir tidak bisa diturunkan atau dihapus.
-    assert.throws(() => store.setRole('Admin', 'viewer'), /admin terakhir/i);
-    assert.throws(() => store.remove('Admin'), /admin terakhir/i);
-    assert.throws(() => store.setRole('ghost', 'admin'), /tidak ditemukan/i);
-    assert.throws(() => store.setRole('viewer01', 'owner'), /Peran harus/);
-    assert.throws(() => store.remove('ghost'), /tidak ditemukan/i);
+    assert.throws(() => store.setRole('Admin', 'viewer'), /last administrator/i);
+    assert.throws(() => store.remove('Admin'), /last administrator/i);
+    assert.throws(() => store.setRole('ghost', 'admin'), /not found/i);
+    assert.throws(() => store.setRole('viewer01', 'owner'), /Role must be/);
+    assert.throws(() => store.remove('ghost'), /not found/i);
 
     store.setRole('viewer01', 'admin');
     assert.equal(store.find('viewer01').role, 'admin');
@@ -331,7 +333,7 @@ test('UserStore CRUD: tambah, ubah peran, hapus, duplikat, dan proteksi admin te
     assert.equal(reloaded.remove('admin'), true);
     assert.equal(reloaded.find('admin'), null);
     assert.equal(reloaded.list().length, 1);
-    assert.throws(() => reloaded.remove('viewer01'), /admin terakhir/i);
+    assert.throws(() => reloaded.remove('viewer01'), /last administrator/i);
     assert.equal(new UserStore(file).list().length, 1);
     assert.ok(ROLES.includes('admin') && ROLES.includes('viewer'));
   } finally {
@@ -376,4 +378,179 @@ test('SessionStore membuat, membaca, menghapus, dan mengedaluwarsakan sesi', () 
   cleanupStore.create(user);
   assert.doesNotThrow(() => cleanupStore.cleanup());
   assert.equal(cleanupStore.size(), 0);
+});
+
+test('UserStore membersihkan stale lock dan menolak lock yang masih hidup', () => {
+  const dir = makeTempDir();
+  try {
+    const file = path.join(dir, 'users.json');
+    const store = new UserStore(file);
+    store.add('admin', 'admin', 'Password123');
+    const lockFile = `${file}.lock`;
+
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: 0x7fffffff, token: 'stale', createdAt: '2020-01-01T00:00:00.000Z' }),
+      'utf8',
+    );
+    const old = new Date(Date.now() - 120_000);
+    fs.utimesSync(lockFile, old, old);
+
+    const recovered = new UserStore(file, { lockTimeoutMs: 250, lockStaleMs: 1000 });
+    recovered.add('viewer01', 'viewer', 'Password123');
+    assert.equal(recovered.find('viewer01').role, 'viewer');
+    assert.equal(fs.existsSync(lockFile), false, 'lock harus dilepas setelah transaksi');
+
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: process.pid, token: 'held', createdAt: new Date().toISOString() }),
+      'utf8',
+    );
+    const blocked = new UserStore(file, { lockTimeoutMs: 50, lockRetryMs: 5, lockStaleMs: 60_000 });
+    assert.throws(
+      () => blocked.add('viewer02', 'viewer', 'Password123'),
+      (err) => err?.code === 'STORE_BUSY',
+    );
+    fs.unlinkSync(lockFile);
+    assert.equal(new UserStore(file).find('viewer02'), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const USER_STORE_WORKER = `
+import fs from 'node:fs';
+import { UserStore } from ${JSON.stringify(new URL('../src/auth.js', import.meta.url).href)};
+const store = new UserStore(process.env.HV_TEST_FILE);
+store.find('target');
+fs.writeFileSync(process.env.HV_TEST_READY, 'ready');
+const waitArray = new Int32Array(new SharedArrayBuffer(4));
+while (!fs.existsSync(process.env.HV_TEST_GO)) {
+  Atomics.wait(waitArray, 0, 0, 5);
+}
+const op = process.env.HV_TEST_OP;
+if (op === 'add') {
+  store.add(process.env.HV_TEST_USERNAME, 'viewer', 'Password123');
+} else if (op === 'password') {
+  store.setPassword('target', 'NewPassword123');
+} else if (op === 'role') {
+  store.setRole('target', 'admin');
+}
+`;
+
+function startUserWorker(dir, name, env) {
+  const ready = path.join(dir, `${name}.ready`);
+  const go = path.join(dir, `${name}.go`);
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', USER_STORE_WORKER], {
+    env: {
+      ...process.env,
+      ...env,
+      HV_TEST_READY: ready,
+      HV_TEST_GO: go,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString('utf8');
+  });
+  const done = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`worker ${name} timeout: ${stderr || stdout}`));
+    }, 20_000);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`worker ${name} gagal (${code}): ${stderr || stdout}`));
+    });
+  });
+  return { child, ready, go, done };
+}
+
+async function waitForFile(file, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!fs.existsSync(file)) {
+    if (Date.now() > deadline) throw new Error(`timeout menunggu ${path.basename(file)}`);
+    await delay(10);
+  }
+}
+
+test('UserStore konkurensi: proses yang menambah user bersamaan tidak saling menimpa', async () => {
+  const dir = makeTempDir();
+  const workers = [];
+  try {
+    const file = path.join(dir, 'users.json');
+    const store = new UserStore(file);
+    store.add('admin', 'admin', 'Password123');
+
+    for (let i = 0; i < 6; i++) {
+      workers.push(
+        startUserWorker(dir, `add-${i}`, {
+          HV_TEST_FILE: file,
+          HV_TEST_OP: 'add',
+          HV_TEST_USERNAME: `user${i}`,
+        }),
+      );
+    }
+    for (const worker of workers) await waitForFile(worker.ready);
+    for (const worker of workers) fs.writeFileSync(worker.go, 'go');
+    await Promise.all(workers.map((worker) => worker.done));
+
+    const finalStore = new UserStore(file);
+    assert.equal(finalStore.list().length, 7);
+    for (let i = 0; i < 6; i++) {
+      assert.equal(finalStore.find(`user${i}`).role, 'viewer');
+    }
+    assert.equal(fs.existsSync(`${file}.lock`), false);
+    assert.equal(fs.readdirSync(dir).some((name) => name.endsWith('.tmp')), false);
+  } finally {
+    for (const worker of workers) {
+      try {
+        worker.child.kill();
+      } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UserStore konkurensi: perubahan role dan password pada user yang sama tidak hilang', async () => {
+  const dir = makeTempDir();
+  const workers = [];
+  try {
+    const file = path.join(dir, 'users.json');
+    const store = new UserStore(file);
+    store.add('admin', 'admin', 'Password123');
+    store.add('target', 'viewer', 'OldPassword123');
+
+    workers.push(
+      startUserWorker(dir, 'password', { HV_TEST_FILE: file, HV_TEST_OP: 'password' }),
+      startUserWorker(dir, 'role', { HV_TEST_FILE: file, HV_TEST_OP: 'role' }),
+    );
+    for (const worker of workers) await waitForFile(worker.ready);
+    for (const worker of workers) fs.writeFileSync(worker.go, 'go');
+    await Promise.all(workers.map((worker) => worker.done));
+
+    const finalStore = new UserStore(file);
+    const target = finalStore.find('target');
+    assert.equal(target.role, 'admin');
+    assert.equal(verifyPassword('NewPassword123', target.passwordHash), true);
+    assert.equal(verifyPassword('OldPassword123', target.passwordHash), false);
+  } finally {
+    for (const worker of workers) {
+      try {
+        worker.child.kill();
+      } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

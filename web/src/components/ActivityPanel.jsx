@@ -1,13 +1,14 @@
 import { memo, useMemo, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
-import { IconButton } from '@astryxdesign/core/IconButton';
+import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
-import { Selector } from '@astryxdesign/core/Selector';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Text } from '@astryxdesign/core/Text';
 import {
   Camera,
+  Download,
   FileJson,
   FileSpreadsheet,
   Info,
@@ -41,9 +42,9 @@ const ACTION_ICON = {
 };
 
 const ACTIVITY_FILTERS = [
-  { value: 'all', label: 'Semua' },
-  { value: 'vm', label: 'Aksi VM' },
-  { value: 'auth', label: 'Autentikasi' },
+  { value: 'all', label: 'All' },
+  { value: 'vm', label: 'VM' },
+  { value: 'auth', label: 'Login' },
   { value: 'error', label: 'Error' },
 ];
 
@@ -79,7 +80,7 @@ function exportActivity(entries, format) {
   const stamp = new Date().toISOString().slice(0, 10);
   if (format === 'json') {
     downloadFile(
-      `aktivitas-${stamp}.json`,
+      `activity-${stamp}.json`,
       JSON.stringify(entries, null, 2),
       'application/json;charset=utf-8',
     );
@@ -91,7 +92,7 @@ function exportActivity(entries, format) {
     lines.push(cols.map((col) => csvCell(entry[col])).join(','));
   }
   downloadFile(
-    `aktivitas-${stamp}.csv`,
+    `activity-${stamp}.csv`,
     `\ufeff${lines.join('\r\n')}`,
     'text/csv;charset=utf-8',
   );
@@ -115,21 +116,21 @@ function activityView(entry) {
     Icon = ShieldCheck;
     text = (
       <>
-        <Bold>{entry.user}</Bold> masuk ke aplikasi
+        <Bold>{entry.user}</Bold> signed in
       </>
     );
   } else if (action === 'auth.login_failed') {
     Icon = TriangleAlert;
     text = (
       <>
-        <Bold>{entry.target || entry.user}</Bold> gagal login
+        <Bold>{entry.target || entry.user}</Bold> failed to sign in
       </>
     );
   } else if (action === 'auth.logout') {
     Icon = LogOut;
     text = (
       <>
-        <Bold>{entry.user}</Bold> keluar dari aplikasi
+        <Bold>{entry.user}</Bold> signed out
       </>
     );
   } else {
@@ -157,10 +158,10 @@ function activityView(entry) {
     }
   }
 
-  const role = entry.role && entry.role !== 'guest' && !action.startsWith('auth.') ? ` · ${entry.role}` : '';
-
-  return { Icon, text, role, isError };
+  return { Icon, text, isError };
 }
+
+const PAGE_SIZE = 12;
 
 export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = [] }) {
   const entries = useMemo(() => (Array.isArray(list) ? list : []), [list]);
@@ -169,120 +170,130 @@ export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = []
     [hosts],
   );
   const [filter, setFilter] = useState('all');
+  const [limit, setLimit] = useState(PAGE_SIZE);
   const visible = useMemo(
     () => (filter === 'all' ? entries : entries.filter((entry) => matchActivityFilter(entry, filter))),
     [entries, filter],
   );
+  const shown = visible.slice(0, limit);
+
+  function changeFilter(value) {
+    setFilter(value);
+    setLimit(PAGE_SIZE);
+  }
 
   return (
-    <Card className="activity-panel" padding={4}>
-      <VStack gap={3}>
-        <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
-          <HStack gap={2} vAlign="center">
-            <Text as="h2" weight="medium" className="section-title">
-              Aktivitas
-            </Text>
-            {entries.length ? (
-              <Text as="span" type="supporting" className="mono">
-                {entries.length}
-              </Text>
-            ) : null}
-          </HStack>
-          <HStack gap={1} vAlign="center">
-            <IconButton
-              label="Unduh aktivitas yang tampil sebagai JSON"
-              tooltip="Unduh JSON"
-              icon={<FileJson size={16} />}
-              variant="ghost"
-              size="sm"
-              isDisabled={!visible.length}
-              onClick={() => exportActivity(visible, 'json')}
-            />
-            <IconButton
-              label="Unduh aktivitas yang tampil sebagai CSV"
-              tooltip="Unduh CSV"
-              icon={<FileSpreadsheet size={16} />}
-              variant="ghost"
-              size="sm"
-              isDisabled={!visible.length}
-              onClick={() => exportActivity(visible, 'csv')}
-            />
-          </HStack>
+    <Card className="activity-panel" padding={5}>
+      <VStack gap={4}>
+        <HStack gap={2} vAlign="center" hAlign="between">
+          <Text as="h2" weight="medium" className="section-title">
+            Activity
+          </Text>
+          <DropdownMenu
+            button={{
+              label: 'Download activity',
+              isIconOnly: true,
+              icon: <Download size={16} />,
+              variant: 'ghost',
+              size: 'sm',
+              tooltip: 'Download shown activity',
+              isDisabled: !visible.length,
+            }}
+            placement="below"
+            alignment="end"
+            items={[
+              {
+                label: 'Download CSV',
+                icon: <FileSpreadsheet size={16} />,
+                onClick: () => exportActivity(visible, 'csv'),
+              },
+              {
+                label: 'Download JSON',
+                icon: <FileJson size={16} />,
+                onClick: () => exportActivity(visible, 'json'),
+              },
+            ]}
+          />
         </HStack>
-        <Selector
-          label="Filter aktivitas"
-          isLabelHidden
+        <SegmentedControl
+          label="Activity filter"
           value={filter}
-          onChange={setFilter}
-          options={ACTIVITY_FILTERS}
+          onChange={changeFilter}
           size="sm"
-          width="100%"
-        />
+          layout="fill"
+        >
+          {ACTIVITY_FILTERS.map((item) => (
+            <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
+          ))}
+        </SegmentedControl>
         {!entries.length ? (
           <Text type="supporting" className="activity-empty">
-            Belum ada aktivitas. Aksi pengguna akan muncul di sini secara real-time.
+            No activity yet.
           </Text>
         ) : !visible.length ? (
-          <VStack gap={2} className="activity-empty" hAlign="center">
-            <Text type="supporting">Tidak ada aktivitas untuk filter ini.</Text>
-            <Button
-              label="Tampilkan semua"
-              variant="ghost"
-              size="sm"
-              onClick={() => setFilter('all')}
-            />
-          </VStack>
+          <Text type="supporting" className="activity-empty">
+            No activity for this filter.
+          </Text>
         ) : (
-          <List
-            className="activity-list"
-            density="compact"
-            hasDividers
-            listStyle="none"
-            aria-label="Aktivitas terbaru"
-          >
-            {visible.map((entry) => {
-              const { Icon, text, role, isError } = activityView(entry);
-              const hostLabel =
-                hosts.length > 1 && entry.host ? hostNames.get(entry.host) || entry.host : '';
-              return (
-                <ListItem
-                  key={entry.id}
-                  startContent={
-                    <HStack
-                      className={`activity-ico${isError ? ' is-error' : ''}`}
-                      hAlign="center"
-                      vAlign="center"
-                    >
-                      <Icon size={16} />
-                    </HStack>
-                  }
-                  label={
-                    <Text as="span" className="activity-text">
-                      {text}
-                      {role}
-                      {hostLabel ? (
-                        <Text as="span" type="supporting">
-                          {` - ${hostLabel}`}
-                        </Text>
-                      ) : null}
-                    </Text>
-                  }
-                  description={
-                    isError && entry.message ? (
-                      <VStack gap={0.5}>
-                        <Text as="span" type="supporting" className="text-error">
-                          {entry.message}
-                        </Text>
+          <VStack gap={2}>
+            <List
+              className="activity-list"
+              density="compact"
+              listStyle="none"
+              aria-label="Recent activity"
+            >
+              {shown.map((entry) => {
+                const { Icon, text, isError } = activityView(entry);
+                const hostLabel =
+                  hosts.length > 1 && entry.host ? hostNames.get(entry.host) || entry.host : '';
+                return (
+                  <ListItem
+                    key={entry.id}
+                    startContent={
+                      <HStack
+                        className={`activity-ico${isError ? ' is-error' : ''}`}
+                        hAlign="center"
+                        vAlign="center"
+                      >
+                        <Icon size={16} />
+                      </HStack>
+                    }
+                    label={
+                      <Text as="span" className="activity-text">
+                        {text}
+                        {hostLabel ? (
+                          <Text as="span" type="supporting">
+                            {` - ${hostLabel}`}
+                          </Text>
+                        ) : null}
+                      </Text>
+                    }
+                    description={
+                      isError && entry.message ? (
+                        <VStack gap={0.5}>
+                          <Text as="span" type="supporting" className="text-error">
+                            {entry.message}
+                          </Text>
+                          <RelativeTime value={entry.ts} className="activity-time" />
+                        </VStack>
+                      ) : (
                         <RelativeTime value={entry.ts} className="activity-time" />
-                      </VStack>
-                    ) : (
-                      <RelativeTime value={entry.ts} className="activity-time" />
-                    )
-                  }
-                />
-              );
-            })}
-          </List>
+                      )
+                    }
+                  />
+                );
+              })}
+            </List>
+            {visible.length > shown.length ? (
+              <Button
+                label={`Show more (${visible.length - shown.length})`}
+                variant="ghost"
+                size="sm"
+                width="100%"
+                onClick={() => setLimit((n) => n + PAGE_SIZE * 2)}
+              />
+            ) : null}
+          </VStack>
         )}
       </VStack>
     </Card>

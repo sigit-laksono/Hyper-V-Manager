@@ -47,7 +47,7 @@ test('config multi-host menormalkan winrm dan menolak id duplikat atau tidak val
       configFile,
       JSON.stringify({
         hosts: [
-          { id: 'local', name: 'Lokal', type: 'local' },
+          { id: 'local', name: 'Local', type: 'local' },
           {
             id: 'hv-02',
             name: 'HV-02',
@@ -74,7 +74,7 @@ test('config multi-host menormalkan winrm dan menolak id duplikat atau tidak val
 
     const audit = makeAudit();
     const services = {
-      local: new FakeVmService({ id: 'local', name: 'Lokal' }),
+      local: new FakeVmService({ id: 'local', name: 'Local' }),
       'hv-02': new FakeVmService({ id: 'hv-02', name: 'HV-02' }),
       'host-c': new FakeVmService({ id: 'host-c', name: 'Host C' }),
     };
@@ -96,10 +96,10 @@ test('config multi-host menormalkan winrm dan menolak id duplikat atau tidak val
       }),
       'utf8',
     );
-    assert.throws(() => loadConfig({}, { configFile, dataDir: dir }), /duplikat/i);
+    assert.throws(() => loadConfig({}, { configFile, dataDir: dir }), /duplicate/i);
 
     fs.writeFileSync(configFile, JSON.stringify({ hosts: [{ id: 'bad id', type: 'local' }] }), 'utf8');
-    assert.throws(() => loadConfig({}, { configFile, dataDir: dir }), /tidak valid/i);
+    assert.throws(() => loadConfig({}, { configFile, dataDir: dir }), /is invalid/i);
   } finally {
     removeTempDir(dir);
   }
@@ -207,7 +207,7 @@ test('error polling di host A tidak menghentikan atau mengganggu host B', async 
   });
   const failing = {
     async snapshot() {
-      throw new Error('Host A tidak dapat dijangkau.');
+      throw new Error('Host A is unreachable.');
     },
     dispose() {},
   };
@@ -224,7 +224,7 @@ test('error polling di host A tidak menghentikan atau mengganggu host B', async 
     const stateA = manager.getState('host-a');
     const stateB = manager.getState('host-b');
     assert.equal(stateA.agentOk, false);
-    assert.match(stateA.agentError, /tidak dapat dijangkau/i);
+    assert.match(stateA.agentError, /unreachable/i);
     assert.equal(stateB.agentOk, true);
     assert.equal(stateB.agentError, null);
     assert.ok(stateB.vms.length > 0);

@@ -69,41 +69,41 @@ test('validateVmConfig menormalkan patch valid lengkap untuk VM Gen 2', () => {
     secureBootTemplate: 'MicrosoftUEFICertificateAuthority',
     bootOrder: ['DvdDrive', 'HardDrive'],
   });
-  assert.equal(summarizeConfigChanges(patch).includes('notes=diubah'), true);
-  assert.equal(summarizeConfigChanges(patch).includes('nama=Web-Baru'), true);
+  assert.equal(summarizeConfigChanges(patch).includes('notes=changed'), true);
+  assert.equal(summarizeConfigChanges(patch).includes('name=Web-Baru'), true);
 });
 
 test('validateVmConfig menolak input tidak valid dengan UserError 400', () => {
   const cases = [
-    [null, /tidak valid/i],
-    [[], /tidak valid/i],
-    [{}, /Tidak ada perubahan/i],
-    [{ unknownField: 1 }, /tidak dikenal/i],
-    [{ cpuCount: 0 }, /Jumlah CPU/i],
-    [{ cpuCount: 1.5 }, /Jumlah CPU/i],
-    [{ memoryMB: 16 }, /Memori startup/i],
+    [null, /invalid/i],
+    [[], /invalid/i],
+    [{}, /No changes/i],
+    [{ unknownField: 1 }, /Unknown configuration field/i],
+    [{ cpuCount: 0 }, /Virtual CPU count/i],
+    [{ cpuCount: 1.5 }, /Virtual CPU count/i],
+    [{ memoryMB: 16 }, /Startup memory/i],
     [{ dynamicMemory: 'ya' }, /boolean/i],
-    [{ memoryMinMB: 1 }, /Memori minimum/i],
-    [{ memoryMinMB: 4096, memoryMaxMB: 2048 }, /lebih besar atau sama dengan/i],
-    [{ memoryMB: 1024, memoryMinMB: 2048 }, /lebih besar atau sama dengan/i],
-    [{ memoryMB: 4096, memoryMaxMB: 2048 }, /lebih kecil atau sama dengan/i],
-    [{ notes: 'x'.repeat(NOTES_MAX_LENGTH + 1) }, /Catatan maksimal/i],
-    [{ automaticStartAction: 'Bang' }, /Aksi start otomatis/i],
-    [{ automaticStopAction: 'Bang' }, /Aksi stop otomatis/i],
-    [{ checkpointType: 'Bang' }, /Jenis checkpoint/i],
-    [{ adapterName: 'Ethernet' }, /switchName wajib/i],
-    [{ switchName: 's'.repeat(101) }, /Nama switch/i],
-    [{ isoPath: 'i'.repeat(501) }, /Lokasi ISO/i],
-    [{ isoPath: 123 }, /harus berupa teks/i],
-    [{ renameTo: 'Bad/Name' }, /karakter yang tidak diizinkan/i],
-    [{ renameTo: '...' }, /hanya berisi titik/i],
+    [{ memoryMinMB: 1 }, /Minimum memory/i],
+    [{ memoryMinMB: 4096, memoryMaxMB: 2048 }, /greater than or equal to/i],
+    [{ memoryMB: 1024, memoryMinMB: 2048 }, /greater than or equal to/i],
+    [{ memoryMB: 4096, memoryMaxMB: 2048 }, /less than or equal to/i],
+    [{ notes: 'x'.repeat(NOTES_MAX_LENGTH + 1) }, /Notes must be at most/i],
+    [{ automaticStartAction: 'Bang' }, /Automatic start action/i],
+    [{ automaticStopAction: 'Bang' }, /Automatic stop action/i],
+    [{ checkpointType: 'Bang' }, /Checkpoint type/i],
+    [{ adapterName: 'Ethernet' }, /switchName is required/i],
+    [{ switchName: 's'.repeat(101) }, /Switch name/i],
+    [{ isoPath: 'i'.repeat(501) }, /ISO path/i],
+    [{ isoPath: 123 }, /must be text/i],
+    [{ renameTo: 'Bad/Name' }, /aren't allowed/i],
+    [{ renameTo: '...' }, /only of dots/i],
     [{ secureBoot: 'ya' }, /boolean/i],
-    [{ secureBootTemplate: 'Unknown' }, /Template Secure Boot/i],
+    [{ secureBootTemplate: 'Unknown' }, /Secure Boot template/i],
     [{ bootOrder: 'HardDrive' }, /array/i],
-    [{ bootOrder: [] }, /1 sampai/i],
-    [{ bootOrder: Array.from({ length: BOOT_ORDER_MAX_ITEMS + 2 }, () => 'HardDrive') }, /1 sampai/i],
-    [{ bootOrder: ['Floppy'] }, /Perangkat boot/i],
-    [{ bootOrder: ['HardDrive', 'HardDrive'] }, /duplikat/i],
+    [{ bootOrder: [] }, /1 to/i],
+    [{ bootOrder: Array.from({ length: BOOT_ORDER_MAX_ITEMS + 2 }, () => 'HardDrive') }, /1 to/i],
+    [{ bootOrder: ['Floppy'] }, /Boot device/i],
+    [{ bootOrder: ['HardDrive', 'HardDrive'] }, /repeated/i],
   ];
   for (const [input, pattern] of cases) {
     assert.throws(
@@ -122,7 +122,7 @@ test('validateVmConfig menolak field firmware untuk VM Gen 1', () => {
   ]) {
     assert.throws(
       () => validateVmConfig(input, { generation: 1 }),
-      (err) => err instanceof UserError && err.status === 400 && /Generasi 2/.test(err.message),
+      (err) => err instanceof UserError && err.status === 400 && /Generation 2/.test(err.message),
     );
   }
   assert.deepEqual(validateVmConfig({ notes: 'ok' }, { generation: 1 }), { notes: 'ok' });
@@ -155,11 +155,11 @@ test('validateCreateSpec menerima opsi Secure Boot Gen 2 dan menolak untuk Gen 1
 
   assert.throws(
     () => validateCreateSpec({ ...base, generation: 1, secureBoot: false }),
-    (err) => err instanceof UserError && err.status === 400 && /Generasi 2/.test(err.message),
+    (err) => err instanceof UserError && err.status === 400 && /Generation 2/.test(err.message),
   );
   assert.throws(
     () => validateCreateSpec({ ...base, secureBootTemplate: 'Unknown' }),
-    (err) => err instanceof UserError && err.status === 400 && /Template Secure Boot/.test(err.message),
+    (err) => err instanceof UserError && err.status === 400 && /Secure Boot template/.test(err.message),
   );
 });
 
@@ -231,7 +231,7 @@ test('Manager.updateVmConfig memakai lock, audit, dan meneruskan patch ke servic
     assert.equal(audit.entries[0].target, 'Vm-1');
     assert.equal(audit.entries[0].result, 'ok');
     assert.match(audit.entries[0].detail, /cpuCount=4/);
-    assert.match(audit.entries[0].detail, /notes=diubah/);
+    assert.match(audit.entries[0].detail, /notes=changed/);
     assert.equal(manager.locks.size, 0);
 
     await manager.updateVmConfig('Vm-1', { renameTo: 'Vm-2' }, admin, '127.0.0.1');
@@ -264,7 +264,7 @@ test('Manager.updateVmConfig menolak state salah (409), Gen 1 (400), dan nama sa
   try {
     await assert.rejects(
       manager.updateVmConfig('Run-1', { cpuCount: 4 }, admin, '127.0.0.1'),
-      (err) => err instanceof UserError && err.status === 409 && /hanya dapat dilakukan saat VM Off/.test(err.message),
+      (err) => err instanceof UserError && err.status === 409 && /Turn off VM '[^']+' to change/.test(err.message),
     );
     await assert.rejects(
       manager.updateVmConfig('Run-1', { memoryMB: 2048 }, admin, '127.0.0.1'),
@@ -272,11 +272,11 @@ test('Manager.updateVmConfig menolak state salah (409), Gen 1 (400), dan nama sa
     );
     await assert.rejects(
       manager.updateVmConfig('Old-1', { secureBoot: false }, admin, '127.0.0.1'),
-      (err) => err instanceof UserError && err.status === 400 && /Generasi 2/.test(err.message),
+      (err) => err instanceof UserError && err.status === 400 && /Generation 2/.test(err.message),
     );
     await assert.rejects(
       manager.updateVmConfig('Off-1', { renameTo: 'off-1' }, admin, '127.0.0.1'),
-      (err) => err instanceof UserError && err.status === 400 && /berbeda/.test(err.message),
+      (err) => err instanceof UserError && err.status === 400 && /must be different/.test(err.message),
     );
     assert.equal(calls.length, 0);
 

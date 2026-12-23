@@ -29,7 +29,7 @@ function ToastBridge() {
 function BootScreen() {
   return (
     <VStack className="boot-screen" hAlign="center" vAlign="center" gap={4}>
-      <Spinner size="lg" label="Memuat HyperV Web Manager…" />
+      <Spinner size="lg" label="Loading HyperV Web Manager…" />
     </VStack>
   );
 }
@@ -41,13 +41,13 @@ function BootError({ message, onRetry }) {
         <VStack gap={4} hAlign="center">
           <VStack gap={1} hAlign="center">
             <Heading level={1}>HyperV Web Manager</Heading>
-            <Text type="supporting">Gagal terhubung ke server</Text>
+            <Text type="supporting">Couldn't connect to the server</Text>
           </VStack>
           <Text type="body" className="text-error">
             {message}
           </Text>
           <Button
-            label="Coba Lagi"
+            label="Try again"
             variant="primary"
             size="lg"
             icon={<RefreshCw size={16} />}

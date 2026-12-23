@@ -11,6 +11,18 @@ function error(code, message) {
   return new AgentError(code, message);
 }
 
+function storageSettings(rootPath) {
+  const root = String(rootPath || '').replace(/[\\/]+$/, '');
+  return {
+    rootPath: root,
+    virtualMachinePath: `${root}\\VMs`,
+    virtualHardDiskPath: `${root}\\Virtual Hard Disks`,
+    imagePath: `${root}\\Images`,
+    isManagedRoot: Boolean(root),
+    volume: { name: 'D:', label: 'VMs', total: 500 * GB, free: 320 * GB, used: 180 * GB },
+  };
+}
+
 function seedVms(hostId) {
   const now = new Date('2026-01-01T00:00:00.000Z').toISOString();
   return [
@@ -94,6 +106,7 @@ export class FakeVmService {
     this.actionDelayMs = Math.max(0, Number(options.actionDelayMs) || Number(hostConfig.actionDelayMs) || 0);
     this.seed = 0;
     this.checkpointSeq = 1;
+    this.storageSettings = storageSettings(`D:\\Hyper-V\\${this.hostId}`);
     this.vms = new Map();
     for (const vm of seedVms(this.hostId)) {
       this.vms.set(vm.name.toLowerCase(), vm);
@@ -108,7 +121,7 @@ export class FakeVmService {
 
   _find(vmName) {
     const vm = this.vms.get(String(vmName || '').toLowerCase());
-    if (!vm) throw error('NOT_FOUND', `VM '${vmName}' tidak ditemukan.`);
+    if (!vm) throw error('NOT_FOUND', `VM '${vmName}' not found.`);
     return vm;
   }
 
@@ -244,7 +257,7 @@ export class FakeVmService {
         vm.state = 'Saved';
         return { message: `State VM '${vm.name}' disimpan.` };
       default:
-        throw error('INVALID_INPUT', `Aksi '${action}' tidak dikenal.`);
+        throw error('INVALID_INPUT', `Unknown action '${action}'.`);
     }
   }
 
@@ -267,25 +280,55 @@ export class FakeVmService {
         parentId: vm.checkpoints.length ? vm.checkpoints[vm.checkpoints.length - 1].id : null,
       };
       vm.checkpoints.push(cp);
-      return { message: `Checkpoint '${cp.name}' dibuat.`, checkpointName: cp.name, checkpointId: cp.id };
+      return { message: `Checkpoint '${cp.name}' was created.`, checkpointName: cp.name, checkpointId: cp.id };
     }
     const idx = vm.checkpoints.findIndex((cp) => String(cp.id) === String(id));
-    if (idx === -1) throw error('NOT_FOUND', `Checkpoint '${id}' tidak ditemukan.`);
+    if (idx === -1) throw error('NOT_FOUND', `Checkpoint '${id}' not found.`);
     if (op === 'apply') {
       const cp = vm.checkpoints[idx];
       return { message: `Checkpoint '${cp.name}' diterapkan.` };
     }
     if (op === 'delete') {
       const [cp] = vm.checkpoints.splice(idx, 1);
-      return { message: `Checkpoint '${cp.name}' dihapus.` };
+      return { message: `Checkpoint '${cp.name}' was deleted.` };
     }
-    throw error('INVALID_INPUT', `Operasi checkpoint '${op}' tidak dikenal.`);
+    throw error('INVALID_INPUT', `Unknown checkpoint operation '${op}'.`);
+  }
+
+  async getStorageSettings() {
+    return { ...this.storageSettings };
+  }
+
+  async getImages() {
+    await this._delay();
+    return {
+      imagePath: this.storageSettings.imagePath,
+      images: [
+        {
+          id: 'ubuntu-server-24.04-lts/disk.vhdx',
+          name: 'ubuntu-server-24.04-lts',
+          path: `${this.storageSettings.imagePath}\\ubuntu-server-24.04-lts\\disk.vhdx`,
+          sizeBytes: 6 * GB,
+          diskSizeGB: 60,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    };
+  }
+
+  async setStorageSettings(rootPath) {
+    await this._delay();
+    this.storageSettings = storageSettings(rootPath);
+    return {
+      message: `Default storage locations were updated to '${this.storageSettings.rootPath}'.`,
+      settings: { ...this.storageSettings },
+    };
   }
 
   async createVm(spec) {
     await this._delay();
     const key = String(spec.name || '').toLowerCase();
-    if (this.vms.has(key)) throw error('CONFLICT', `VM dengan nama '${spec.name}' sudah ada.`);
+    if (this.vms.has(key)) throw error('CONFLICT', `A VM named '${spec.name}' already exists.`);
     const vm = {
       name: spec.name,
       generation: spec.generation,
@@ -314,7 +357,7 @@ export class FakeVmService {
       createdAt: new Date().toISOString(),
     };
     this.vms.set(key, vm);
-    return { vmName: vm.name, message: `VM '${vm.name}' berhasil dibuat.` };
+    return { vmName: vm.name, message: `VM '${vm.name}' was created.` };
   }
 
   async updateVmConfig(vmName, patch = {}) {
@@ -325,7 +368,7 @@ export class FakeVmService {
     if (patch.renameTo) {
       const targetKey = String(patch.renameTo).toLowerCase();
       if (targetKey !== oldKey && this.vms.has(targetKey)) {
-        throw error('CONFLICT', `VM dengan nama '${patch.renameTo}' sudah ada.`);
+        throw error('CONFLICT', `A VM named '${patch.renameTo}' already exists.`);
       }
       this.vms.delete(oldKey);
       vm.name = patch.renameTo;
@@ -350,7 +393,7 @@ export class FakeVmService {
     if (patch.secureBoot !== undefined) vm.secureBoot = Boolean(patch.secureBoot);
     if (patch.secureBootTemplate !== undefined) vm.secureBootTemplate = patch.secureBootTemplate;
     if (patch.bootOrder !== undefined) vm.bootOrder = [...patch.bootOrder];
-    return { message: `Konfigurasi VM '${newName}' diperbarui.`, vmName: newName };
+    return { message: `VM '${newName}' settings were updated.`, vmName: newName };
   }
 
   async deleteVm(vmName, deleteVhds = false) {
@@ -358,7 +401,7 @@ export class FakeVmService {
     await this._delay();
     this.vms.delete(vm.name.toLowerCase());
     return {
-      message: `VM '${vm.name}' dihapus${deleteVhds ? ' beserta file disknya' : ''}.`,
+      message: `VM '${vm.name}' was deleted${deleteVhds ? ' with its disk files' : ''}.`,
     };
   }
 

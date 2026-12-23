@@ -73,6 +73,35 @@ function normalizeStorageVolume(volume) {
   };
 }
 
+export function normalizeStorageSettings(data) {
+  const rootPath = String(data?.rootPath ?? '');
+  const fallbackImagePath = rootPath
+    ? `${rootPath.replace(/[\\/]+$/, '')}\\Images`
+    : '';
+  return {
+    rootPath,
+    virtualMachinePath: String(data?.virtualMachinePath ?? ''),
+    virtualHardDiskPath: String(data?.virtualHardDiskPath ?? ''),
+    imagePath: String(data?.imagePath || fallbackImagePath),
+    isManagedRoot: Boolean(data?.isManagedRoot) && rootPath !== '',
+    volume: data?.volume ? normalizeStorageVolume(data.volume) : null,
+  };
+}
+
+export function normalizeImageCatalog(data) {
+  return {
+    imagePath: String(data?.imagePath ?? ''),
+    images: toArray(data?.images).map((image) => ({
+      id: String(image?.id ?? ''),
+      name: String(image?.name ?? ''),
+      path: String(image?.path ?? ''),
+      sizeBytes: Math.max(0, num(image?.sizeBytes)),
+      diskSizeGB: Math.max(0, num(image?.diskSizeGB)),
+      updatedAt: image?.updatedAt ? String(image.updatedAt) : null,
+    })),
+  };
+}
+
 export function normalizeSnapshot(data) {
   const hostRaw = data?.host || {};
   const host = {
@@ -167,14 +196,14 @@ export class Agent {
   }
 
   _spawn() {
-    if (this.disposed) throw new AgentError('AGENT_EXITED', 'Server dihentikan.');
+    if (this.disposed) throw new AgentError('AGENT_EXITED', 'Server stopped.');
     if (this.child) return this.child;
     const now = this.now();
     if (this.nextSpawnAt > now) {
       const waitSec = Math.max(1, Math.ceil((this.nextSpawnAt - now) / 1000));
       throw new AgentError(
         'AGENT_BUSY',
-        `Agent PowerShell sedang menunggu untuk dimulai ulang (sekitar ${waitSec} dtk).`,
+        `PowerShell agent is waiting to restart (about ${waitSec}s).`,
       );
     }
     let child;
@@ -186,7 +215,7 @@ export class Agent {
       );
     } catch (err) {
       this._recordSpawnFailure();
-      throw new AgentError('AGENT_EXITED', `Gagal menjalankan PowerShell: ${err.message}`);
+      throw new AgentError('AGENT_EXITED', `Couldn't start PowerShell: ${err.message}`);
     }
     this.child = child;
     this.stderr = '';
@@ -200,11 +229,11 @@ export class Agent {
     });
     child.stdin.on('error', () => {});
     child.on('error', (err) =>
-      this._onExit(child, `Gagal menjalankan PowerShell: ${err.message}`, { code: 'AGENT_EXITED' }),
+      this._onExit(child, `Couldn't start PowerShell: ${err.message}`, { code: 'AGENT_EXITED' }),
     );
     child.on('exit', (code, signal) => {
       const detail = this.stderr.trim() || this.lastLine.trim();
-      const reason = `Agent PowerShell berhenti (kode ${code ?? signal ?? '?'})${detail ? `: ${detail}` : ''}`;
+      const reason = `PowerShell agent exited (code ${code ?? signal ?? '?'})${detail ? `: ${detail}` : ''}`;
       this._onExit(child, reason);
     });
     return child;
@@ -236,7 +265,7 @@ export class Agent {
       entry.settled = true;
       entry.status = 'done';
       if (msg.ok) entry.resolve(msg.data);
-      else entry.reject(new AgentError(msg.code || 'INTERNAL', msg.error || 'Kesalahan PowerShell tidak diketahui.'));
+      else entry.reject(new AgentError(msg.code || 'INTERNAL', msg.error || 'Unknown PowerShell error.'));
     }
     this._drain();
   }
@@ -249,14 +278,14 @@ export class Agent {
       entry.reject(
         new AgentError(
           'INDETERMINATE',
-          `Timeout menunggu respon agent PowerShell (${entry.cmd}). Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`,
+          `Timed out waiting for the PowerShell agent (${entry.cmd}). The outcome is unknown; check the VM state before trying again.`,
           { indeterminate: true, command: entry.cmd },
         ),
       );
       return;
     }
     entry.reject(
-      new AgentError('AGENT_TIMEOUT', `Timeout menunggu respon agent PowerShell (${entry.cmd}).`, {
+      new AgentError('AGENT_TIMEOUT', `Timed out waiting for the PowerShell agent (${entry.cmd}).`, {
         command: entry.cmd,
       }),
     );
@@ -309,7 +338,7 @@ export class Agent {
           running.reject(
             new AgentError(
               'INDETERMINATE',
-              `${reason} Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`,
+              `${reason} The outcome is unknown; check the VM state before trying again.`,
               { indeterminate: true, command: running.cmd },
             ),
           );
@@ -333,12 +362,12 @@ export class Agent {
   request(cmd, args, timeoutMs = 15000, options = {}) {
     return new Promise((resolve, reject) => {
       if (this.disposed) {
-        reject(new AgentError('AGENT_EXITED', 'Server dihentikan.', { command: cmd }));
+        reject(new AgentError('AGENT_EXITED', 'Server stopped.', { command: cmd }));
         return;
       }
       if (this.queue.length >= this.maxQueue) {
         reject(
-          new AgentError('AGENT_BUSY', `Agent PowerShell sibuk; antrean penuh untuk perintah (${cmd}).`, {
+          new AgentError('AGENT_BUSY', `PowerShell agent is busy; the queue is full (${cmd}).`, {
             command: cmd,
           }),
         );
@@ -393,7 +422,7 @@ export class Agent {
         entry.settled = true;
         entry.status = 'done';
         entry.reject(
-          new AgentError('AGENT_EXITED', `Gagal mengirim perintah ke agent PowerShell: ${err.message}`, {
+          new AgentError('AGENT_EXITED', `Couldn't send the command to the PowerShell agent: ${err.message}`, {
             command: entry.cmd,
           }),
         );
@@ -402,7 +431,7 @@ export class Agent {
     }
   }
 
-  kill(reason = 'Agent PowerShell dihentikan.') {
+  kill(reason = 'PowerShell agent stopped.') {
     const child = this.child;
     this.child = null;
     const entries = [];
@@ -423,7 +452,7 @@ export class Agent {
         entry.reject(
           new AgentError(
             'INDETERMINATE',
-            `${reason} Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.`,
+            `${reason} The outcome is unknown; check the VM state before trying again.`,
             { indeterminate: true, command: entry.cmd },
           ),
         );
@@ -440,7 +469,7 @@ export class Agent {
 
   dispose() {
     this.disposed = true;
-    this.kill('Server dihentikan.');
+    this.kill('Server stopped.');
   }
 }
 
@@ -469,7 +498,7 @@ function runOpsScript(scriptPath, payload, timeoutMs) {
       reject(
         new AgentError(
           'INDETERMINATE',
-          'Operasi timeout, proses PowerShell dihentikan. Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.',
+          'The operation timed out and the PowerShell process was stopped. The outcome is unknown; check the VM state before trying again.',
           { indeterminate: true },
         ),
       );
@@ -486,7 +515,7 @@ function runOpsScript(scriptPath, payload, timeoutMs) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      reject(new AgentError('INTERNAL', `Gagal menjalankan PowerShell: ${err.message}`));
+      reject(new AgentError('INTERNAL', `Couldn't start PowerShell: ${err.message}`));
     });
     child.on('close', (code) => {
       if (finished) return;
@@ -504,14 +533,14 @@ function runOpsScript(scriptPath, payload, timeoutMs) {
         } catch {}
       }
       if (!parsed) {
-        const detail = stderr.trim() || stdout.trim().slice(-600) || 'Tidak ada output.';
-        reject(new AgentError('INTERNAL', `Operasi gagal dijalankan (kode ${code ?? '?'}): ${detail}`));
+        const detail = stderr.trim() || stdout.trim().slice(-600) || 'No output.';
+        reject(new AgentError('INTERNAL', `Couldn't run the operation (code ${code ?? '?'}): ${detail}`));
         return;
       }
       if (parsed.ok) {
         resolve(parsed.data || {});
       } else {
-        reject(new AgentError(parsed.code || 'INTERNAL', parsed.error || 'Operasi gagal.'));
+        reject(new AgentError(parsed.code || 'INTERNAL', parsed.error || 'The operation failed.'));
       }
     });
   });
@@ -560,12 +589,12 @@ function runWinrmScript(winrmScript, connection, scriptPath, payload, timeoutMs,
         reject(
           new AgentError(
             'INDETERMINATE',
-            'Operasi remote timeout, proses PowerShell dihentikan. Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.',
+            'The remote operation timed out and the PowerShell process was stopped. The outcome is unknown; check the VM state before trying again.',
             { indeterminate: true },
           ),
         );
       } else {
-        reject(new AgentError('TIMEOUT', 'Timeout menunggu host remote melalui WinRM.'));
+        reject(new AgentError('TIMEOUT', 'Timed out waiting for the remote host over WinRM.'));
       }
     }, timeoutMs);
 
@@ -580,7 +609,7 @@ function runWinrmScript(winrmScript, connection, scriptPath, payload, timeoutMs,
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      reject(new AgentError('INTERNAL', `Gagal menjalankan PowerShell: ${err.message}`));
+      reject(new AgentError('INTERNAL', `Couldn't start PowerShell: ${err.message}`));
     });
     child.on('close', (code, signal) => {
       if (finished) return;
@@ -598,14 +627,14 @@ function runWinrmScript(winrmScript, connection, scriptPath, payload, timeoutMs,
         } catch {}
       }
       if (!parsed) {
-        const detail = stderr.trim() || stdout.trim().slice(-600) || `kode ${code ?? signal ?? '?'}`;
-        reject(new AgentError('INTERNAL', `Operasi remote gagal dijalankan: ${detail}`));
+        const detail = stderr.trim() || stdout.trim().slice(-600) || `code ${code ?? signal ?? '?'}`;
+        reject(new AgentError('INTERNAL', `Couldn't run the remote operation: ${detail}`));
         return;
       }
       if (parsed.ok) {
         resolve(parsed.data ?? {});
       } else {
-        reject(new AgentError(parsed.code || 'INTERNAL', parsed.error || 'Operasi remote gagal.'));
+        reject(new AgentError(parsed.code || 'INTERNAL', parsed.error || 'The remote operation failed.'));
       }
     });
   });
@@ -620,7 +649,7 @@ class WinrmAgent {
   }
 
   async request(cmd, args, timeoutMs = 15000, options = {}) {
-    if (this.disposed) throw new AgentError('AGENT_EXITED', 'Server dihentikan.', { command: cmd });
+    if (this.disposed) throw new AgentError('AGENT_EXITED', 'Server stopped.', { command: cmd });
     const write = options.write != null ? Boolean(options.write) : cmd === 'action';
     const data = await runWinrmScript(
       this.winrmScript,
@@ -714,7 +743,29 @@ export class HyperVService {
   }
 
   async createVm(spec) {
-    return this.runOps({ op: 'create-vm', spec }, 180000, { write: true });
+    return this.runOps({ op: 'create-vm', spec }, 600000, { write: true });
+  }
+
+  async getStorageSettings() {
+    const data = await this.runOps({ op: 'storage-settings-get' }, 30000, { write: false });
+    return normalizeStorageSettings(data);
+  }
+
+  async getImages() {
+    const data = await this.runOps({ op: 'image-list' }, 30000, { write: false });
+    return normalizeImageCatalog(data);
+  }
+
+  async setStorageSettings(rootPath) {
+    const data = await this.runOps(
+      { op: 'storage-settings-set', rootPath },
+      120000,
+      { write: true },
+    );
+    return {
+      message: String(data?.message ?? ''),
+      settings: normalizeStorageSettings(data?.settings),
+    };
   }
 
   async updateVmConfig(vmName, config) {
@@ -722,7 +773,7 @@ export class HyperVService {
   }
 
   async deleteVm(vmName, deleteVhds = false) {
-    return this.runOps({ op: 'delete-vm', vmName, deleteVhds: Boolean(deleteVhds) }, 120000, { write: true });
+    return this.runOps({ op: 'delete-vm', vmName, deleteVhds: deleteVhds === true }, 120000, { write: true });
   }
 
   dispose() {

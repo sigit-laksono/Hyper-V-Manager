@@ -25,7 +25,7 @@ export default memo(function Banners() {
       {showAgent ? (
         <Banner
           status="error"
-          title={hostName ? `Hyper-V tidak dapat diakses (${hostName})` : 'Hyper-V tidak dapat diakses'}
+          title={hostName ? `Can't reach Hyper-V (${hostName})` : "Can't reach Hyper-V"}
           description={agentError}
         />
       ) : null}
@@ -33,8 +33,8 @@ export default memo(function Banners() {
         <Banner
           status="info"
           icon={<Eye size={16} />}
-          title="Mode lihat saja"
-          description="Akun Anda (viewer) hanya dapat memantau status VM dan aktivitas. Semua tombol kendali disembunyikan."
+          title="View only"
+          description="Your account (viewer) can only monitor VM status and activity. All controls are hidden."
         />
       ) : null}
     </VStack>

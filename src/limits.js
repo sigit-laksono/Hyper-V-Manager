@@ -10,6 +10,9 @@ export const MEMORY_MAX_MB = 4194304;
 export const DISK_MIN_GB = 1;
 export const DISK_MAX_GB = 65536;
 export const STORAGE_PATH_MAX_LENGTH = 500;
+// Root storage dibatasi lebih pendek karena subfolder ditambahkan di belakangnya.
+export const STORAGE_ROOT_MAX_LENGTH = 400;
+export const IMAGE_ID_MAX_LENGTH = 160;
 export const SWITCH_NAME_MAX_LENGTH = 100;
 export const ADAPTER_NAME_MAX_LENGTH = 100;
 export const ISO_PATH_MAX_LENGTH = 500;
@@ -38,6 +41,8 @@ export const LIMITS = Object.freeze({
   DISK_MIN_GB,
   DISK_MAX_GB,
   STORAGE_PATH_MAX_LENGTH,
+  STORAGE_ROOT_MAX_LENGTH,
+  IMAGE_ID_MAX_LENGTH,
   SWITCH_NAME_MAX_LENGTH,
   ADAPTER_NAME_MAX_LENGTH,
   ISO_PATH_MAX_LENGTH,

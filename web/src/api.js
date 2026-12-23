@@ -1,6 +1,6 @@
 export const DEFAULT_TIMEOUT_MS = 15000;
 export const VM_ACTION_TIMEOUT_MS = 150000;
-export const VM_LONG_OPERATION_TIMEOUT_MS = 320000;
+export const VM_LONG_OPERATION_TIMEOUT_MS = 600000;
 
 export class ApiError extends Error {
   constructor(message, status = 0, lock = null, code = null, indeterminate = false) {
@@ -54,16 +54,16 @@ export async function api(method, url, body, { timeoutMs = DEFAULT_TIMEOUT_MS, s
   } catch {
     if (timedOut) {
       throw new ApiError(
-        'Waktu permintaan habis. Server tidak merespons dalam batas waktu.',
+        'The request timed out. The server did not respond in time.',
         0,
         null,
         'TIMEOUT',
       );
     }
     if (signal?.aborted) {
-      throw new ApiError('Permintaan dibatalkan.', 0, null, 'ABORTED');
+      throw new ApiError('The request was cancelled.', 0, null, 'ABORTED');
     }
-    throw new ApiError('Tidak dapat terhubung ke server. Periksa koneksi jaringan Anda.', 0);
+    throw new ApiError("Couldn't connect to the server. Check your network connection.", 0);
   } finally {
     if (timer) clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
@@ -82,7 +82,7 @@ export async function api(method, url, body, { timeoutMs = DEFAULT_TIMEOUT_MS, s
       hooks.onUnauthorized?.();
     }
     throw new ApiError(
-      data?.error || `Permintaan gagal (HTTP ${res.status}).`,
+      data?.error || `Request failed (HTTP ${res.status}).`,
       res.status,
       data?.lock || null,
       data?.code || null,

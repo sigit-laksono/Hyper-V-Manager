@@ -27,7 +27,7 @@ export const BOOT_DEVICE_OPTIONS = [
 ];
 
 export const AUTOMATIC_START_OPTIONS = [
-  { value: 'None', label: 'None (tidak ada)' },
+  { value: 'None', label: 'None' },
   { value: 'StartIfRunning', label: 'Start if running' },
   { value: 'Start', label: 'Start' },
 ];
@@ -62,24 +62,24 @@ export function bootDeviceLabel(value) {
 
 // tone dipakai untuk kelas warna tile/ikon (lihat app.css: .tone-*)
 export const STATE_META = {
-  Running: { label: 'Berjalan', badge: 'success', tone: 'green', dot: 'success', icon: Play },
-  Starting: { label: 'Memulai…', badge: 'info', tone: 'blue', dot: 'accent', icon: RotateCw, spin: true },
-  Resuming: { label: 'Melanjutkan…', badge: 'info', tone: 'blue', dot: 'accent', icon: RotateCw, spin: true },
-  Off: { label: 'Mati', badge: 'neutral', tone: 'gray', dot: 'neutral', icon: Server },
-  Stopped: { label: 'Berhenti', badge: 'neutral', tone: 'gray', dot: 'neutral', icon: Server },
-  Stopping: { label: 'Menghentikan…', badge: 'warning', tone: 'amber', dot: 'warning', icon: RotateCw, spin: true },
-  Paused: { label: 'Dijeda', badge: 'warning', tone: 'amber', dot: 'warning', icon: Pause },
-  PausedCritical: { label: 'Dijeda (kritis)', badge: 'warning', tone: 'amber', dot: 'warning', icon: Pause },
-  Pausing: { label: 'Menjeda…', badge: 'warning', tone: 'amber', dot: 'warning', icon: RotateCw, spin: true },
-  Saved: { label: 'Tersimpan', badge: 'info', tone: 'gray', dot: 'accent', icon: Save },
-  SavedCritical: { label: 'Tersimpan (kritis)', badge: 'info', tone: 'gray', dot: 'accent', icon: Save },
-  Saving: { label: 'Menyimpan…', badge: 'info', tone: 'gray', dot: 'accent', icon: RotateCw, spin: true },
+  Running: { label: 'Running', badge: 'success', tone: 'green', dot: 'success', icon: Play },
+  Starting: { label: 'Starting…', badge: 'info', tone: 'blue', dot: 'accent', icon: RotateCw, spin: true },
+  Resuming: { label: 'Resuming…', badge: 'info', tone: 'blue', dot: 'accent', icon: RotateCw, spin: true },
+  Off: { label: 'Off', badge: 'neutral', tone: 'gray', dot: 'neutral', icon: Server },
+  Stopped: { label: 'Stopped', badge: 'neutral', tone: 'gray', dot: 'neutral', icon: Server },
+  Stopping: { label: 'Stopping…', badge: 'warning', tone: 'amber', dot: 'warning', icon: RotateCw, spin: true },
+  Paused: { label: 'Paused', badge: 'warning', tone: 'amber', dot: 'warning', icon: Pause },
+  PausedCritical: { label: 'Paused (critical)', badge: 'warning', tone: 'amber', dot: 'warning', icon: Pause },
+  Pausing: { label: 'Pausing…', badge: 'warning', tone: 'amber', dot: 'warning', icon: RotateCw, spin: true },
+  Saved: { label: 'Saved', badge: 'info', tone: 'gray', dot: 'accent', icon: Save },
+  SavedCritical: { label: 'Saved (critical)', badge: 'info', tone: 'gray', dot: 'accent', icon: Save },
+  Saving: { label: 'Saving…', badge: 'info', tone: 'gray', dot: 'accent', icon: RotateCw, spin: true },
 };
 
 export function stateMeta(state) {
   return (
     STATE_META[state] || {
-      label: String(state || 'Tidak diketahui'),
+      label: String(state || 'Unknown'),
       badge: 'neutral',
       tone: 'gray',
       dot: 'neutral',
@@ -103,11 +103,11 @@ export function bucketOf(state) {
 }
 
 export const FILTERS = [
-  { key: 'all', label: 'Semua' },
-  { key: 'running', label: 'Berjalan' },
-  { key: 'paused', label: 'Dijeda' },
-  { key: 'saved', label: 'Tersimpan' },
-  { key: 'off', label: 'Mati' },
+  { key: 'all', label: 'All' },
+  { key: 'running', label: 'Running' },
+  { key: 'paused', label: 'Paused' },
+  { key: 'saved', label: 'Saved' },
+  { key: 'off', label: 'Off' },
 ];
 
 export const ACTION_UI = {
@@ -141,7 +141,7 @@ export const DRAWER_ACTIONS = {
 
 export const CONFIRM_ACTIONS = ['shutdown', 'turnoff', 'restart', 'reset', 'save'];
 
-export const ROLE_LABELS = { admin: 'Administrator', viewer: 'Viewer (hanya lihat)' };
+export const ROLE_LABELS = { admin: 'Administrator', viewer: 'Viewer (read-only)' };
 
 export const ROLE_OPTIONS = [
   { value: 'admin', label: ROLE_LABELS.admin },
@@ -149,23 +149,23 @@ export const ROLE_OPTIONS = [
 ];
 
 export const ACTIVITY_PHRASE = {
-  'vm.start': 'menjalankan VM',
-  'vm.shutdown': 'mengirim shutdown ke',
-  'vm.turnoff': 'mematikan paksa',
-  'vm.restart': 'me-restart',
-  'vm.reset': 'me-reset',
-  'vm.pause': 'menjeda',
-  'vm.resume': 'melanjutkan',
-  'vm.save': 'menyimpan state',
-  'vm.create': 'membuat VM',
-  'vm.config': 'mengubah konfigurasi',
-  'vm.delete': 'menghapus VM',
-  'checkpoint.create': 'membuat checkpoint',
-  'checkpoint.apply': 'menerapkan checkpoint',
-  'checkpoint.delete': 'menghapus checkpoint',
-  'user.add': 'menambahkan pengguna',
-  'user.role': 'mengubah peran',
-  'user.password_reset': 'mereset password',
-  'user.remove': 'menghapus pengguna',
-  'auth.password_change': 'mengganti password',
+  'vm.start': 'started VM',
+  'vm.shutdown': 'sent shutdown to',
+  'vm.turnoff': 'turned off',
+  'vm.restart': 'restarted',
+  'vm.reset': 'reset',
+  'vm.pause': 'paused',
+  'vm.resume': 'resumed',
+  'vm.save': 'saved the state of',
+  'vm.create': 'created VM',
+  'vm.config': 'changed the configuration of',
+  'vm.delete': 'deleted VM',
+  'checkpoint.create': 'created a checkpoint on',
+  'checkpoint.apply': 'applied a checkpoint on',
+  'checkpoint.delete': 'deleted a checkpoint on',
+  'user.add': 'added user',
+  'user.role': 'changed the role of',
+  'user.password_reset': 'reset the password of',
+  'user.remove': 'removed user',
+  'auth.password_change': 'changed the password of',
 };

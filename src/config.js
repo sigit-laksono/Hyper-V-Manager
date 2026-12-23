@@ -33,7 +33,7 @@ export const DEFAULT_CONFIG = {
 
 export const DEFAULT_HOST = Object.freeze({
   id: 'local',
-  name: 'Hyper-V Lokal',
+  name: 'Local Hyper-V',
   type: 'local',
 });
 
@@ -42,23 +42,23 @@ const HOST_TYPES = Object.freeze(['local', 'winrm']);
 
 function normalizeHostConfig(raw, index) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error(`hosts[${index}] harus berupa objek.`);
+    throw new Error(`hosts[${index}] must be an object.`);
   }
   const id = String(raw.id ?? '').trim();
   if (!HOST_ID_RE.test(id)) {
     throw new Error(
-      `hosts[${index}].id '${id || '(kosong)'}' tidak valid (1-32 karakter huruf/angka/_/-, diawali huruf/angka).`,
+      `hosts[${index}].id '${id || '(empty)'}' is invalid (1-32 letters, digits, _ or -, starting with a letter or digit).`,
     );
   }
   const type = String(raw.type ?? 'local').trim().toLowerCase();
   if (!HOST_TYPES.includes(type)) {
-    throw new Error(`hosts[${index}].type '${type}' tidak dikenal (gunakan local atau winrm).`);
+    throw new Error(`hosts[${index}].type '${type}' is unknown (use local or winrm).`);
   }
   const name = String(raw.name ?? '').trim() || (type === 'local' ? DEFAULT_HOST.name : id);
   const host = { id, name, type };
   if (type === 'winrm') {
     const computerName = String(raw.computerName ?? '').trim();
-    if (!computerName) throw new Error(`hosts[${index}].computerName wajib diisi untuk host winrm.`);
+    if (!computerName) throw new Error(`hosts[${index}].computerName is required for winrm hosts.`);
     host.computerName = computerName;
     host.useSsl = Boolean(raw.useSsl);
     if (raw.port !== undefined && raw.port !== null && raw.port !== '') {
@@ -92,7 +92,7 @@ export function normalizeHostConfigs(rawHosts) {
   const seen = new Set();
   for (const host of hosts) {
     const key = host.id.toLowerCase();
-    if (seen.has(key)) throw new Error(`Id host '${host.id}' duplikat di config.json.`);
+    if (seen.has(key)) throw new Error(`Duplicate host id '${host.id}' in config.json.`);
     seen.add(key);
   }
   return hosts;
@@ -130,10 +130,10 @@ export function loadConfig(overrides = {}, options = {}) {
     try {
       fileConfig = JSON.parse(fs.readFileSync(configFile, 'utf8'));
       if (!fileConfig || typeof fileConfig !== 'object' || Array.isArray(fileConfig)) {
-        throw new Error('isi file harus berupa objek JSON');
+        throw new Error('file content must be a JSON object');
       }
     } catch (err) {
-      throw new Error(`Gagal membaca config.json: ${err.message}`, { cause: err });
+      throw new Error(`Couldn't read config.json: ${err.message}`, { cause: err });
     }
   } else {
     try {
@@ -162,7 +162,7 @@ export function loadConfig(overrides = {}, options = {}) {
   try {
     merged.hosts = normalizeHostConfigs(merged.hosts);
   } catch (err) {
-    throw new Error(`Gagal membaca config.json: ${err.message}`, { cause: err });
+    throw new Error(`Couldn't read config.json: ${err.message}`, { cause: err });
   }
   const requestedDefault = String(merged.defaultHostId ?? '').trim();
   const matchedDefault = merged.hosts.find((h) => h.id === requestedDefault);

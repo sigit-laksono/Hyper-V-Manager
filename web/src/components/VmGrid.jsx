@@ -21,7 +21,6 @@ import {
   Server,
 } from 'lucide-react';
 import { ACTION_UI, bucketOf, FILTERS, stateMeta } from '../constants.js';
-import { fmtTime } from '../format.js';
 import { store } from '../store.js';
 import { VmCard } from './VmCard.jsx';
 import { shallowEqual, useStoreSelector } from './useStoreState.js';
@@ -29,10 +28,10 @@ import { shallowEqual, useStoreSelector } from './useStoreState.js';
 const FILTER_OPTIONS = FILTERS.map((f) => ({ value: f.key, label: f.label }));
 
 const SORT_OPTIONS = [
-  { value: 'name', label: 'Nama' },
+  { value: 'name', label: 'Name' },
   { value: 'state', label: 'Status' },
   { value: 'cpu', label: 'CPU' },
-  { value: 'memory', label: 'Memori' },
+  { value: 'memory', label: 'Memory' },
   { value: 'uptime', label: 'Uptime' },
 ];
 
@@ -41,7 +40,7 @@ const BULK_ACTIONS = ['start', 'shutdown', 'pause', 'resume'];
 function compareVm(a, b, sort) {
   switch (sort) {
     case 'state':
-      return stateMeta(a.state).label.localeCompare(stateMeta(b.state).label, 'id', {
+      return stateMeta(a.state).label.localeCompare(stateMeta(b.state).label, 'en', {
         numeric: true,
         sensitivity: 'base',
       });
@@ -55,7 +54,7 @@ function compareVm(a, b, sort) {
     case 'uptime':
       return (Number(a.uptimeMs) || 0) - (Number(b.uptimeMs) || 0);
     default:
-      return String(a.name).localeCompare(String(b.name), 'id', {
+      return String(a.name).localeCompare(String(b.name), 'en', {
         numeric: true,
         sensitivity: 'base',
       });
@@ -98,15 +97,41 @@ const selectVmToolbar = (state) => ({
   bulkBusy: state.bulkBusy,
 });
 
-const selectUpdatedAt = (state) => state.state.updatedAt;
+const selectPageActions = (state) => ({
+  updatedAt: state.state.updatedAt || null,
+  role: state.me?.role || '',
+});
 
-function LastUpdated() {
-  const updatedAt = useStoreSelector(selectUpdatedAt);
-  if (!updatedAt) return null;
+// Kepala halaman Virtual Machine: waktu pembaruan + tombol Buat VM (admin).
+export function VmPageActions() {
+  const { updatedAt, role } = useStoreSelector(selectPageActions, shallowEqual);
+  const time = updatedAt
+    ? new Date(updatedAt).toLocaleTimeString('en-GB', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+    : null;
   return (
-    <Text type="supporting" className="mono toolbar-updated">
-      Diperbarui {fmtTime(updatedAt)}
-    </Text>
+    <HStack gap={4} vAlign="center">
+      {time ? (
+        <Text as="span" type="supporting" className="toolbar-updated">
+          Updated{' '}
+          <Text as="span" type="supporting" className="mono">
+            {time}
+          </Text>
+        </Text>
+      ) : null}
+      {role === 'admin' ? (
+        <Button
+          label="Create VM"
+          variant="primary"
+          size="sm"
+          icon={<Plus size={16} />}
+          onClick={() => store.openCreateModal()}
+        />
+      ) : null}
+    </HStack>
   );
 }
 
@@ -121,13 +146,13 @@ export const VmToolbar = memo(function VmToolbar() {
 
   return (
     <VStack className="toolbar" gap={3}>
-      <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap" className="toolbar-top">
+      <HStack vAlign="center" gap={3} wrap="wrap" className="toolbar-top">
         <HStack className="toolbar-search">
           <TextInput
             type="search"
-            label="Cari VM berdasarkan nama, IP, switch, catatan, atau status"
+            label="Search VMs by name, IP, switch, notes, or status"
             isLabelHidden
-            placeholder="Cari VM"
+            placeholder="Search VMs"
             value={query}
             onChange={(v) => store.setQuery(v)}
             startIcon={<Search size={16} />}
@@ -135,42 +160,19 @@ export const VmToolbar = memo(function VmToolbar() {
             autoComplete="off"
             hasSpellCheck={false}
             hasClear
+            size="md"
             width="100%"
           />
         </HStack>
-        <HStack gap={3} vAlign="center" wrap="wrap" className="toolbar-actions">
-          <LastUpdated />
-          {isAdmin ? (
-            <>
-              <Button
-                label={selectMode ? 'Selesai' : 'Pilih'}
-                variant="ghost"
-                size="sm"
-                icon={<SquareCheck size={16} />}
-                onClick={() => store.toggleSelectMode()}
-              />
-              <Button
-                label="Buat VM"
-                variant="primary"
-                size="sm"
-                icon={<Plus size={16} />}
-                onClick={() => store.openCreateModal()}
-              />
-            </>
-          ) : null}
-        </HStack>
-      </HStack>
-
-      <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap" className="toolbar-filterbar">
         {isNarrow ? (
           <HStack className="toolbar-filters">
             <Selector
-              label="Filter status VM"
+              label="Filter by VM status"
               isLabelHidden
               value={filter}
               onChange={(v) => store.setFilter(v)}
               options={FILTER_OPTIONS}
-              size="sm"
+              size="md"
               width="100%"
             />
           </HStack>
@@ -179,8 +181,8 @@ export const VmToolbar = memo(function VmToolbar() {
             className="toolbar-filters"
             value={filter}
             onChange={(v) => store.setFilter(v)}
-            label="Filter status VM"
-            size="sm"
+            label="Filter by VM status"
+            size="md"
           >
             {FILTERS.map((f) => (
               <SegmentedControlItem key={f.key} value={f.key} label={f.label} />
@@ -190,30 +192,38 @@ export const VmToolbar = memo(function VmToolbar() {
         <HStack gap={1} vAlign="center" className="toolbar-sort">
           <HStack className="toolbar-sort-select">
             <Selector
-              label="Urutkan VM"
+              label="Sort VMs"
               isLabelHidden
               value={sort}
               onChange={(v) => store.setSort(v)}
               options={SORT_OPTIONS}
-              size="sm"
+              size="md"
               width="100%"
             />
           </HStack>
           <IconButton
-            label={`Arah urutan ${dir === 'asc' ? 'naik' : 'turun'} (klik untuk membalik)`}
-            tooltip={dir === 'asc' ? 'Urut naik' : 'Urut turun'}
+            label={`Sort ${dir === 'asc' ? 'ascending' : 'descending'} (click to reverse)`}
+            tooltip={dir === 'asc' ? 'Ascending' : 'Descending'}
             icon={dir === 'asc' ? <ArrowUp size={16} /> : <ArrowDown size={16} />}
             variant="ghost"
-            size="sm"
+            size="md"
             onClick={() => store.toggleSortDir()}
           />
+          {isAdmin ? (
+            <Button
+              label={selectMode ? 'Done' : 'Select'}
+              variant="ghost"
+              size="md"
+              icon={<SquareCheck size={16} />}
+              onClick={() => store.toggleSelectMode()}
+            />
+          ) : null}
         </HStack>
       </HStack>
-
       {isAdmin && selectMode ? (
         <HStack className="bulk-bar" gap={2} vAlign="center" wrap="wrap">
           <Text as="span" weight="medium" className="bulk-count">
-            {selectedCount ? `${selectedCount} VM dipilih` : 'Pilih VM untuk aksi massal'}
+            {selectedCount ? `${selectedCount} selected` : 'Select VMs for bulk actions'}
           </Text>
           <HStack gap={1} vAlign="center" wrap="wrap" className="bulk-actions">
             {BULK_ACTIONS.map((act) => {
@@ -235,7 +245,7 @@ export const VmToolbar = memo(function VmToolbar() {
           </HStack>
           {selectedCount ? (
             <Button
-              label="Bersihkan"
+              label="Clear"
               variant="ghost"
               size="sm"
               isDisabled={bulkBusy}
@@ -334,7 +344,7 @@ export default function VmGrid() {
         <Card padding={6}>
           <EmptyState
             icon={<TriangleAlert size={28} />}
-            title="Tidak dapat memuat daftar VM"
+            title="Couldn't load VMs"
             description={agentError}
           />
         </Card>
@@ -353,16 +363,16 @@ export default function VmGrid() {
       <Card padding={6}>
         <EmptyState
           icon={<Server size={28} />}
-          title="Belum ada VM di host ini"
+          title="No VMs on this host yet"
           description={
             isAdmin
-              ? 'Mulai dengan membuat VM baru, atau buat VM melalui Hyper-V Manager di server.'
-              : 'Hubungi Administrator untuk membuat VM baru.'
+              ? 'Create a new VM here or in Hyper-V Manager on the server.'
+              : 'Ask an administrator to create a new VM.'
           }
           actions={
             isAdmin ? (
               <Button
-                label="Buat VM"
+                label="Create VM"
                 variant="primary"
                 icon={<Plus size={16} />}
                 onClick={() => store.openCreateModal()}
@@ -375,18 +385,18 @@ export default function VmGrid() {
   }
 
   if (!filtered.length) {
-    let description = 'Tidak ada VM yang sesuai dengan pencarian atau filter status yang dipilih.';
+    let description = 'No VMs match the search or selected status filter.';
     if (q && filter === 'all') {
       description =
-        'Tidak ada VM yang cocok dengan pencarian. Coba nama, IP, switch, catatan, atau status lain.';
+        'No VMs match the search. Try another name, IP, switch, note, or status.';
     } else if (!q && filter !== 'all') {
-      description = 'Tidak ada VM dengan status yang dipilih.';
+      description = 'No VMs with the selected status.';
     }
     return (
       <Card padding={6}>
         <EmptyState
           icon={<Search size={28} />}
-          title="Tidak ada VM yang cocok"
+          title="No matching VMs"
           description={description}
           actions={
             <Button

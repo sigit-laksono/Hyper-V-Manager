@@ -143,7 +143,7 @@ test('Agent mem-parse JSON baris per baris, mengabaikan output non-protokol dan 
       setTimeout(() => c.stdout.write(line.slice(12)), 5);
     } else if (req.cmd === 'snapshot') {
       c.stdout.write(JSON.stringify({ id: 999, ok: true, data: { stale: true } }) + '\n');
-      c.stdout.write(JSON.stringify({ id: req.id, ok: false, code: 'PERMISSION', error: 'Akses ditolak' }) + '\n');
+      c.stdout.write(JSON.stringify({ id: req.id, ok: false, code: 'PERMISSION', error: 'Access denied' }) + '\n');
     } else if (req.cmd === 'action') {
       c.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { message: 'selesai' } }) + '\n');
     }
@@ -153,7 +153,7 @@ test('Agent mem-parse JSON baris per baris, mengabaikan output non-protokol dan 
     assert.deepEqual(await agent.request('ping', {}, 1000), { pong: true });
     await assert.rejects(
       agent.request('snapshot', {}, 1000),
-      (err) => err instanceof AgentError && err.code === 'PERMISSION' && err.message === 'Akses ditolak'
+      (err) => err instanceof AgentError && err.code === 'PERMISSION' && err.message === 'Access denied'
     );
     assert.deepEqual(await agent.request('action', { vmName: 'A' }, 1000), { message: 'selesai' });
     assert.equal(agent.healthy, true);

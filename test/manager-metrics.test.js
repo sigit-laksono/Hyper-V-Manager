@@ -73,7 +73,7 @@ test('Manager.getMetrics memvalidasi rentang dan nama VM', async () => {
 
     assert.throws(
       () => manager.getMetrics('abc', { now }),
-      (err) => err.status === 400 && /Rentang metrik/.test(err.message),
+      (err) => err.status === 400 && /Metrics range/.test(err.message),
     );
     assert.throws(
       () => manager.getMetrics('15m', { vmName: 'Tidak-Ada', now }),

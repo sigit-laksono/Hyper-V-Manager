@@ -19,6 +19,17 @@ const BULK_ACTION_STATES = {
 
 const BULK_CONCURRENCY = 3;
 
+const ACTION_SUCCESS_TITLE = {
+  start: 'VM started',
+  shutdown: 'Shutdown sent',
+  turnoff: 'VM turned off',
+  restart: 'VM restarted',
+  reset: 'VM reset',
+  pause: 'VM paused',
+  resume: 'VM resumed',
+  save: 'VM saved',
+};
+
 const emptyState = () => ({
   hostId: null,
   host: null,
@@ -31,6 +42,13 @@ const emptyState = () => ({
 
 const emptyDetails = () => ({ vmName: null, loading: false, error: null, data: null, seq: 0 });
 const emptySwitches = () => ({ loaded: false, loading: false, error: null, list: [] });
+const emptyImages = () => ({
+  loaded: false,
+  loading: false,
+  error: null,
+  imagePath: '',
+  list: [],
+});
 // Riwayat metrik: host + per VM. `seq` mencegah respons lama menimpa data baru.
 const emptyHostMetrics = () => ({ loading: false, error: null, points: [], intervalMs: 0, rangeMs: 0, fetchedAt: 0 });
 const emptyVmMetrics = () => ({
@@ -73,6 +91,7 @@ const initialState = () => ({
   selectMode: false,
   bulkBusy: false,
   switches: emptySwitches(),
+  images: emptyImages(),
   metrics: { host: emptyHostMetrics(), vms: {} },
   lastDrawerSig: '',
   sessionLostFlag: false,
@@ -213,6 +232,10 @@ class AppStore {
     if (!this.state.me) return;
     const next = normalizePage(page, this.state.me.role);
     if (next === this.state.page) {
+      if (next === 'vms' && this.state.drawerVm) {
+        this.closeDrawer();
+        return;
+      }
       this.syncUrl();
       return;
     }
@@ -273,21 +296,23 @@ class AppStore {
       if (!vm) {
         if (this.state.drawerVm) this.closeDrawerInternal();
         this.drawerPushed = false;
-        this.toast('info', 'VM tidak ditemukan', `VM '${url.vm}' sudah tidak ada di host ini.`);
+        this.toast('info', 'VM not found', `VM '${url.vm}' no longer exists on this host.`);
         this.syncUrl();
         return;
       }
       this.drawerPushed = Boolean(event?.state?.hvDrawer);
       const openName = String(this.state.drawerVm || '').toLowerCase();
       const sameOpen = openName === String(vm.name).toLowerCase() && !this.state.details.error;
-      if (!sameOpen) this.openDrawerInternal(vm.name);
-      if (rawPage !== page) this.syncUrl();
+      if (!sameOpen || this.state.page !== 'vms') this.openDrawerInternal(vm.name);
+      // openDrawerInternal() memaksa halaman 'vms' untuk deep link VM, jadi URL
+      // harus dinormalisasi setelahnya (mis. ?vm=X#dashboard -> ?vm=X#vms).
+      this.syncUrl();
       return;
     }
 
     this.drawerPushed = false;
     if (this.state.drawerVm) this.closeDrawerInternal();
-    if (rawPage !== page) this.syncUrl();
+    this.syncUrl();
   };
 
   async restoreUrlState(ready) {
@@ -326,7 +351,7 @@ class AppStore {
     }
     const vm = this.findVm(url.vm);
     if (!vm && this.state.state.updatedAt) {
-      this.toast('info', 'VM tidak ditemukan', `VM '${url.vm}' tidak ada di host ini.`);
+      this.toast('info', 'VM not found', `VM '${url.vm}' doesn't exist on this host.`);
       this.syncUrl();
       return;
     }
@@ -363,6 +388,7 @@ class AppStore {
       selectMode: false,
       bulkBusy: false,
       switches: emptySwitches(),
+      images: emptyImages(),
       metrics: { host: emptyHostMetrics(), vms: {} },
       lastDrawerSig: '',
       sessionLostFlag: false,
@@ -387,14 +413,14 @@ class AppStore {
         this.set({ boot: 'ready', me: null });
         return;
       }
-      this.set({ boot: 'error', bootError: err.message || 'Tidak dapat terhubung ke server.' });
+      this.set({ boot: 'error', bootError: err.message || "Couldn't connect to the server." });
     }
   }
 
   async login(username, password) {
     if (this.state.loggingIn) return false;
     if (!username || !password) {
-      this.set({ loginError: 'Username dan password wajib diisi.' });
+      this.set({ loginError: 'Enter your username and password.' });
       return false;
     }
     this.set({ loggingIn: true, loginError: '' });
@@ -411,7 +437,7 @@ class AppStore {
       this.enterApp();
       return true;
     } catch (err) {
-      this.set({ loggingIn: false, loginError: err.message || 'Login gagal.' });
+      this.set({ loggingIn: false, loginError: err.message || "Couldn't sign in." });
       return false;
     }
   }
@@ -426,7 +452,7 @@ class AppStore {
     this.drawerPushed = false;
     this.set({
       me: null,
-      loginInfo: 'Anda telah keluar.',
+      loginInfo: 'You have signed out.',
       loginError: '',
       loggingIn: false,
       page: DEFAULT_PAGE,
@@ -445,6 +471,8 @@ class AppStore {
       selection: new Set(),
       selectMode: false,
       bulkBusy: false,
+      switches: emptySwitches(),
+      images: emptyImages(),
     });
     this.syncUrl();
   }
@@ -456,7 +484,7 @@ class AppStore {
       sessionLostFlag: true,
       me: null,
       page: DEFAULT_PAGE,
-      loginInfo: reason || 'Sesi Anda telah berakhir. Silakan masuk kembali.',
+      loginInfo: reason || 'Your session has expired. Please sign in again.',
       loginError: '',
     });
   }
@@ -469,7 +497,7 @@ class AppStore {
     this.connectEvents();
     const ready = this.refreshAll().catch((err) => {
       if (err.status !== 401 && this.state.me) {
-        this.toast('error', 'Gagal memuat data awal', err.message || 'Periksa koneksi ke server.');
+        this.toast('error', "Couldn't load data", err.message || 'Check your connection to the server.');
       }
     });
     this.restoreUrlState(ready);
@@ -524,18 +552,29 @@ class AppStore {
         this.set({ conn: 'connecting' });
       }
     };
-    es.addEventListener('state', (e) => this.parseEvent(e, (d) => this.applyState(d)));
-    es.addEventListener('presence', (e) => this.parseEvent(e, (d) => this.applyPresence(d)));
-    es.addEventListener('activity', (e) => this.parseEvent(e, (d) => this.addActivity(d)));
-    es.addEventListener('vm-event', (e) => this.parseEvent(e, (d) => this.onVmEvent(d)));
+    es.addEventListener('state', (e) => {
+      if (this.es !== es) return;
+      this.parseEvent(e, (d) => this.applyState(d));
+    });
+    es.addEventListener('presence', (e) => {
+      if (this.es !== es) return;
+      this.parseEvent(e, (d) => this.applyPresence(d));
+    });
+    es.addEventListener('activity', (e) => {
+      if (this.es !== es) return;
+      this.parseEvent(e, (d) => this.addActivity(d));
+    });
+    es.addEventListener('vm-event', (e) => {
+      if (this.es !== es) return;
+      this.parseEvent(e, (d) => this.onVmEvent(d));
+    });
     es.addEventListener('expired', () => {
-      if (this.es === es) {
-        try {
-          es.close();
-        } catch {}
-        this.es = null;
-      }
-      this.sessionLost('Sesi Anda telah berakhir. Silakan masuk kembali.');
+      if (this.es !== es) return;
+      try {
+        es.close();
+      } catch {}
+      this.es = null;
+      this.sessionLost('Your session has expired. Please sign in again.');
     });
   }
 
@@ -610,6 +649,7 @@ class AppStore {
       modal: null,
       modalBusy: false,
       switches: emptySwitches(),
+      images: emptyImages(),
       metrics: { host: emptyHostMetrics(), vms: {} },
       pending: new Set(),
       activity: this.state.activity,
@@ -706,8 +746,43 @@ class AppStore {
       connections: Number(p.connections) || 0,
       users: Array.isArray(p.users) ? p.users : [],
     };
-    if (deepEqual(this.state.presence, nextPresence)) return;
-    this.set({ presence: nextPresence });
+    const me = this.state.me;
+    let nextMe = me;
+    if (me) {
+      const own = nextPresence.users.find(
+        (u) => String(u?.username || '').toLowerCase() === String(me.username || '').toLowerCase(),
+      );
+      if (own && (own.role === 'admin' || own.role === 'viewer') && own.role !== me.role) {
+        nextMe = { ...me, role: own.role };
+      }
+    }
+    const presenceChanged = !deepEqual(this.state.presence, nextPresence);
+    const roleChanged = nextMe !== me;
+    if (!presenceChanged && !roleChanged) return;
+
+    const patch = {};
+    if (presenceChanged) patch.presence = nextPresence;
+    let page = this.state.page;
+    if (roleChanged) {
+      page = normalizePage(this.state.page, nextMe.role);
+      patch.me = nextMe;
+      if (page !== this.state.page) {
+        patch.page = page;
+        patch.selection = new Set();
+        patch.selectMode = false;
+      }
+      if (nextMe.role !== 'admin') {
+        // Kontrol admin yang sedang terbuka tidak lagi valid setelah demosi.
+        patch.modal = null;
+        patch.modalBusy = false;
+        patch.selection = new Set();
+        patch.selectMode = false;
+        patch.bulkBusy = false;
+      }
+    }
+    const pageChanged = page !== this.state.page;
+    this.set(patch);
+    if (roleChanged && pageChanged) this.syncUrl();
   }
 
   addActivity(entry) {
@@ -786,7 +861,7 @@ class AppStore {
           host: {
             ...this.state.metrics.host,
             loading: false,
-            error: err.message || 'Gagal memuat riwayat metrik host.',
+            error: err.message || "Couldn't load host metrics history.",
           },
         },
       });
@@ -860,7 +935,7 @@ class AppStore {
             [key]: {
               ...(this.state.metrics.vms[key] || emptyVmMetrics()),
               loading: false,
-              error: err.message || 'Gagal memuat riwayat metrik VM.',
+              error: err.message || "Couldn't load VM metrics history.",
             },
           },
         },
@@ -943,8 +1018,8 @@ class AppStore {
     if (!targets.length) {
       this.toast(
         'info',
-        `Tidak ada VM untuk ${actionLabel(action)}`,
-        'VM yang dipilih sedang terkunci atau statusnya tidak sesuai.',
+        `No VMs eligible for ${actionLabel(action)}`,
+        'The selected VMs are busy or not in a suitable state.',
       );
       return;
     }
@@ -972,7 +1047,7 @@ class AppStore {
         const name = queue.shift();
         if (!name) return;
         if (this.isBusy(name)) {
-          failed.push({ name, message: 'Sedang diproses' });
+          failed.push({ name, message: 'Already in progress' });
           continue;
         }
         try {
@@ -980,14 +1055,14 @@ class AppStore {
             notifyError: false,
             notifySuccess: false,
           });
-          if (res == null) failed.push({ name, message: 'Sedang diproses' });
+          if (res == null) failed.push({ name, message: 'Already in progress' });
           else ok.push(name);
         } catch (err) {
           if (err?.status === 401) {
             aborted = true;
             return;
           }
-          failed.push({ name, message: err?.message || 'Permintaan gagal.' });
+          failed.push({ name, message: err?.message || 'Request failed.' });
         }
       }
     };
@@ -1005,18 +1080,18 @@ class AppStore {
     if (aborted) return;
     const total = ok.length + failed.length;
     if (!failed.length) {
-      this.toast('success', `${label} selesai`, `${ok.length} VM berhasil diproses.`);
+      this.toast('success', `${label} complete`, `${ok.length} VM${ok.length === 1 ? '' : 's'} processed.`);
       return;
     }
     const preview = failed
       .slice(0, 3)
       .map((f) => `${f.name} (${f.message})`)
       .join('; ');
-    const more = failed.length > 3 ? `; dan ${failed.length - 3} lainnya` : '';
+    const more = failed.length > 3 ? `; and ${failed.length - 3} more` : '';
     this.toast(
       'error',
-      `${label} selesai dengan kegagalan`,
-      `${ok.length} dari ${total} berhasil. Gagal: ${preview}${more}`,
+      `${label} finished with errors`,
+      `${ok.length} of ${total} succeeded. Failed: ${preview}${more}`,
     );
   }
 
@@ -1034,12 +1109,22 @@ class AppStore {
     this.drawerPushed = true;
     this.openDrawerInternal(name);
     this.syncUrl({ push: true });
+    if (typeof window !== 'undefined') {
+      try {
+        window.scrollTo(0, 0);
+      } catch {
+        // Scroll ke atas hanya kenyamanan; abaikan bila dibatasi.
+      }
+    }
   }
 
   openDrawerInternal(vmName) {
     const name = this.findVm(vmName)?.name || vmName;
     const seq = ++this.detailSeq;
+    const pageChanged = this.state.page !== 'vms';
     this.set({
+      page: 'vms',
+      ...(pageChanged ? { selection: new Set(), selectMode: false } : {}),
       drawerVm: name,
       details: { vmName: name, loading: true, error: null, data: null, seq },
       lastDrawerSig: this.drawerSignature(name),
@@ -1094,12 +1179,12 @@ class AppStore {
       if (this.getHostId() !== hostId) return;
       if (err.status === 401) return;
       if (err.status === 404) {
-        this.toast('info', 'VM tidak ditemukan', err.message || `VM '${vmName}' sudah tidak ada.`);
+        this.toast('info', 'VM not found', err.message || `VM '${vmName}' no longer exists.`);
         if (this.state.drawerVm === vmName) this.closeDrawer();
         return;
       }
       this.set({
-        details: { ...this.state.details, error: err.message || 'Gagal memuat detail VM.' },
+        details: { ...this.state.details, error: err.message || "Couldn't load VM details." },
       });
     } finally {
       if (this.state.details.seq === seq && this.state.drawerVm === vmName) {
@@ -1164,7 +1249,41 @@ class AppStore {
         switches: {
           ...this.state.switches,
           loading: false,
-          error: err.message || 'Gagal memuat daftar virtual switch.',
+          error: err.message || "Couldn't load virtual switches.",
+        },
+      });
+    }
+  }
+
+  // ---- images --------------------------------------------------------------
+  async loadImages() {
+    if (this.state.images.loading) return;
+    const hostId = this.getHostId();
+    this.set({ images: { ...this.state.images, loading: true, error: null } });
+    try {
+      const res = await api('GET', this.hostApi('/images', hostId));
+      if (this.getHostId() !== hostId) return;
+      this.set({
+        images: {
+          ...this.state.images,
+          imagePath: res?.imagePath || '',
+          list: Array.isArray(res?.images) ? res.images : [],
+          loaded: true,
+          loading: false,
+          error: null,
+        },
+      });
+    } catch (err) {
+      if (err.status === 401) {
+        this.set({ images: { ...this.state.images, loading: false } });
+        return;
+      }
+      if (this.getHostId() !== hostId) return;
+      this.set({
+        images: {
+          ...this.state.images,
+          loading: false,
+          error: err.message || "Couldn't load images.",
         },
       });
     }
@@ -1180,10 +1299,14 @@ class AppStore {
     this.set({ modal: null, modalBusy: false });
   }
 
-  openCreateModal() {
+  openCreateModal(imageId = '') {
     if (this.state.me?.role !== 'admin') return;
-    this.set({ modal: { kind: 'create', error: null }, modalBusy: false });
+    this.set({
+      modal: { kind: 'create', error: null, imageId: String(imageId || '') },
+      modalBusy: false,
+    });
     if (!this.state.switches.loaded && !this.state.switches.loading) this.loadSwitches();
+    if (!this.state.images.loaded && !this.state.images.loading) this.loadImages();
   }
 
   openCheckpointModal(vmName) {
@@ -1248,12 +1371,12 @@ class AppStore {
       );
       if (notifySuccess) {
         const label = actionLabel(act);
-        this.toast('success', `${label} berhasil`, res?.message || `Aksi ${label} pada ${vmName} selesai.`);
+        this.toast('success', ACTION_SUCCESS_TITLE[act] || `${label} complete`, res?.message || `${label} finished on ${vmName}.`);
       }
       return res;
     } catch (err) {
       if (notifyError && err.status !== 401) {
-        this.toast('error', err.indeterminate ? 'Status tidak pasti' : 'Aksi gagal', err.message || 'Permintaan gagal.');
+        this.toast('error', err.indeterminate ? 'Status uncertain' : 'Action failed', err.message || 'Request failed.');
       }
       throw err;
     } finally {
@@ -1277,7 +1400,7 @@ class AppStore {
           { name: cpName || '' },
           { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
         );
-        title = 'Checkpoint dibuat';
+        title = 'Checkpoint created';
       } else if (kind === 'apply') {
         res = await api(
           'POST',
@@ -1288,7 +1411,7 @@ class AppStore {
           {},
           { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
         );
-        title = 'Checkpoint diterapkan';
+        title = 'Checkpoint applied';
       } else {
         res = await api(
           'DELETE',
@@ -1299,16 +1422,16 @@ class AppStore {
           {},
           { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
         );
-        title = 'Checkpoint dihapus';
+        title = 'Checkpoint deleted';
       }
-      this.toast('success', title, res?.message || '');
+      this.toast('success', title, kind === 'create' ? '' : res?.message || '');
       return res;
     } catch (err) {
       if (notifyError && err.status !== 401) {
         this.toast(
           'error',
-          err.indeterminate ? 'Status tidak pasti' : 'Operasi checkpoint gagal',
-          err.message || 'Permintaan gagal.',
+          err.indeterminate ? 'Status uncertain' : 'Checkpoint operation failed',
+          err.message || 'Request failed.',
         );
       }
       throw err;
@@ -1330,7 +1453,7 @@ class AppStore {
         { deleteVhds: Boolean(deleteVhds) },
         { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
       );
-      this.toast('success', 'VM dihapus', res?.message || `VM '${vmName}' dihapus.`);
+      this.toast('success', 'VM deleted', res?.message || `VM '${vmName}' was deleted.`);
       if (
         this.getHostId() === hostId &&
         this.state.drawerVm &&
@@ -1341,7 +1464,7 @@ class AppStore {
       return res;
     } catch (err) {
       if (notifyError && err.status !== 401) {
-        this.toast('error', err.indeterminate ? 'Status tidak pasti' : 'Gagal menghapus VM', err.message || 'Permintaan gagal.');
+        this.toast('error', err.indeterminate ? 'Status uncertain' : "Couldn't delete VM", err.message || 'Request failed.');
       }
       throw err;
     } finally {
@@ -1399,11 +1522,11 @@ class AppStore {
         this.set({ modalBusy: false });
         return;
       }
-      const message = err?.message || 'Permintaan gagal.';
+      const message = err?.message || 'Request failed.';
       const current = this.state.modal;
       if (!current) return;
       if (current.kind !== 'deleteVm') {
-        this.toast('error', err?.indeterminate ? 'Status tidak pasti' : 'Aksi gagal', message);
+        this.toast('error', err?.indeterminate ? 'Status uncertain' : 'Action failed', message);
       }
       this.set({
         modalBusy: false,
@@ -1419,10 +1542,10 @@ class AppStore {
     const hostId = this.getHostId();
     this.set({ modalBusy: true, modal: { ...modal, error: null } });
     try {
-      const res = await api('POST', this.hostApi('/vms', hostId), payload, {
+      await api('POST', this.hostApi('/vms', hostId), payload, {
         timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS,
       });
-      this.toast('success', 'VM dibuat', res?.message || `VM '${payload.name}' berhasil dibuat.`);
+      this.toast('success', 'VM created', `VM '${payload.name}' was created.`);
       this.set({ modal: null, modalBusy: false });
       return true;
     } catch (err) {
@@ -1432,7 +1555,7 @@ class AppStore {
       }
       const cur = this.state.modal;
       if (cur && cur.kind === 'create') {
-        this.set({ modal: { ...cur, error: err.message || 'Gagal membuat VM.' }, modalBusy: false });
+        this.set({ modal: { ...cur, error: err.message || "Couldn't create the VM." }, modalBusy: false });
       } else {
         this.set({ modalBusy: false });
       }
@@ -1454,7 +1577,7 @@ class AppStore {
         { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
       );
       const newName = res?.vmName || vmName;
-      this.toast('success', 'Konfigurasi diperbarui', res?.message || `Konfigurasi '${vmName}' diperbarui.`);
+      this.toast('success', 'Configuration saved', `'${newName}' was updated.`);
       this.set({ modal: null, modalBusy: false });
       if (String(newName).toLowerCase() !== String(vmName).toLowerCase()) {
         const wasOpen =
@@ -1484,7 +1607,7 @@ class AppStore {
       const cur = this.state.modal;
       if (cur && cur.kind === 'config') {
         this.set({
-          modal: { ...cur, error: err.message || 'Gagal memperbarui konfigurasi.' },
+          modal: { ...cur, error: err.message || "Couldn't save the configuration." },
           modalBusy: false,
         });
       } else {
@@ -1501,13 +1624,13 @@ class AppStore {
     const hostId = this.getHostId();
     this.set({ modalBusy: true, modal: { ...modal, error: null } });
     try {
-      const res = await api(
+      await api(
         'POST',
         this.hostApi(`/vms/${encodeURIComponent(vmName)}/disks/resize`, hostId),
         { ...diskKey, sizeGB: Number(sizeGB) },
         { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
       );
-      this.toast('success', 'Disk di-resize', res?.message || `Disk VM '${vmName}' diperbesar.`);
+      this.toast('success', 'Disk resized', `Disk on '${vmName}' was resized.`);
       this.set({ modal: null, modalBusy: false });
       this.refreshDrawerFor(vmName);
       return true;
@@ -1519,7 +1642,7 @@ class AppStore {
       const cur = this.state.modal;
       if (cur && cur.kind === 'resizeDisk') {
         this.set({
-          modal: { ...cur, error: err.message || 'Gagal me-resize disk.' },
+          modal: { ...cur, error: err.message || "Couldn't resize the disk." },
           modalBusy: false,
         });
       } else {
@@ -1543,7 +1666,7 @@ class AppStore {
       }
       const cur = this.state.modal;
       if (cur && cur.kind === 'checkpoint') {
-        this.set({ modal: { ...cur, error: err.message || 'Gagal membuat checkpoint.' }, modalBusy: false });
+        this.set({ modal: { ...cur, error: err.message || "Couldn't create the checkpoint." }, modalBusy: false });
       } else {
         this.set({ modalBusy: false });
       }
@@ -1555,5 +1678,5 @@ export const store = new AppStore();
 
 configureApi({
   hasSession: () => Boolean(store.state.me),
-  onUnauthorized: () => store.sessionLost('Sesi Anda telah berakhir. Silakan masuk kembali.'),
+  onUnauthorized: () => store.sessionLost('Your session has expired. Please sign in again.'),
 });

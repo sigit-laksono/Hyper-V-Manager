@@ -44,10 +44,10 @@ export function parseRangeParam(value, { maxMs = METRICS_MAX_RANGE_MS, defaultMs
   if (value == null || String(value).trim() === '') return { ok: true, ms: defaultMs, clamped: false };
   const raw = String(value).trim().toLowerCase();
   const match = raw.match(/^(\d{1,6})([smh])?$/);
-  if (!match) return { ok: false, reason: 'Rentang metrik harus berupa angka dengan akhiran s, m, atau h (mis. 15m atau 1h).' };
+  if (!match) return { ok: false, reason: 'Metrics range must be a number with an s, m or h suffix (e.g. 15m or 1h).' };
   const amount = Number(match[1]);
   if (!Number.isFinite(amount) || amount <= 0) {
-    return { ok: false, reason: 'Rentang metrik harus lebih besar dari nol.' };
+    return { ok: false, reason: 'Metrics range must be greater than zero.' };
   }
   const unitMs = match[2] ? RANGE_UNITS[match[2]] : 1000;
   const requested = amount * unitMs;

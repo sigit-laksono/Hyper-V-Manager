@@ -195,7 +195,7 @@ test('request berulang memakai hasil kompresi yang sama dan path hilang 404', as
 
     const missing = await request(ctx.port, '/tidak-ada.js');
     assert.equal(missing.status, 404);
-    assert.match(missing.body.toString('utf8'), /tidak ditemukan/i);
+    assert.match(missing.body.toString('utf8'), /not found/i);
   } finally {
     await ctx.close();
   }

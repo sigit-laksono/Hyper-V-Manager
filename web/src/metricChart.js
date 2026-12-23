@@ -46,6 +46,6 @@ export function chartSummary(points, valueKey) {
 
 export function chartRangeLabel(points, valueKey, formatValue = (n) => String(n), unit = '') {
   const { min, max, last } = chartSummary(points, valueKey);
-  if (min == null) return 'Belum ada sampel.';
-  return `Rentang ${formatValue(min)}${unit} hingga ${formatValue(max)}${unit}; terakhir ${formatValue(last)}${unit}.`;
+  if (min == null) return 'No samples yet.';
+  return `Range ${formatValue(min)}${unit} to ${formatValue(max)}${unit}; latest ${formatValue(last)}${unit}.`;
 }

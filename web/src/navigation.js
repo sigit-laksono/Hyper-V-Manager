@@ -1,4 +1,4 @@
-export const PAGES = Object.freeze(['dashboard', 'vms', 'network', 'users']);
+export const PAGES = Object.freeze(['dashboard', 'vms', 'network', 'images', 'users', 'settings']);
 export const DEFAULT_PAGE = 'dashboard';
 
 const PAGE_SET = new Set(PAGES);
@@ -18,7 +18,7 @@ export function readPageFromHash(hash = typeof window !== 'undefined' ? window.l
 
 export function canAccessPage(page, role) {
   if (!PAGE_SET.has(page)) return false;
-  if (page === 'users') return role === 'admin';
+  if (page === 'users' || page === 'settings' || page === 'images') return role === 'admin';
   return true;
 }
 

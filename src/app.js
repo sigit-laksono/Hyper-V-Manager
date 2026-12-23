@@ -7,6 +7,7 @@ import {
   ROLES,
   verifyPassword,
   validatePassword,
+  validateUsername,
   generatePassword,
   hashPassword,
   credentialVersion,
@@ -35,6 +36,14 @@ export const LOGIN_RATE_LIMITS = Object.freeze({
   maxIpEntries: LOGIN_FAILS_MAX_ENTRIES,
   maxUserEntries: LOGIN_USER_FAILS_MAX_ENTRIES,
 });
+
+// Username yang tidak mungkin valid tidak perlu disimpan sebagai key rate limit.
+// IP limiter tetap memproses semua kegagalan, sehingga ini bukan jalan pintas
+// untuk melewati pembatasan percobaan login.
+export function loginUsernameRateKey(username) {
+  const value = String(username ?? '').trim();
+  return validateUsername(value) ? value.toLowerCase() : null;
+}
 
 export function recentFailures(map, key, now, windowMs) {
   const arr = (map.get(key) || []).filter((t) => now - t < windowMs);
@@ -248,7 +257,7 @@ function readJsonBody(req) {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
         done = true;
-        reject(new HttpError(413, 'Body permintaan terlalu besar.'));
+        reject(new HttpError(413, 'Request body is too large.'));
         req.resume();
         return;
       }
@@ -264,18 +273,18 @@ function readJsonBody(req) {
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          reject(new HttpError(400, 'Body permintaan harus berupa objek JSON.'));
+          reject(new HttpError(400, 'Request body must be a JSON object.'));
           return;
         }
         resolve(parsed);
       } catch {
-        reject(new HttpError(400, 'JSON pada body permintaan tidak valid.'));
+        reject(new HttpError(400, 'Request body contains invalid JSON.'));
       }
     });
     req.on('error', () => {
       if (done) return;
       done = true;
-      reject(new HttpError(400, 'Gagal membaca body permintaan.'));
+      reject(new HttpError(400, "Couldn't read the request body."));
     });
   });
 }
@@ -284,7 +293,7 @@ function decodeParam(value) {
   try {
     return decodeURIComponent(value);
   } catch {
-    throw new HttpError(400, 'Parameter URL tidak valid.');
+    throw new HttpError(400, 'Invalid URL parameter.');
   }
 }
 
@@ -330,7 +339,7 @@ export function createRequestHandler({
     return [
       {
         id: defaultHostId,
-        name: 'Hyper-V Lokal',
+        name: 'Local Hyper-V',
         type: 'local',
         isDefault: true,
         computerName: state.host?.computerName || '',
@@ -348,7 +357,7 @@ export function createRequestHandler({
       return manager.managerFor(hostId == null || hostId === '' ? defaultHostId : hostId);
     }
     if (hostId != null && hostId !== '' && hostId !== defaultHostId) {
-      throw new HttpError(404, `Host '${hostId}' tidak ditemukan.`, { code: 'NOT_FOUND' });
+      throw new HttpError(404, `Host '${hostId}' not found.`, { code: 'NOT_FOUND' });
     }
     return manager;
   };
@@ -491,21 +500,21 @@ export function createRequestHandler({
 
   const requireAuth = (req) => {
     const session = getSession(req);
-    if (!session) throw new HttpError(401, 'Silakan masuk terlebih dahulu.');
+    if (!session) throw new HttpError(401, 'Please sign in first.');
     return session;
   };
 
   const requireAdmin = (req) => {
     const session = requireAuth(req);
     if (session.role !== 'admin') {
-      throw new HttpError(403, 'Akses ditolak: peran Anda hanya dapat melihat (read-only).');
+      throw new HttpError(403, 'Access denied: your role is read-only.');
     }
     return session;
   };
 
   const checkCsrf = (req) => {
     if (req.headers['x-requested-with'] !== 'hyperv-web') {
-      throw new HttpError(403, 'Permintaan ditolak: header keamanan tidak ditemukan.');
+      throw new HttpError(403, 'Request rejected: security header is missing.');
     }
     const origin = req.headers.origin;
     if (origin) {
@@ -513,10 +522,10 @@ export function createRequestHandler({
       try {
         originHost = new URL(origin).host;
       } catch {
-        throw new HttpError(403, 'Permintaan ditolak: origin tidak valid.');
+        throw new HttpError(403, 'Request rejected: invalid origin.');
       }
       if (originHost !== req.headers.host) {
-        throw new HttpError(403, 'Permintaan ditolak: origin tidak sesuai.');
+        throw new HttpError(403, 'Request rejected: origin mismatch.');
       }
     }
   };
@@ -624,20 +633,20 @@ export function createRequestHandler({
     try {
       decoded = decodeURIComponent(rel);
     } catch {
-      throw new HttpError(400, 'URL tidak valid.');
+      throw new HttpError(400, 'Invalid URL.');
     }
-    if (decoded.includes('\0')) throw new HttpError(400, 'URL tidak valid.');
+    if (decoded.includes('\0')) throw new HttpError(400, 'Invalid URL.');
     const filePath = path.normalize(path.join(publicDir, decoded));
     if (filePath !== publicDir && !filePath.startsWith(publicDir + path.sep)) {
-      throw new HttpError(403, 'Akses ditolak.');
+      throw new HttpError(403, 'Access denied.');
     }
     let stat;
     try {
       stat = await fs.promises.stat(filePath);
     } catch {
-      throw new HttpError(404, 'Halaman tidak ditemukan.');
+      throw new HttpError(404, 'Page not found.');
     }
-    if (!stat.isFile()) throw new HttpError(404, 'Halaman tidak ditemukan.');
+    if (!stat.isFile()) throw new HttpError(404, 'Page not found.');
     const ext = path.extname(filePath).toLowerCase();
     const type = MIME_TYPES[ext] || 'application/octet-stream';
     // Aset hasil build Vite di /assets/ memakai hash di nama file -> aman di-cache lama.
@@ -693,7 +702,7 @@ export function createRequestHandler({
       if (!res.headersSent && !res.writableEnded) {
         try {
           res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('Halaman tidak ditemukan.');
+          res.end('Page not found.');
         } catch {}
       } else {
         try {
@@ -790,7 +799,7 @@ export function createRequestHandler({
       if (pathname.startsWith('/api/hosts/')) {
         const rest = pathname.slice('/api/hosts/'.length);
         const slash = rest.indexOf('/');
-        if (slash <= 0) throw new HttpError(404, 'Endpoint API tidak ditemukan.');
+        if (slash <= 0) throw new HttpError(404, 'API endpoint not found.');
         hostId = decodeParam(rest.slice(0, slash));
         pathname = `/api${rest.slice(slash)}`;
       }
@@ -802,37 +811,47 @@ export function createRequestHandler({
         const fails = recentFailures(loginFails, ip, now, LOGIN_WINDOW_MS);
         if (fails.length >= LOGIN_MAX_FAILS) {
           const waitMin = Math.max(1, Math.ceil((fails[0] + LOGIN_WINDOW_MS - now) / 60000));
-          throw new HttpError(429, `Terlalu banyak percobaan login yang gagal. Coba lagi dalam ${waitMin} menit.`);
+          throw new HttpError(429, `Too many failed sign-in attempts. Try again in ${waitMin} min.`);
         }
         const body = await readJsonBody(req);
         const username = String(body.username ?? '').trim();
         const password = String(body.password ?? '');
-        if (!username || !password) throw new HttpError(400, 'Username dan password wajib diisi.');
-        const usernameKey = username.toLowerCase();
-        const userFails = recentFailures(loginUserFails, usernameKey, now, LOGIN_USER_WINDOW_MS);
+        if (!username || !password) throw new HttpError(400, 'Username and password are required.');
+        const usernameKey = loginUsernameRateKey(username);
+        const userFails = usernameKey
+          ? recentFailures(loginUserFails, usernameKey, now, LOGIN_USER_WINDOW_MS)
+          : [];
         if (userFails.length >= LOGIN_MAX_USER_FAILS) {
           const waitMin = Math.max(1, Math.ceil((userFails[0] + LOGIN_USER_WINDOW_MS - now) / 60000));
-          throw new HttpError(429, `Terlalu banyak percobaan login yang gagal. Coba lagi dalam ${waitMin} menit.`);
+          throw new HttpError(429, `Too many failed sign-in attempts. Try again in ${waitMin} min.`);
         }
 
         const user = users.find(username);
         const passwordOk = verifyPassword(password, user ? user.passwordHash : DUMMY_HASH);
         if (!user || !passwordOk) {
           recordFailure(loginFails, ip, now, LOGIN_WINDOW_MS, LOGIN_FAILS_MAX_ENTRIES);
-          recordFailure(loginUserFails, usernameKey, now, LOGIN_USER_WINDOW_MS, LOGIN_USER_FAILS_MAX_ENTRIES);
+          if (usernameKey) {
+            recordFailure(
+              loginUserFails,
+              usernameKey,
+              now,
+              LOGIN_USER_WINDOW_MS,
+              LOGIN_USER_FAILS_MAX_ENTRIES,
+            );
+          }
           audit.add({
             user: username.slice(0, 64),
             role: 'guest',
             action: 'auth.login_failed',
             target: username.slice(0, 64),
             result: 'error',
-            message: 'Username atau password salah.',
+            message: 'Incorrect username or password.',
             ip,
           });
-          throw new HttpError(401, 'Username atau password salah.');
+          throw new HttpError(401, 'Incorrect username or password.');
         }
         loginFails.delete(ip);
-        loginUserFails.delete(usernameKey);
+        if (usernameKey) loginUserFails.delete(usernameKey);
         const session = sessions.create(user);
         setSessionCookie(res, session.token);
         audit.add({
@@ -841,7 +860,7 @@ export function createRequestHandler({
           action: 'auth.login',
           target: user.username,
           result: 'ok',
-          message: 'Berhasil masuk.',
+          message: 'Signed in.',
           ip,
         });
         sendJson(res, 200, { user: { username: user.username, role: user.role }, version: VERSION });
@@ -860,7 +879,7 @@ export function createRequestHandler({
             action: 'auth.logout',
             target: session.username,
             result: 'ok',
-            message: 'Keluar dari aplikasi.',
+            message: 'Signed out.',
             ip,
           });
         }
@@ -889,18 +908,18 @@ export function createRequestHandler({
         const fails = recentFailures(loginUserFails, failKey, now, LOGIN_USER_WINDOW_MS);
         if (fails.length >= LOGIN_MAX_USER_FAILS) {
           const waitMin = Math.max(1, Math.ceil((fails[0] + LOGIN_USER_WINDOW_MS - now) / 60000));
-          throw new HttpError(429, `Terlalu banyak percobaan ganti password yang gagal. Coba lagi dalam ${waitMin} menit.`);
+          throw new HttpError(429, `Too many failed password change attempts. Try again in ${waitMin} min.`);
         }
         const body = await readJsonBody(req);
         const currentPassword = String(body.currentPassword ?? '');
         const newPassword = String(body.newPassword ?? '');
         if (!currentPassword || !newPassword) {
-          throw new HttpError(400, 'Password saat ini dan password baru wajib diisi.', {
+          throw new HttpError(400, 'Current password and new password are required.', {
             code: 'INVALID_INPUT',
           });
         }
         const user = users.find(session.username);
-        if (!user) throw new HttpError(401, 'Silakan masuk terlebih dahulu.');
+        if (!user) throw new HttpError(401, 'Please sign in first.');
         if (!verifyPassword(currentPassword, user.passwordHash)) {
           recordFailure(
             loginUserFails,
@@ -913,9 +932,9 @@ export function createRequestHandler({
             action: 'auth.password_change',
             target: session.username,
             result: 'error',
-            message: 'Password saat ini salah.',
+            message: 'Current password is incorrect.',
           });
-          throw new HttpError(400, 'Password saat ini salah.', { code: 'INVALID_INPUT' });
+          throw new HttpError(400, 'Current password is incorrect.', { code: 'INVALID_INPUT' });
         }
         try {
           validatePassword(newPassword, user.username);
@@ -937,11 +956,11 @@ export function createRequestHandler({
         auditUserAction(req, session, {
           action: 'auth.password_change',
           target: user.username,
-          message: 'Password berhasil diubah; sesi lain diputus.',
+          message: 'Password changed; other sessions were signed out.',
         });
         sendJson(res, 200, {
           ok: true,
-          message: 'Password berhasil diubah. Sesi lain telah diputus.',
+          message: 'Password changed. Other sessions were signed out.',
         });
         return;
       }
@@ -960,7 +979,7 @@ export function createRequestHandler({
           const role = String(body.role ?? '').trim();
           const rawPassword = body.password;
           if (rawPassword !== undefined && rawPassword !== null && typeof rawPassword !== 'string') {
-            throw new HttpError(400, 'Password tidak valid.', { code: 'INVALID_INPUT' });
+            throw new HttpError(400, 'Invalid password.', { code: 'INVALID_INPUT' });
           }
           const generated = !rawPassword;
           const password = generated ? generateValidPassword(username) : rawPassword;
@@ -969,7 +988,7 @@ export function createRequestHandler({
             action: 'user.add',
             target: user.username,
             detail: user.role,
-            message: `Pengguna '${user.username}' (${user.role}) ditambahkan.`,
+            message: `User '${user.username}' (${user.role}) was added.`,
           });
           sendJson(res, 201, generated ? { user, generatedPassword: password } : { user });
         } catch (err) {
@@ -996,11 +1015,11 @@ export function createRequestHandler({
         const auditAction = hasRole ? 'user.role' : 'user.password_reset';
         try {
           if (!hasRole && !wantsReset) {
-            throw new HttpError(400, 'Tidak ada perubahan yang diminta.', { code: 'INVALID_INPUT' });
+            throw new HttpError(400, 'No changes were requested.', { code: 'INVALID_INPUT' });
           }
           const target = users.find(username);
           if (!target) {
-            throw new HttpError(404, `Pengguna '${username}' tidak ditemukan.`, {
+            throw new HttpError(404, `User '${username}' not found.`, {
               code: 'NOT_FOUND',
             });
           }
@@ -1008,7 +1027,7 @@ export function createRequestHandler({
           if (hasRole) {
             role = String(body.role ?? '').trim();
             if (!ROLES.includes(role)) {
-              throw new HttpError(400, `Peran harus salah satu dari: ${ROLES.join(', ')}.`, {
+              throw new HttpError(400, `Role must be one of: ${ROLES.join(', ')}.`, {
                 code: 'INVALID_INPUT',
               });
             }
@@ -1025,7 +1044,7 @@ export function createRequestHandler({
               }
               explicitPassword = raw;
             } else if (raw !== undefined && raw !== null && typeof raw !== 'string') {
-              throw new HttpError(400, 'Password tidak valid.', { code: 'INVALID_INPUT' });
+              throw new HttpError(400, 'Invalid password.', { code: 'INVALID_INPUT' });
             } else {
               generateReset = true;
             }
@@ -1038,7 +1057,7 @@ export function createRequestHandler({
               action: 'user.role',
               target: target.username,
               detail: `${oldRole} -> ${role}`,
-              message: `Peran '${target.username}' diubah dari ${oldRole} menjadi ${role}.`,
+              message: `Role of '${target.username}' changed from ${oldRole} to ${role}.`,
             });
           }
           if (wantsReset) {
@@ -1052,8 +1071,8 @@ export function createRequestHandler({
             auditUserAction(req, session, {
               action: 'user.password_reset',
               target: target.username,
-              detail: generateReset ? 'password acak' : null,
-              message: `Password '${target.username}' direset; semua sesi diputus.`,
+              detail: generateReset ? 'random password' : null,
+              message: `Password for '${target.username}' was reset; all sessions were signed out.`,
             });
           }
           if (hasRole) broadcastPresence();
@@ -1079,7 +1098,7 @@ export function createRequestHandler({
         try {
           const target = users.find(username);
           if (!target) {
-            throw new HttpError(404, `Pengguna '${username}' tidak ditemukan.`, {
+            throw new HttpError(404, `User '${username}' not found.`, {
               code: 'NOT_FOUND',
             });
           }
@@ -1093,9 +1112,9 @@ export function createRequestHandler({
           auditUserAction(req, session, {
             action: 'user.remove',
             target: target.username,
-            message: `Pengguna '${target.username}' dihapus.`,
+            message: `User '${target.username}' was deleted.`,
           });
-          sendJson(res, 200, { ok: true, message: `Pengguna '${target.username}' dihapus.` });
+          sendJson(res, 200, { ok: true, message: `User '${target.username}' was deleted.` });
         } catch (err) {
           auditUserAction(req, session, {
             action: 'user.remove',
@@ -1105,6 +1124,28 @@ export function createRequestHandler({
           });
           throw err;
         }
+        return;
+      }
+
+      if (pathname === '/api/settings/storage' && method === 'GET') {
+        requireAdmin(req);
+        const settings = await mgr.getStorageSettings();
+        sendJson(res, 200, { settings });
+        return;
+      }
+
+      if (pathname === '/api/settings/storage' && method === 'PUT') {
+        const session = requireAdmin(req);
+        const body = await readJsonBody(req);
+        const result = await mgr.updateStorageSettings(body, session, getClientIp(req));
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/images' && method === 'GET') {
+        requireAdmin(req);
+        const catalog = await mgr.getImages();
+        sendJson(res, 200, catalog);
         return;
       }
 
@@ -1267,12 +1308,15 @@ export function createRequestHandler({
         const session = requireAdmin(req);
         const vmName = decodeParam(m[1]);
         const body = await readJsonBody(req);
-        const result = await mgr.deleteVm(vmName, Boolean(body.deleteVhds), session, getClientIp(req));
+        if (Object.prototype.hasOwnProperty.call(body, 'deleteVhds') && typeof body.deleteVhds !== 'boolean') {
+          throw new HttpError(400, 'deleteVhds must be a boolean.', { code: 'INVALID_INPUT' });
+        }
+        const result = await mgr.deleteVm(vmName, body.deleteVhds === true, session, getClientIp(req));
         sendJson(res, 200, result);
         return;
       }
 
-      throw new HttpError(404, 'Endpoint API tidak ditemukan.');
+      throw new HttpError(404, 'API endpoint not found.');
     }
 
     // ----- static / SPA -----
@@ -1280,7 +1324,7 @@ export function createRequestHandler({
       await serveStatic(req, res, pathname);
       return;
     }
-    throw new HttpError(405, 'Metode tidak diizinkan.');
+    throw new HttpError(405, 'Method not allowed.');
   }
 
   const handler = async (req, res) => {

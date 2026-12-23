@@ -45,7 +45,7 @@ test('aksi yang INDETERMINATE tetap diaudit sebagai error, refresh, dan memawa p
     async action() {
       throw new AgentError(
         'INDETERMINATE',
-        'Timeout menunggu respon agent PowerShell (action). Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.',
+        'Timed out waiting for the PowerShell agent (action). The outcome is unknown; check the VM state before trying again.',
         { indeterminate: true, command: 'action' },
       );
     },
@@ -60,12 +60,12 @@ test('aksi yang INDETERMINATE tetap diaudit sebagai error, refresh, dan memawa p
         err instanceof UserError &&
         err.code === 'INDETERMINATE' &&
         err.indeterminate === true &&
-        /verifikasi status/i.test(err.message),
+        /check the VM state/i.test(err.message),
     );
     assert.equal(audit.entries.length, 1);
     assert.equal(audit.entries[0].action, 'vm.shutdown');
     assert.equal(audit.entries[0].result, 'error');
-    assert.match(audit.entries[0].message, /verifikasi status/i);
+    assert.match(audit.entries[0].message, /check the VM state/i);
     assert.ok(snapshotCalls >= 1, 'refresh wajib dijalankan setelah hasil tidak pasti');
     assert.equal(manager.locks.size, 0);
   } finally {
@@ -228,29 +228,36 @@ function makeFakeService(initialVms = []) {
       },
       async createVm(spec) {
         if (vms.some((vm) => vm.name.toLowerCase() === spec.name.toLowerCase())) {
-          throw Object.assign(new Error(`VM '${spec.name}' sudah ada.`), { code: 'CONFLICT' });
+          throw Object.assign(new Error(`VM '${spec.name}' already exists.`), { code: 'CONFLICT' });
         }
         calls.createVm.push(spec);
         vms.push({ name: spec.name, state: 'Off' });
-        return { message: `VM '${spec.name}' dibuat.` };
+        return { message: `VM '${spec.name}' was created.` };
       },
       async deleteVm(name, deleteVhds) {
         calls.deleteVm.push([name, deleteVhds]);
         vms = vms.filter((vm) => vm.name !== name);
-        return { message: `VM '${name}' dihapus.` };
+        return { message: `VM '${name}' was deleted.` };
       },
     },
   };
 }
 
 test('validateCreateSpec menerima spesifikasi valid (memori statis dan dinamis)', () => {
-  const statis = validateCreateSpec(validSpec({ name: '  Web-01  ', startAfterCreate: 1 }));
+  const statis = validateCreateSpec(validSpec({ name: '  Web-01  ', startAfterCreate: true }));
   assert.equal(statis.name, 'Web-01');
   assert.equal(statis.generation, 2);
   assert.equal(statis.cpuCount, 2);
   assert.equal(statis.memoryMinMB, 2048);
   assert.equal(statis.memoryMaxMB, 2048);
   assert.equal(statis.startAfterCreate, true);
+
+  const tanpaFieldBoolean = validSpec();
+  delete tanpaFieldBoolean.dynamicMemory;
+  delete tanpaFieldBoolean.startAfterCreate;
+  const bawaan = validateCreateSpec(tanpaFieldBoolean);
+  assert.equal(bawaan.dynamicMemory, false);
+  assert.equal(bawaan.startAfterCreate, false);
 
   const dinamis = validateCreateSpec(
     validSpec({
@@ -271,31 +278,45 @@ test('validateCreateSpec menerima spesifikasi valid (memori statis dan dinamis)'
   assert.equal(dinamis.diskGB, DISK_MAX_GB);
 });
 
+test('validateCreateSpec menolak boolean longgar untuk dynamicMemory dan startAfterCreate', () => {
+  for (const field of ['dynamicMemory', 'startAfterCreate']) {
+    for (const value of ['false', 'true', 0, 1, {}, []]) {
+      assert.throws(
+        () => validateCreateSpec(validSpec({ [field]: value })),
+        (err) => err instanceof UserError && err.status === 400 && /boolean/.test(err.message),
+        `${field}=${JSON.stringify(value)} harus ditolak`,
+      );
+    }
+    assert.equal(validateCreateSpec(validSpec({ [field]: true, memoryMinMB: 1024, memoryMaxMB: 4096 }))[field], true);
+    assert.equal(validateCreateSpec(validSpec({ [field]: false }))[field], false);
+  }
+});
+
 test('validateCreateSpec menolak input yang tidak valid dengan UserError 400', () => {
   const invalid = [
-    [null, /Data VM tidak valid/],
-    [validSpec({ name: '' }), /Nama VM wajib/],
-    [validSpec({ name: 'a'.repeat(VM_NAME_MAX_LENGTH + 1) }), /Nama VM maksimal/],
-    [validSpec({ name: 'Bad/Name' }), /karakter yang tidak diizinkan/],
-    [validSpec({ name: '...' }), /hanya berisi titik/],
-    [validSpec({ generation: 3 }), /Generasi VM/],
-    [validSpec({ cpuCount: CPU_COUNT_MIN - 1 }), /Jumlah CPU virtual/],
-    [validSpec({ cpuCount: CPU_COUNT_MAX + 1 }), /Jumlah CPU virtual/],
-    [validSpec({ cpuCount: 1.5 }), /Jumlah CPU virtual/],
-    [validSpec({ memoryMB: MEMORY_MIN_MB - 1 }), /Memori startup tidak valid/],
-    [validSpec({ memoryMB: MEMORY_MAX_MB + 1 }), /Memori startup tidak valid/],
-    [validSpec({ memoryMB: 512.5 }), /angka bulat/],
-    [validSpec({ diskGB: DISK_MIN_GB - 1 }), /Ukuran disk/],
-    [validSpec({ diskGB: DISK_MAX_GB + 1 }), /Ukuran disk/],
-    [validSpec({ diskGB: 10.5 }), /Ukuran disk/],
-    [validSpec({ dynamicMemory: true, memoryMinMB: 1, memoryMaxMB: 4096 }), /minimum dinamis/],
-    [validSpec({ dynamicMemory: true, memoryMinMB: 1024, memoryMaxMB: MEMORY_MAX_MB + 1 }), /maksimum dinamis/],
-    [validSpec({ dynamicMemory: true, memoryMinMB: 4096, memoryMaxMB: 2048 }), /lebih besar atau sama dengan/],
-    [validSpec({ dynamicMemory: true, memoryMinMB: 4096, memoryMaxMB: 8192 }), /berada di antara/],
-    [validSpec({ dynamicMemory: true, memoryMinMB: 1024.5, memoryMaxMB: 4096 }), /angka bulat/],
-    [validSpec({ storagePath: 'x'.repeat(501) }), /Lokasi penyimpanan terlalu panjang/],
-    [validSpec({ switchName: 'x'.repeat(101) }), /Nama switch terlalu panjang/],
-    [validSpec({ isoPath: 'x'.repeat(501) }), /Lokasi ISO terlalu panjang/],
+    [null, /Invalid VM data/],
+    [validSpec({ name: '' }), /VM name is required/],
+    [validSpec({ name: 'a'.repeat(VM_NAME_MAX_LENGTH + 1) }), /VM name must be at most/],
+    [validSpec({ name: 'Bad/Name' }), /aren't allowed/],
+    [validSpec({ name: '...' }), /only of dots/],
+    [validSpec({ generation: 3 }), /VM generation/],
+    [validSpec({ cpuCount: CPU_COUNT_MIN - 1 }), /Virtual CPU count/],
+    [validSpec({ cpuCount: CPU_COUNT_MAX + 1 }), /Virtual CPU count/],
+    [validSpec({ cpuCount: 1.5 }), /Virtual CPU count/],
+    [validSpec({ memoryMB: MEMORY_MIN_MB - 1 }), /Startup memory must be between/],
+    [validSpec({ memoryMB: MEMORY_MAX_MB + 1 }), /Startup memory must be between/],
+    [validSpec({ memoryMB: 512.5 }), /whole number/],
+    [validSpec({ diskGB: DISK_MIN_GB - 1 }), /Disk size/],
+    [validSpec({ diskGB: DISK_MAX_GB + 1 }), /Disk size/],
+    [validSpec({ diskGB: 10.5 }), /Disk size/],
+    [validSpec({ dynamicMemory: true, memoryMinMB: 1, memoryMaxMB: 4096 }), /Dynamic minimum memory/],
+    [validSpec({ dynamicMemory: true, memoryMinMB: 1024, memoryMaxMB: MEMORY_MAX_MB + 1 }), /Dynamic maximum memory/],
+    [validSpec({ dynamicMemory: true, memoryMinMB: 4096, memoryMaxMB: 2048 }), /greater than or equal to/],
+    [validSpec({ dynamicMemory: true, memoryMinMB: 4096, memoryMaxMB: 8192 }), /between minimum and maximum/],
+    [validSpec({ dynamicMemory: true, memoryMinMB: 1024.5, memoryMaxMB: 4096 }), /whole number/],
+    [validSpec({ storagePath: 'x'.repeat(501) }), /Storage path is too long/],
+    [validSpec({ switchName: 'x'.repeat(101) }), /Switch name is too long/],
+    [validSpec({ isoPath: 'x'.repeat(501) }), /ISO path is too long/],
   ];
   for (const [input, pattern] of invalid) {
     assert.throws(
@@ -347,7 +368,7 @@ test('lock per-VM menolak aksi kedua dari pengguna lain dengan 409 (case-insensi
         err.status === 409 &&
         err.lock &&
         err.lock.username === 'admin' &&
-        /sedang diproses oleh admin/.test(err.message)
+        /Another operation is running on VM '[^']+': \w+ by admin/.test(err.message)
     );
     assert.equal(calls, 1, 'aksi kedua tidak boleh menyentuh service');
 
@@ -375,7 +396,7 @@ test('performAction menolak aksi yang tidak dikenal dan status yang tidak sesuai
     );
     await assert.rejects(
       manager.performAction('Off-Vm', 'shutdown', admin, '127.0.0.1'),
-      (err) => err instanceof UserError && err.status === 409 && /tidak dapat dilakukan/.test(err.message)
+      (err) => err instanceof UserError && err.status === 409 && /Can't run/.test(err.message)
     );
     await assert.rejects(
       manager.performAction('Run-Vm', 'start', admin, '127.0.0.1'),
@@ -406,7 +427,7 @@ test('createVm, performAction, dan deleteVm memanggil service palsu serta mencat
 
     await assert.rejects(
       manager.createVm(validSpec({ name: 'New-VM' }), admin, '127.0.0.1'),
-      (err) => err instanceof UserError && err.status === 409 && /sudah ada/.test(err.message)
+      (err) => err instanceof UserError && err.status === 409 && /already exists/.test(err.message)
     );
     assert.equal(calls.createVm.length, 1);
 
@@ -416,8 +437,14 @@ test('createVm, performAction, dan deleteVm memanggil service palsu serta mencat
 
     await assert.rejects(
       manager.deleteVm('Web-01', false, admin, '127.0.0.1'),
-      (err) => err instanceof UserError && err.status === 409 && /harus dalam keadaan Off/.test(err.message)
+      (err) => err instanceof UserError && err.status === 409 && /Turn off VM '[^']+' before deleting it/.test(err.message)
     );
+
+    await assert.rejects(
+      manager.deleteVm('new-vm', 'false', admin, '127.0.0.1'),
+      (err) => err instanceof UserError && err.status === 400 && /boolean/.test(err.message)
+    );
+    assert.deepEqual(calls.deleteVm, []);
 
     const deleted = await manager.deleteVm('new-vm', true, admin, '127.0.0.1');
     assert.equal(deleted.ok, true);
@@ -444,7 +471,7 @@ test('createVm menolak CPU melebihi logical processor host tanpa memanggil servi
   try {
     await assert.rejects(
       manager.createVm(validSpec({ cpuCount: 2 }), admin, '127.0.0.1'),
-      (err) => err instanceof UserError && err.status === 400 && /melebihi jumlah prosesor logis/.test(err.message)
+      (err) => err instanceof UserError && err.status === 400 && /exceeds the host's logical processors/.test(err.message)
     );
     assert.equal(calls.createVm.length, 0);
   } finally {

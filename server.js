@@ -9,11 +9,13 @@ import { AuditLog } from './src/audit.js';
 import { cleanError } from './src/manager.js';
 import { MultiHostManager } from './src/hosts.js';
 import { createRequestHandler } from './src/app.js';
+import { isSupportedNodeVersion, NODE_ENGINE_RANGE } from './src/node-version.js';
 
-const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
-if (!Number.isFinite(nodeMajor) || nodeMajor < 20) {
-  console.error(`HyperV Web Manager membutuhkan Node.js 20 atau lebih baru (terdeteksi v${process.versions.node}).`);
-  console.error('Instal atau upgrade Node.js dari https://nodejs.org lalu jalankan lagi.');
+if (!isSupportedNodeVersion(process.versions.node)) {
+  console.error(
+    `HyperV Web Manager requires Node.js ${NODE_ENGINE_RANGE} (found v${process.versions.node}).`,
+  );
+  console.error('Install or upgrade Node.js from https://nodejs.org and run it again.');
   process.exit(1);
 }
 
@@ -33,27 +35,28 @@ function parseArgs(argv) {
 function printHelp() {
   console.log(`HyperV Web Manager v${VERSION}
 
-Pemakaian:
-  node server.js [opsi]
+Usage:
+  node server.js [options]
 
-Opsi:
-  --port <angka>     Port HTTP (default: 8787, atau nilai di config.json)
-  --host <alamat>    Alamat bind (default: 0.0.0.0 = bisa diakses dari jaringan)
-  -h, --help         Tampilkan bantuan ini
+Options:
+  --port <number>    HTTP port (default: 8787, or the value in config.json)
+  --host <address>   Bind address (default: 0.0.0.0 = reachable from the network)
+  -h, --help         Show this help
 
-Manajemen pengguna:
+User management:
   node cli.js user add <username> --role admin|viewer [--password <pw> | --generate]
   node cli.js user list
   node cli.js user passwd <username> [--password <pw> | --generate]
   node cli.js user role <username> <admin|viewer>
   node cli.js user remove <username>
 
-Tanpa --password, CLI meminta password secara tersembunyi atau membacanya dari
-env HV_PASSWORD; --password menampilkan peringatan keamanan. --generate membuat
-password acak. Mengganti password langsung memutus sesi aktif pengguna terkait.
+Without --password, the CLI prompts for the password (masked) or reads it from
+the HV_PASSWORD env var; --password prints a security warning. --generate
+creates a random password. Changing a password immediately ends that user's
+active sessions.
 
-Untuk produksi di Windows, jalankan lewat start.ps1 (otomatis meminta hak
-Administrator dan membuka firewall untuk jaringan Private/Domain).`);
+For production on Windows, run via start.ps1 (it requests Administrator
+rights and opens the firewall for Private/Domain networks).`);
 }
 
 function lanAddresses() {
@@ -92,8 +95,8 @@ async function main() {
   const distIndex = path.join(PUBLIC_DIR, 'index.html');
   if (!fs.existsSync(distIndex)) {
     console.error('');
-    console.error(`  Frontend belum di-build: ${distIndex} tidak ditemukan.`);
-    console.error('  Jalankan "npm install" (sekali) lalu "npm run build", kemudian jalankan server lagi.');
+    console.error(`  Frontend not built: ${distIndex} not found.`);
+    console.error('  Run "npm install" (once), then "npm run build", and start the server again.');
     console.error('');
     process.exit(1);
   }
@@ -106,8 +109,8 @@ async function main() {
 
   if ((config.host === '0.0.0.0' || config.host === '::') && !config.cookieSecure) {
     console.warn('');
-    console.warn(`  [PERINGATAN] Server terikat ke ${config.host} dengan cookieSecure=false.`);
-    console.warn('                HTTP tidak terenkripsi; gunakan hanya di LAN tepercaya atau di belakang reverse proxy HTTPS.');
+    console.warn(`  [WARNING] Server is bound to ${config.host} with cookieSecure=false.`);
+    console.warn('            HTTP is unencrypted; use only on a trusted LAN or behind an HTTPS reverse proxy.');
   }
 
   let users;
@@ -147,13 +150,13 @@ async function main() {
 
   if (firstRun) {
     console.log('  ┌──────────────────────────────────────────────────────────────┐');
-    console.log('  │  AKUN ADMIN PERTAMA KALI DIBUAT                              │');
+    console.log('  │  INITIAL ADMIN ACCOUNT CREATED                               │');
     console.log('  │                                                              │');
     console.log(`  │  Username : ${firstRun.username.padEnd(48)}│`);
     console.log(`  │  Password : ${firstRun.password.padEnd(48)}│`);
     console.log('  │                                                              │');
-    console.log('  │  Simpan password ini! Buat akun lain dengan:                 │');
-    console.log('  │    node cli.js user add <nama> --role admin|viewer           │');
+    console.log('  │  Save this password! Create other accounts with:             │');
+    console.log('  │    node cli.js user add <name> --role admin|viewer           │');
     console.log('  └──────────────────────────────────────────────────────────────┘');
     console.log('');
   }
@@ -164,19 +167,19 @@ async function main() {
       const info = await context.service.ping();
       if (!info.moduleLoaded) {
         console.warn(
-          `  [PERINGATAN] [${hostConfig.name}] Modul Hyper-V gagal dimuat: ${info.moduleError || 'tidak diketahui'}`,
+          `  [WARNING] [${hostConfig.name}] Failed to load the Hyper-V module: ${info.moduleError || 'unknown error'}`,
         );
       } else if (!info.capabilities?.canManage) {
-        console.warn(`  [PERINGATAN] [${hostConfig.name}] Server berjalan TANPA hak Administrator / Hyper-V Administrators.`);
-        console.warn('                Kontrol VM akan gagal. Jalankan lewat start.ps1 atau "Run as administrator".');
+        console.warn(`  [WARNING] [${hostConfig.name}] Server is running WITHOUT Administrator / Hyper-V Administrators rights.`);
+        console.warn('            VM controls will fail. Run via start.ps1 or "Run as administrator".');
       } else {
-        console.log(`  [${hostConfig.name}] Terhubung ke modul Hyper-V. Siap mengelola VM.`);
+        console.log(`  [${hostConfig.name}] Connected to the Hyper-V module. Ready to manage VMs.`);
       }
     } catch (err) {
-      console.warn(`  [PERINGATAN] [${hostConfig.name}] Gagal memeriksa PowerShell/Hyper-V: ${cleanError(err)}`);
+      console.warn(`  [WARNING] [${hostConfig.name}] Failed to check PowerShell/Hyper-V: ${cleanError(err)}`);
     }
   }
-  console.log('  Tekan Ctrl+C untuk menghentikan server.');
+  console.log('  Press Ctrl+C to stop the server.');
   console.log('');
 
   const { handler, close: closeApp } = createRequestHandler({ config, users, sessions, audit, manager });
@@ -188,9 +191,9 @@ async function main() {
 
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
-      console.error(`  Port ${config.port} sudah dipakai aplikasi lain. Gunakan --port <port lain> atau ubah config.json.`);
+      console.error(`  Port ${config.port} is already in use. Use --port <other port> or change config.json.`);
     } else if (err.code === 'EACCES') {
-      console.error(`  Tidak ada izin membuka port ${config.port}. Coba port lain (>1024) atau jalankan sebagai Administrator.`);
+      console.error(`  No permission to open port ${config.port}. Try another port (>1024) or run as Administrator.`);
     } else {
       console.error('  Server error:', err.message);
     }
@@ -199,14 +202,14 @@ async function main() {
 
   server.listen(config.port, config.host, () => {
     manager.start();
-    console.log(`  Server berjalan. Buka browser ke alamat di atas.`);
+    console.log(`  Server running. Open one of the addresses above in a browser.`);
   });
 
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log('\n  Menghentikan server...');
+    console.log('\n  Stopping server...');
     try {
       manager.stop();
       closeApp();
@@ -225,6 +228,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('Gagal memulai server:', err?.message || err);
+  console.error('Failed to start server:', err?.message || err);
   process.exit(1);
 });

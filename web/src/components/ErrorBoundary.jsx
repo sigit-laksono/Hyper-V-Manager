@@ -14,7 +14,7 @@ export default class ErrorBoundary extends Component {
   }
 
   componentDidCatch(error, info) {
-    console.error('Terjadi kesalahan render:', error, info?.componentStack);
+    console.error('Render error:', error, info?.componentStack);
   }
 
   render() {
@@ -28,13 +28,13 @@ export default class ErrorBoundary extends Component {
           <VStack gap={4} hAlign="center">
             <VStack gap={1} hAlign="center">
               <Heading level={1}>HyperV Web Manager</Heading>
-              <Text type="supporting">Terjadi kesalahan saat menampilkan halaman ini</Text>
+              <Text type="supporting">Something went wrong while showing this page</Text>
             </VStack>
             <Text type="body" className="text-error">
               {detail}
             </Text>
             <Text type="supporting">
-              Muat ulang halaman untuk mencoba lagi. Jika masalah berlanjut, periksa log browser atau server.
+              Reload the page to try again. If the problem continues, check the browser or server logs.
             </Text>
             {import.meta.env?.DEV && error?.stack ? (
               <Text as="span" type="code" className="error-stack">
@@ -42,7 +42,7 @@ export default class ErrorBoundary extends Component {
               </Text>
             ) : null}
             <Button
-              label="Muat Ulang"
+              label="Reload"
               variant="primary"
               size="lg"
               icon={<RefreshCw size={16} />}

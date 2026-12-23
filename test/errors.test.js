@@ -31,9 +31,9 @@ test('httpStatusForError memetakan setiap kode error ke status HTTP', () => {
 });
 
 test('cleanError memakai kode PERMISSION tanpa bergantung pada isi pesan', () => {
-  const msg = cleanError(Object.assign(new Error('Akses gagal.'), { code: 'PERMISSION' }));
-  assert.match(msg, /Jalankan server sebagai Administrator/);
-  assert.doesNotMatch(cleanError(new Error('Akses gagal.')), /Administrator/);
+  const msg = cleanError(Object.assign(new Error('Access failed.'), { code: 'PERMISSION' }));
+  assert.match(msg, /Run the server as Administrator/);
+  assert.doesNotMatch(cleanError(new Error('Access failed.')), /Administrator/);
 });
 
 test('validateCreateSpec memakai batas dari limits.js', () => {
@@ -155,7 +155,7 @@ test('validateCreateSpec memakai batas dari limits.js', () => {
 test('Agent meneruskan code dari respons error PowerShell menjadi err.code', async () => {
   const child = createFakeChild((c, req) => {
     setTimeout(() => {
-      const msg = { id: req.id, ok: false, code: 'NOT_FOUND', error: 'VM tidak ada.' };
+      const msg = { id: req.id, ok: false, code: 'NOT_FOUND', error: 'VM does not exist.' };
       c.stdout.write(JSON.stringify(msg) + '\n');
     }, 1);
   });
@@ -163,7 +163,7 @@ test('Agent meneruskan code dari respons error PowerShell menjadi err.code', asy
   try {
     await assert.rejects(
       agent.request('details', { vmName: 'X' }, 1000),
-      (err) => err instanceof AgentError && err.code === 'NOT_FOUND' && /tidak ada/i.test(err.message),
+      (err) => err instanceof AgentError && err.code === 'NOT_FOUND' && /does not exist/i.test(err.message),
     );
   } finally {
     agent.dispose();
@@ -280,7 +280,7 @@ test('endpoint HTTP memetakan error service ber-kode ke status yang tepat', asyn
   let res = await callApi({
     service: fakeService({
       async createVm() {
-        throw new AgentError('NOT_FOUND', 'Folder penyimpanan VHD tidak ditemukan di host.');
+        throw new AgentError('NOT_FOUND', 'VHD storage folder not found on the host.');
       },
     }),
     method: 'POST',
@@ -293,7 +293,7 @@ test('endpoint HTTP memetakan error service ber-kode ke status yang tepat', asyn
   res = await callApi({
     service: fakeService({
       async createVm() {
-        throw new AgentError('INVALID_INPUT', 'Spesifikasi tidak valid.');
+        throw new AgentError('INVALID_INPUT', 'Invalid specification.');
       },
     }),
     method: 'POST',
@@ -326,7 +326,7 @@ test('endpoint HTTP memetakan error service ber-kode ke status yang tepat', asyn
   });
   assert.equal(res.status, 403);
   assert.equal(res.body.code, 'PERMISSION');
-  assert.match(res.body.error, /Jalankan server sebagai Administrator/);
+  assert.match(res.body.error, /Run the server as Administrator/);
 
   res = await callApi({
     service: fakeService({
@@ -344,7 +344,7 @@ test('endpoint HTTP memetakan error service ber-kode ke status yang tepat', asyn
   res = await callApi({
     service: fakeService({
       async action() {
-        throw new AgentError('CONFLICT', 'VM sedang dalam status lain.');
+        throw new AgentError('CONFLICT', 'VM is in another state.');
       },
     }),
     method: 'POST',

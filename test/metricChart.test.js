@@ -55,6 +55,6 @@ test('chartSummary menghitung min, max, dan nilai terakhir', () => {
 
 test('chartRangeLabel membentuk label aksesibel berbahasa Indonesia', () => {
   const label = chartRangeLabel([{ v: 10 }, { v: 90 }, { v: 30 }], 'v', (n) => String(n), '%');
-  assert.equal(label, 'Rentang 10% hingga 90%; terakhir 30%.');
-  assert.equal(chartRangeLabel([], 'v'), 'Belum ada sampel.');
+  assert.equal(label, 'Range 10% to 90%; latest 30%.');
+  assert.equal(chartRangeLabel([], 'v'), 'No samples yet.');
 });

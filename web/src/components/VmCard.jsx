@@ -1,13 +1,15 @@
 import { memo } from 'react';
+import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
+import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
-import { Camera, ChevronRight, Clock, Network } from 'lucide-react';
+import { Camera, ChevronRight, Clock, Ellipsis, Network } from 'lucide-react';
 import { ACTION_UI, CARD_ACTIONS, stateMeta } from '../constants.js';
 import { clampPct, fmtBytes, fmtUptime } from '../format.js';
 import { vmMemoryInfo } from '../memory.js';
@@ -19,24 +21,24 @@ function BusyNote({ lock, username }) {
     if (lock.username === username) {
       content = (
         <Text as="span" type="supporting">
-          Memproses {lock.actionLabel}…
+          Running {lock.actionLabel}…
         </Text>
       );
     } else {
       content = (
         <Text as="span" type="supporting">
-          {lock.actionLabel} oleh{' '}
+          {lock.actionLabel} by{' '}
           <Text as="span" weight="medium">
             {lock.username}
           </Text>{' '}
-          sedang berjalan…
+          in progress…
         </Text>
       );
     }
   } else {
     content = (
       <Text as="span" type="supporting">
-        Mengirim permintaan…
+        Sending request…
       </Text>
     );
   }
@@ -50,34 +52,25 @@ function BusyNote({ lock, username }) {
 
 function MetaRow({ vm }) {
   const adapters = Array.isArray(vm.adapters) ? vm.adapters : [];
-  const switchNames = [...new Set(adapters.map((a) => a.switchName).filter(Boolean))];
   const ips = adapters.flatMap((a) => (Array.isArray(a.ipAddresses) ? a.ipAddresses : []));
-  const hasMeta = switchNames.length || ips.length || Number(vm.uptimeMs) > 0;
+  const hasUptime = Number(vm.uptimeMs) > 0;
 
-  if (!hasMeta) return null;
+  if (!ips.length && !hasUptime) return null;
 
   return (
-    <HStack className="vm-meta" gap={3} wrap="wrap" vAlign="center">
-      {switchNames.length ? (
-        <HStack gap={1.5} vAlign="center" className="meta-inline">
-          <Network size={16} />
-          <Text as="span" type="supporting">
-            {switchNames.join(', ')}
+    <HStack className="vm-meta" gap={4} vAlign="center">
+      {ips.length ? (
+        <HStack gap={1.5} vAlign="center" className="meta-inline vm-meta-ip">
+          <Network size={14} />
+          <Text as="span" type="supporting" className="mono" maxLines={1}>
+            {ips[0]}
+            {ips.length > 1 ? ` +${ips.length - 1}` : ''}
           </Text>
         </HStack>
       ) : null}
-      {ips.length ? (
-        <Text as="span" type="supporting" className="mono vm-ip">
-          {ips.slice(0, 3).join(' · ')}
-        </Text>
-      ) : vm.state === 'Running' ? (
-        <Text as="span" type="supporting">
-          Tidak ada IP
-        </Text>
-      ) : null}
-      {Number(vm.uptimeMs) > 0 ? (
+      {hasUptime ? (
         <HStack gap={1.5} vAlign="center" className="meta-inline">
-          <Clock size={16} />
+          <Clock size={14} />
           <Text as="span" type="supporting">
             {fmtUptime(vm.uptimeMs)}
           </Text>
@@ -87,6 +80,15 @@ function MetaRow({ vm }) {
   );
 }
 
+// Aksi utama yang tampil sebagai ikon di kartu; sisanya masuk menu "Aksi lainnya".
+const PRIMARY_ACTIONS = {
+  Off: ['start'],
+  Running: ['shutdown', 'restart'],
+  Paused: ['resume'],
+  Saved: ['start'],
+};
+
+const DESTRUCTIVE_ACTIONS = new Set(['turnoff', 'reset']);
 export const VmCard = memo(function VmCard({
   vm,
   lock,
@@ -98,13 +100,15 @@ export const VmCard = memo(function VmCard({
 }) {
   const meta = stateMeta(vm.state);
   const actions = CARD_ACTIONS[vm.state] || [];
+  const primary = (PRIMARY_ACTIONS[vm.state] || []).filter((act) => actions.includes(act));
+  const secondary = actions.filter((act) => !primary.includes(act));
 
   const cpuPct = vm.state === 'Running' ? clampPct(vm.cpuUsage) : 0;
   const cpuText =
     vm.state === 'Running'
       ? `${cpuPct}%`
       : vm.state === 'Paused' || vm.state === 'PausedCritical'
-        ? 'Dijeda'
+        ? 'Paused'
         : '—';
   const mem = vmMemoryInfo(vm);
   const memText = mem.assigned > 0 ? fmtBytes(mem.assigned) : '—';
@@ -112,6 +116,30 @@ export const VmCard = memo(function VmCard({
   function openDrawer() {
     store.openDrawer(vm.name);
   }
+
+  const menuItems = [
+    ...secondary
+      .map((act) => {
+        const a = ACTION_UI[act];
+        if (!a) return null;
+        const ActIcon = a.icon;
+        return {
+          id: act,
+          label: a.label,
+          icon: <ActIcon size={16} />,
+          variant: DESTRUCTIVE_ACTIONS.has(act) ? 'destructive' : undefined,
+          onClick: () => store.askAction(act, vm.name),
+        };
+      })
+      .filter(Boolean),
+    ...(secondary.length ? [{ type: 'divider' }] : []),
+    {
+      id: 'checkpoint',
+      label: 'Create checkpoint',
+      icon: <Camera size={16} />,
+      onClick: () => store.openCheckpointModal(vm.name),
+    },
+  ];
 
   return (
     <Card
@@ -123,13 +151,13 @@ export const VmCard = memo(function VmCard({
           <HStack gap={3} vAlign="center" className="vm-ident">
             {selectMode ? (
               <CheckboxInput
-                label={`Pilih VM ${vm.name}`}
+                label={`Select VM ${vm.name}`}
                 isLabelHidden
                 size="sm"
                 value={selected}
                 onChange={(checked) => store.setVmSelected(vm.name, checked)}
                 isDisabled={busy}
-                disabledMessage={busy ? 'VM sedang diproses dan tidak dapat dipilih.' : undefined}
+                disabledMessage={busy ? "This VM is busy and can't be selected." : undefined}
               />
             ) : null}
             <VStack gap={1} className="vm-title-wrap">
@@ -137,7 +165,7 @@ export const VmCard = memo(function VmCard({
                 {vm.name}
               </Text>
               <Text type="supporting" className="vm-sub">
-                Gen {vm.generation} · {vm.processorCount} vCPU · {fmtBytes(vm.memoryStartup)}
+                {vm.processorCount} vCPU · {fmtBytes(vm.memoryStartup)} · Gen {vm.generation}
               </Text>
             </VStack>
           </HStack>
@@ -160,7 +188,7 @@ export const VmCard = memo(function VmCard({
               </Text>
             </HStack>
             <ProgressBar
-              label="Pemakaian CPU"
+              label="CPU usage"
               isLabelHidden
               hasValueLabel={false}
               value={cpuPct}
@@ -168,7 +196,7 @@ export const VmCard = memo(function VmCard({
           </VStack>
           <HStack hAlign="between" gap={2} vAlign="center">
             <Text as="span" type="supporting">
-              Memori terpasang
+              Memory
             </Text>
             <Text as="span" weight="medium" className="mono">
               {memText}
@@ -181,10 +209,10 @@ export const VmCard = memo(function VmCard({
         {busy ? <BusyNote lock={lock} username={username} /> : null}
 
         <HStack className="vm-actions" hAlign="between" vAlign="center" gap={2}>
-          <HStack gap={1} vAlign="center" wrap="wrap">
+          <HStack gap={1} vAlign="center">
             {isAdmin ? (
               <>
-                {actions.map((act) => {
+                {primary.map((act) => {
                   const a = ACTION_UI[act];
                   if (!a) return null;
                   const ActIcon = a.icon;
@@ -201,28 +229,32 @@ export const VmCard = memo(function VmCard({
                     />
                   );
                 })}
-                <IconButton
-                  label={`Buat checkpoint ${vm.name}`}
-                  tooltip="Buat checkpoint"
-                  icon={<Camera size={16} />}
-                  variant="ghost"
-                  size="sm"
-                  isDisabled={busy}
-                  onClick={() => store.openCheckpointModal(vm.name)}
+                <DropdownMenu
+                  button={{
+                    label: `More actions ${vm.name}`,
+                    isIconOnly: true,
+                    icon: <Ellipsis size={16} />,
+                    variant: 'ghost',
+                    size: 'sm',
+                    tooltip: 'More actions',
+                    isDisabled: busy,
+                  }}
+                  placement="below"
+                  alignment="start"
+                  items={menuItems}
                 />
               </>
             ) : (
               <Text as="span" type="supporting">
-                Hanya lihat
+                View only
               </Text>
             )}
           </HStack>
-          <IconButton
-            label={`Detail ${vm.name}`}
-            tooltip="Detail VM"
-            icon={<ChevronRight size={16} />}
+          <Button
+            label="Details"
             variant="ghost"
             size="sm"
+            endContent={<ChevronRight size={16} />}
             onClick={openDrawer}
           />
         </HStack>

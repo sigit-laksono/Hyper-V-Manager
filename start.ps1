@@ -101,15 +101,22 @@ if (-not (Test-Path -LiteralPath $serverJs)) {
   exit 1
 }
 
-# --- Cek versi Node.js (>= 20) ----------------------------------------------
+# --- Cek versi Node.js (^20.19.0 atau >=22.12.0) ---------------------------
 $nodeVersionText = ''
 try { $nodeVersionText = ([string](& $nodeExe -v 2>$null | Select-Object -First 1)).Trim() } catch {}
-$nodeMajor = 0
-if ($nodeVersionText -match '^v?(\d+)') { $nodeMajor = [int]$Matches[1] }
-if ($nodeMajor -lt 20) {
+$nodeVersionMatch = [regex]::Match($nodeVersionText, '^v?(\d+)\.(\d+)\.(\d+)')
+$nodeSupported = $false
+if ($nodeVersionMatch.Success) {
+  $nodeMajor = [int]$nodeVersionMatch.Groups[1].Value
+  $nodeMinor = [int]$nodeVersionMatch.Groups[2].Value
+  $nodeSupported = ($nodeMajor -eq 20 -and $nodeMinor -ge 19) -or
+    ($nodeMajor -eq 22 -and $nodeMinor -ge 12) -or
+    ($nodeMajor -gt 22)
+}
+if (-not $nodeSupported) {
   $found = if ($nodeVersionText) { $nodeVersionText } else { 'tidak diketahui' }
-  Write-Host "Node.js yang ditemukan versi $found; HyperV Web Manager membutuhkan Node.js 20 atau lebih baru." -ForegroundColor Red
-  Write-Host 'Instal atau upgrade Node.js dari https://nodejs.org lalu coba lagi.' -ForegroundColor Red
+  Write-Host "Node.js yang ditemukan versi $found; HyperV Web Manager membutuhkan Node.js ^20.19.0 atau >=22.12.0." -ForegroundColor Red
+  Write-Host 'Node 21 dan 22.0-22.11 tidak didukung. Instal atau upgrade Node.js dari https://nodejs.org lalu coba lagi.' -ForegroundColor Red
   Read-Host 'Tekan Enter untuk menutup'
   exit 1
 }
