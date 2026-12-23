@@ -5,43 +5,75 @@ import {
   VM_ACTION_TIMEOUT_MS,
   VM_LONG_OPERATION_TIMEOUT_MS,
 } from './api.js';
-import { actionLabel, CONFIRM_ACTIONS } from './constants.js';
+import { actionLabel, CONFIRM_ACTIONS, FILTERS } from './constants.js';
+import { DEFAULT_PAGE, normalizePage, pageHash, readPageFromHash } from './navigation.js';
 import { deepEqual, reconcileLocks, reconcileVmList } from './reconcile.js';
+import { buildSearch, defaultSortDir, readUrlState, SORT_KEYS } from './urlState.js';
+
+const BULK_ACTION_STATES = {
+  start: ['Off', 'Saved'],
+  shutdown: ['Running'],
+  pause: ['Running'],
+  resume: ['Paused'],
+};
+
+const BULK_CONCURRENCY = 3;
 
 const emptyState = () => ({
+  hostId: null,
   host: null,
   vms: [],
   locks: {},
   updatedAt: null,
-  demo: false,
   agentOk: false,
   agentError: null,
 });
 
 const emptyDetails = () => ({ vmName: null, loading: false, error: null, data: null, seq: 0 });
 const emptySwitches = () => ({ loaded: false, loading: false, error: null, list: [] });
+// Riwayat metrik: host + per VM. `seq` mencegah respons lama menimpa data baru.
+const emptyHostMetrics = () => ({ loading: false, error: null, points: [], intervalMs: 0, rangeMs: 0, fetchedAt: 0 });
+const emptyVmMetrics = () => ({
+  loading: false,
+  error: null,
+  points: [],
+  intervalMs: 0,
+  rangeMs: 0,
+  fetchedAt: 0,
+});
+const METRICS_RANGE = '15m';
+const HOST_METRICS_REFRESH_MS = 15000;
 
 const initialState = () => ({
   boot: 'loading',
   bootError: '',
+  page: DEFAULT_PAGE,
   me: null,
-  demo: false,
   version: '',
   loginInfo: '',
   loginError: '',
   loggingIn: false,
+  hosts: [],
+  selectedHostId: null,
+  hostStates: {},
   state: emptyState(),
   presence: { online: 0, connections: 0, users: [] },
   activity: [],
   query: '',
   filter: 'all',
+  sort: 'name',
+  dir: 'asc',
   conn: 'connecting',
   drawerVm: null,
   details: emptyDetails(),
   modal: null,
   modalBusy: false,
   pending: new Set(),
+  selection: new Set(),
+  selectMode: false,
+  bulkBusy: false,
   switches: emptySwitches(),
+  metrics: { host: emptyHostMetrics(), vms: {} },
   lastDrawerSig: '',
   sessionLostFlag: false,
 });
@@ -55,7 +87,12 @@ class AppStore {
     this.retryTimer = null;
     this.retryAttempt = 0;
     this.detailSeq = 0;
+    this.metricsSeq = 0;
+    this.vmMetricsSeq = new Map();
+    this.metricsTimer = null;
     this.showToast = null;
+    this.drawerPushed = false;
+    this.urlSyncInstalled = false;
   }
 
   getState = () => this.state;
@@ -99,6 +136,25 @@ class AppStore {
   }
 
   // ---- helper baca state ---------------------------------------------------
+  getHostId() {
+    return (
+      this.state.selectedHostId ||
+      this.state.state?.hostId ||
+      this.state.hosts.find((h) => h.isDefault)?.id ||
+      this.state.hosts[0]?.id ||
+      'local'
+    );
+  }
+
+  hostApi(path, hostId = this.getHostId()) {
+    return `/api/hosts/${encodeURIComponent(hostId)}${path}`;
+  }
+
+  selectedHost() {
+    const id = this.getHostId();
+    return this.state.hosts.find((h) => h.id === id) || null;
+  }
+
   findVm(vmName) {
     const key = String(vmName ?? '').toLowerCase();
     return (this.state.state.vms || []).find((v) => String(v.name).toLowerCase() === key) || null;
@@ -106,7 +162,9 @@ class AppStore {
 
   getLock(vmName) {
     const locks = this.state.state.locks || {};
-    return locks[String(vmName).toLowerCase()] || null;
+    const key = String(vmName).toLowerCase();
+    const hostId = this.state.selectedHostId || this.state.state?.hostId;
+    return (hostId && locks[`${hostId}:${key}`]) || locks[key] || null;
   }
 
   isBusy(vmName) {
@@ -126,22 +184,186 @@ class AppStore {
     this.set({ pending });
   }
 
+  // ---- sinkronisasi URL ----------------------------------------------------
+  installUrlSync() {
+    if (this.urlSyncInstalled || typeof window === 'undefined') return;
+    this.urlSyncInstalled = true;
+    window.addEventListener('popstate', this.onPopState);
+    window.addEventListener('hashchange', this.onHashChange);
+  }
+
+  syncUrl({ push = false } = {}) {
+    if (typeof window === 'undefined') return;
+    const { query, filter, sort, dir, drawerVm, page, hosts, selectedHostId } = this.state;
+    const host = hosts.length > 1 ? selectedHostId : null;
+    const search = buildSearch({ q: query, status: filter, sort, dir, vm: drawerVm, host });
+    const next = `${window.location.pathname}${search}${pageHash(page)}`;
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (current === next) return;
+    const historyState = { hvDrawer: Boolean(push) || this.drawerPushed, hvPage: page };
+    try {
+      if (push) window.history.pushState(historyState, '', next);
+      else window.history.replaceState(historyState, '', next);
+    } catch {
+      // History API tidak tersedia/dibatasi; state UI tetap jalan.
+    }
+  }
+
+  navigate(page) {
+    if (!this.state.me) return;
+    const next = normalizePage(page, this.state.me.role);
+    if (next === this.state.page) {
+      this.syncUrl();
+      return;
+    }
+    this.drawerPushed = false;
+    this.set({
+      page: next,
+      selection: new Set(),
+      selectMode: false,
+      drawerVm: null,
+      lastDrawerSig: '',
+      details: { ...emptyDetails(), seq: this.detailSeq },
+    });
+    this.syncUrl({ push: true });
+  }
+
+  onHashChange = () => {
+    if (!this.state.me) return;
+    const raw = readPageFromHash(window.location.hash);
+    const page = normalizePage(raw, this.state.me.role);
+    if (page === this.state.page && raw === page) return;
+    const pageChanged = page !== this.state.page;
+    this.drawerPushed = false;
+    this.set({
+      page,
+      ...(pageChanged ? { selection: new Set(), selectMode: false } : {}),
+      ...(pageChanged && this.state.drawerVm
+        ? {
+            drawerVm: null,
+            lastDrawerSig: '',
+            details: { ...emptyDetails(), seq: this.detailSeq },
+          }
+        : {}),
+    });
+    this.syncUrl();
+  };
+
+  onPopState = (event) => {
+    if (!this.state.me) return;
+    const url = readUrlState();
+    if (url.host && url.host !== this.state.selectedHostId) {
+      this.switchHost(url.host, { sync: false });
+    }
+    const rawPage = readPageFromHash(window.location.hash);
+    const page = normalizePage(rawPage, this.state.me.role);
+    const pageChanged = page !== this.state.page;
+    this.set({
+      query: url.q,
+      filter: url.status,
+      sort: url.sort,
+      dir: url.dir,
+      page,
+      selection: new Set(),
+      ...(pageChanged ? { selectMode: false } : {}),
+    });
+
+    if (url.vm) {
+      const vm = this.findVm(url.vm);
+      if (!vm) {
+        if (this.state.drawerVm) this.closeDrawerInternal();
+        this.drawerPushed = false;
+        this.toast('info', 'VM tidak ditemukan', `VM '${url.vm}' sudah tidak ada di host ini.`);
+        this.syncUrl();
+        return;
+      }
+      this.drawerPushed = Boolean(event?.state?.hvDrawer);
+      const openName = String(this.state.drawerVm || '').toLowerCase();
+      const sameOpen = openName === String(vm.name).toLowerCase() && !this.state.details.error;
+      if (!sameOpen) this.openDrawerInternal(vm.name);
+      if (rawPage !== page) this.syncUrl();
+      return;
+    }
+
+    this.drawerPushed = false;
+    if (this.state.drawerVm) this.closeDrawerInternal();
+    if (rawPage !== page) this.syncUrl();
+  };
+
+  async restoreUrlState(ready) {
+    const url = readUrlState();
+    this.set({
+      query: url.q,
+      filter: url.status,
+      sort: url.sort,
+      dir: url.dir,
+    });
+    if (!url.vm) {
+      if (url.host) {
+        const me = this.state.me;
+        await ready;
+        if (!this.state.me || this.state.me !== me) return;
+        if (url.host !== this.state.selectedHostId && this.state.hosts.some((h) => h.id === url.host)) {
+          this.switchHost(url.host, { sync: false });
+          try {
+            await this.refreshHostState(url.host);
+          } catch {}
+          if (!this.state.me || this.state.me !== me) return;
+        }
+      }
+      this.syncUrl();
+      return;
+    }
+    const me = this.state.me;
+    await ready;
+    if (!this.state.me || this.state.me !== me) return;
+    if (url.host && url.host !== this.state.selectedHostId) {
+      this.switchHost(url.host, { sync: false });
+      try {
+        await this.refreshHostState(url.host);
+      } catch {}
+      if (!this.state.me || this.state.me !== me) return;
+    }
+    const vm = this.findVm(url.vm);
+    if (!vm && this.state.state.updatedAt) {
+      this.toast('info', 'VM tidak ditemukan', `VM '${url.vm}' tidak ada di host ini.`);
+      this.syncUrl();
+      return;
+    }
+    this.drawerPushed = false;
+    this.openDrawerInternal(vm?.name || url.vm);
+    this.syncUrl();
+  }
+
   // ---- sesi & auth ---------------------------------------------------------
   resetSession() {
     this.detailSeq = 0;
+    this.stopHostMetrics();
+    this.vmMetricsSeq.clear();
+    this.drawerPushed = false;
     this.set({
+      hosts: [],
+      selectedHostId: null,
+      hostStates: {},
       state: emptyState(),
       presence: { online: 0, connections: 0, users: [] },
       activity: [],
+      page: DEFAULT_PAGE,
       query: '',
       filter: 'all',
+      sort: 'name',
+      dir: 'asc',
       conn: 'connecting',
       drawerVm: null,
       details: emptyDetails(),
       modal: null,
       modalBusy: false,
       pending: new Set(),
+      selection: new Set(),
+      selectMode: false,
+      bulkBusy: false,
       switches: emptySwitches(),
+      metrics: { host: emptyHostMetrics(), vms: {} },
       lastDrawerSig: '',
       sessionLostFlag: false,
     });
@@ -154,7 +376,6 @@ class AppStore {
       this.resetSession();
       this.set({
         me: me.user,
-        demo: Boolean(me.demo),
         version: me.version || '',
         boot: 'ready',
         loginInfo: '',
@@ -182,7 +403,6 @@ class AppStore {
       this.resetSession();
       this.set({
         me: res.user,
-        demo: Boolean(res.demo),
         version: res.version || '',
         loggingIn: false,
         loginInfo: '',
@@ -203,15 +423,30 @@ class AppStore {
       // tetap lanjut ke layar login
     }
     this.teardownLive();
+    this.drawerPushed = false;
     this.set({
       me: null,
       loginInfo: 'Anda telah keluar.',
       loginError: '',
       loggingIn: false,
+      page: DEFAULT_PAGE,
+      hosts: [],
+      selectedHostId: null,
+      hostStates: {},
+      state: emptyState(),
       modal: null,
       modalBusy: false,
       drawerVm: null,
+      details: emptyDetails(),
+      query: '',
+      filter: 'all',
+      sort: 'name',
+      dir: 'asc',
+      selection: new Set(),
+      selectMode: false,
+      bulkBusy: false,
     });
+    this.syncUrl();
   }
 
   sessionLost(reason) {
@@ -220,18 +455,25 @@ class AppStore {
     this.set({
       sessionLostFlag: true,
       me: null,
+      page: DEFAULT_PAGE,
       loginInfo: reason || 'Sesi Anda telah berakhir. Silakan masuk kembali.',
       loginError: '',
     });
   }
 
   enterApp() {
+    if (typeof window !== 'undefined') {
+      const page = normalizePage(readPageFromHash(window.location.hash), this.state.me?.role);
+      this.set({ page });
+    }
     this.connectEvents();
-    this.refreshAll().catch((err) => {
+    const ready = this.refreshAll().catch((err) => {
       if (err.status !== 401 && this.state.me) {
         this.toast('error', 'Gagal memuat data awal', err.message || 'Periksa koneksi ke server.');
       }
     });
+    this.restoreUrlState(ready);
+    this.startHostMetrics();
   }
 
   // ---- SSE -----------------------------------------------------------------
@@ -246,6 +488,7 @@ class AppStore {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    this.stopHostMetrics();
     this.retryAttempt = 0;
     this.set({ conn: 'connecting' });
   }
@@ -308,7 +551,13 @@ class AppStore {
       try {
         const me = await api('GET', '/api/me');
         if (!this.state.me || !me?.user) return;
-        this.set({ me: me.user });
+        const page = normalizePage(this.state.page, me.user.role);
+        const pageChanged = page !== this.state.page;
+        this.set({
+          me: me.user,
+          ...(pageChanged ? { page, selection: new Set(), selectMode: false } : {}),
+        });
+        if (pageChanged) this.syncUrl();
         this.connectEvents();
         this.refreshAll().catch(() => {});
       } catch (err) {
@@ -318,24 +567,136 @@ class AppStore {
     }, delay);
   }
 
+  applyHosts(hosts, defaultHostId = null) {
+    const list = Array.isArray(hosts) ? hosts : [];
+    const valid = new Set(list.map((h) => h.id));
+    const url = readUrlState();
+    const fromUrl = url.host && valid.has(url.host) ? url.host : null;
+    const firstLoad = this.state.hosts.length === 0;
+    let selected = firstLoad ? null : this.state.selectedHostId;
+    if (!selected || !valid.has(selected)) {
+      selected =
+        fromUrl ||
+        (defaultHostId && valid.has(defaultHostId) ? defaultHostId : null) ||
+        list.find((h) => h.isDefault)?.id ||
+        list[0]?.id ||
+        'local';
+    }
+    const hostState = this.state.hostStates?.[selected] || null;
+    const patch = {
+      hosts: list,
+      selectedHostId: selected,
+    };
+    if (hostState) patch.state = hostState;
+    else if (this.state.state?.hostId && this.state.state.hostId !== selected) {
+      patch.state = { ...emptyState(), hostId: selected };
+    }
+    this.set(patch);
+  }
+
+  switchHost(hostId, { sync = true } = {}) {
+    if (!hostId || hostId === this.state.selectedHostId) return false;
+    if (!this.state.hosts.some((h) => h.id === hostId)) return false;
+    const nextState = this.state.hostStates?.[hostId] || { ...emptyState(), hostId };
+    this.drawerPushed = false;
+    this.set({
+      selectedHostId: hostId,
+      state: nextState,
+      selection: new Set(),
+      selectMode: false,
+      drawerVm: null,
+      lastDrawerSig: '',
+      details: { ...emptyDetails(), seq: this.detailSeq },
+      modal: null,
+      modalBusy: false,
+      switches: emptySwitches(),
+      metrics: { host: emptyHostMetrics(), vms: {} },
+      pending: new Set(),
+      activity: this.state.activity,
+    });
+    if (sync) this.syncUrl();
+    this.refreshHostState(hostId).catch(() => {});
+    this.fetchHostMetrics();
+    return true;
+  }
+
+  selectHost(hostId) {
+    if (!this.switchHost(hostId)) return;
+  }
+
+  async refreshHostState(hostId = this.getHostId()) {
+    const st = await api('GET', this.hostApi('/state', hostId));
+    if (!this.state.me) return;
+    if (st && typeof st === 'object') this.applyState({ ...st, hostId: st.hostId || hostId });
+  }
+
   applyState(st) {
     if (!st || typeof st !== 'object') return;
-    const prevState = this.state.state || emptyState();
+    const hostId = String(
+      st.hostId ||
+        this.state.selectedHostId ||
+        this.state.hosts.find((h) => h.isDefault)?.id ||
+        this.state.hosts[0]?.id ||
+        'local',
+    );
+    const prevForHost = this.state.hostStates?.[hostId] || emptyState();
     const host = st.host ?? null;
     const incomingLocks = st.locks && typeof st.locks === 'object' && !Array.isArray(st.locks) ? st.locks : {};
     // Pertahankan referensi objek yang isinya sama supaya memo/selector tidak
     // menganggapnya berubah saat hanya sebagian kecil snapshot yang berubah.
     const nextState = {
-      host: deepEqual(prevState.host, host) ? prevState.host : host,
-      vms: reconcileVmList(prevState.vms, Array.isArray(st.vms) ? st.vms : []),
-      locks: reconcileLocks(prevState.locks, incomingLocks),
+      hostId,
+      host: deepEqual(prevForHost.host, host) ? prevForHost.host : host,
+      vms: reconcileVmList(prevForHost.vms, Array.isArray(st.vms) ? st.vms : []),
+      locks: reconcileLocks(prevForHost.locks, incomingLocks),
       updatedAt: st.updatedAt ?? null,
-      demo: Boolean(st.demo),
       agentOk: Boolean(st.agentOk),
       agentError: st.agentError ?? null,
     };
-    this.set((prev) => ({ state: nextState, demo: prev.demo || nextState.demo }));
-    this.refreshDrawerIfNeeded();
+    const hostStates = { ...this.state.hostStates, [hostId]: nextState };
+    let hosts = this.state.hosts;
+    if (hosts.length) {
+      let changed = false;
+      hosts = hosts.map((h) => {
+        if (h.id !== hostId) return h;
+        const agentOk = Boolean(st.agentOk);
+        const agentError = st.agentError ?? null;
+        const vmCount = nextState.vms.length;
+        const updatedAt = st.updatedAt ?? null;
+        const computerName = nextState.host?.computerName || h.computerName || '';
+        if (
+          h.agentOk === agentOk &&
+          h.agentError === agentError &&
+          h.vmCount === vmCount &&
+          h.updatedAt === updatedAt &&
+          h.computerName === computerName
+        ) {
+          return h;
+        }
+        changed = true;
+        return { ...h, agentOk, agentError, vmCount, updatedAt, computerName };
+      });
+      if (!changed) hosts = this.state.hosts;
+    }
+    const isSelected = !this.state.selectedHostId || this.state.selectedHostId === hostId;
+    let selection = this.state.selection;
+    if (isSelected && selection.size) {
+      const known = new Set(nextState.vms.map((v) => String(v.name).toLowerCase()));
+      let stale = false;
+      for (const key of selection) {
+        if (!known.has(key)) {
+          stale = true;
+          break;
+        }
+      }
+      if (stale) selection = new Set([...selection].filter((key) => known.has(key)));
+    }
+    this.set({
+      hostStates,
+      hosts,
+      ...(isSelected ? { state: nextState, selectedHostId: hostId, selection } : {}),
+    });
+    if (isSelected) this.refreshDrawerIfNeeded();
   }
 
   applyPresence(p) {
@@ -360,6 +721,7 @@ class AppStore {
   onVmEvent(ev) {
     const vmName = ev?.vmName;
     if (!vmName || !this.state.drawerVm) return;
+    if (ev?.hostId && ev.hostId !== this.getHostId()) return;
     if (String(this.state.drawerVm).toLowerCase() !== String(vmName).toLowerCase()) return;
     if (this.state.pending.has(String(vmName).toLowerCase())) return;
     const { details } = this.state;
@@ -367,27 +729,295 @@ class AppStore {
   }
 
   async refreshAll() {
-    const [st, act] = await Promise.all([api('GET', '/api/state'), api('GET', '/api/activity?limit=100')]);
+    const hostsRes = await api('GET', '/api/hosts');
+    if (!this.state.me) return;
+    const hosts = Array.isArray(hostsRes?.hosts) ? hostsRes.hosts : [];
+    const defaultHostId =
+      hostsRes?.defaultHostId || hosts.find((h) => h.isDefault)?.id || hosts[0]?.id || 'local';
+    this.applyHosts(hosts, defaultHostId);
+    const hostId = this.getHostId();
+    const [st, act] = await Promise.all([
+      api('GET', this.hostApi('/state', hostId)),
+      api('GET', '/api/activity?limit=100'),
+    ]);
     if (!this.state.me) return;
     if (st && typeof st === 'object') {
       // Saat SSE sudah tersambung, event presence dari stream lebih baru daripada snapshot HTTP ini.
       if (st.presence && this.state.conn !== 'online') this.applyPresence(st.presence);
-      this.applyState(st);
+      this.applyState({ ...st, hostId: st.hostId || hostId });
     }
     this.set({ activity: Array.isArray(act?.entries) ? act.entries : [] });
+    this.fetchHostMetrics();
   }
 
-  // ---- filter & pencarian --------------------------------------------------
+  // ---- riwayat metrik ------------------------------------------------------
+  // Data diambil saat mount + refresh berkala terpisah dari SSE (rentang 15m).
+  // Respons berurutan dijaga `seq`; error jaringan tidak mengosongkan grafik lama.
+  async fetchHostMetrics({ silent = false } = {}) {
+    if (!this.state.selectedHostId) return;
+    const hostId = this.getHostId();
+    const seq = ++this.metricsSeq;
+    const current = this.state.metrics.host;
+    if (!silent || !current.points.length) {
+      this.set({ metrics: { ...this.state.metrics, host: { ...current, loading: true, error: null } } });
+    }
+    try {
+      const res = await api('GET', this.hostApi(`/metrics?range=${METRICS_RANGE}`, hostId));
+      if (this.metricsSeq !== seq || this.getHostId() !== hostId) return;
+      const points = Array.isArray(res?.points) ? res.points : [];
+      this.set({
+        metrics: {
+          ...this.state.metrics,
+          host: {
+            loading: false,
+            error: null,
+            points,
+            intervalMs: Number(res?.intervalMs) || 0,
+            rangeMs: Number(res?.rangeMs) || 0,
+            fetchedAt: Date.now(),
+          },
+        },
+      });
+    } catch (err) {
+      if (this.metricsSeq !== seq || err.status === 401 || this.getHostId() !== hostId) return;
+      this.set({
+        metrics: {
+          ...this.state.metrics,
+          host: {
+            ...this.state.metrics.host,
+            loading: false,
+            error: err.message || 'Gagal memuat riwayat metrik host.',
+          },
+        },
+      });
+    }
+  }
+
+  startHostMetrics() {
+    if (this.metricsTimer || typeof window === 'undefined') return;
+    this.fetchHostMetrics();
+    this.metricsTimer = setInterval(() => {
+      this.fetchHostMetrics({ silent: true });
+      // Tren VM ikut diperbarui hanya saat drawer sedang terbuka (satu request kecil).
+      if (this.state.drawerVm) this.fetchVmMetrics(this.state.drawerVm);
+    }, HOST_METRICS_REFRESH_MS);
+  }
+
+  stopHostMetrics() {
+    if (this.metricsTimer) {
+      clearInterval(this.metricsTimer);
+      this.metricsTimer = null;
+    }
+  }
+
+  async fetchVmMetrics(vmName) {
+    const name = this.findVm(vmName)?.name || vmName;
+    if (!name) return;
+    const hostId = this.getHostId();
+    const key = `${hostId}:${String(name).toLowerCase()}`;
+    const seq = (this.vmMetricsSeq.get(key) || 0) + 1;
+    this.vmMetricsSeq.set(key, seq);
+    const current = this.state.metrics.vms[key] || emptyVmMetrics();
+    if (!current.points.length) {
+      this.set({
+        metrics: {
+          ...this.state.metrics,
+          vms: { ...this.state.metrics.vms, [key]: { ...current, loading: true, error: null } },
+        },
+      });
+    }
+    try {
+      const res = await api(
+        'GET',
+        this.hostApi(`/vms/${encodeURIComponent(name)}/metrics?range=${METRICS_RANGE}`, hostId),
+      );
+      if (this.vmMetricsSeq.get(key) !== seq) return;
+      if (this.getHostId() !== hostId) return;
+      if (String(this.state.drawerVm || '').toLowerCase() !== String(name).toLowerCase()) return;
+      this.set({
+        metrics: {
+          ...this.state.metrics,
+          vms: {
+            ...this.state.metrics.vms,
+            [key]: {
+              loading: false,
+              error: null,
+              points: Array.isArray(res?.points) ? res.points : [],
+              intervalMs: Number(res?.intervalMs) || 0,
+              rangeMs: Number(res?.rangeMs) || 0,
+              fetchedAt: Date.now(),
+            },
+          },
+        },
+      });
+    } catch (err) {
+      if (this.vmMetricsSeq.get(key) !== seq || err.status === 401 || this.getHostId() !== hostId) return;
+      this.set({
+        metrics: {
+          ...this.state.metrics,
+          vms: {
+            ...this.state.metrics.vms,
+            [key]: {
+              ...(this.state.metrics.vms[key] || emptyVmMetrics()),
+              loading: false,
+              error: err.message || 'Gagal memuat riwayat metrik VM.',
+            },
+          },
+        },
+      });
+    }
+  }
+
+  // ---- filter, pencarian, sorting ------------------------------------------
   setQuery(query) {
-    this.set({ query });
+    if (query === this.state.query) return;
+    this.set({ query, selection: this.state.selection.size ? new Set() : this.state.selection });
+    this.syncUrl();
   }
 
   setFilter(filter) {
-    this.set({ filter });
+    const next = FILTERS.some((f) => f.key === filter) ? filter : 'all';
+    if (next === this.state.filter) return;
+    this.set({ filter: next, selection: new Set() });
+    this.syncUrl();
   }
 
   resetFilter() {
-    this.set({ query: '', filter: 'all' });
+    this.set({ query: '', filter: 'all', selection: new Set() });
+    this.syncUrl();
+  }
+
+  setSort(sort) {
+    const next = SORT_KEYS.includes(sort) ? sort : 'name';
+    if (next === this.state.sort) return;
+    this.set({ sort: next, dir: defaultSortDir(next), selection: new Set() });
+    this.syncUrl();
+  }
+
+  toggleSortDir() {
+    const dir = this.state.dir === 'asc' ? 'desc' : 'asc';
+    this.set({ dir, selection: new Set() });
+    this.syncUrl();
+  }
+
+  // ---- seleksi & aksi massal ----------------------------------------------
+  toggleSelectMode() {
+    if (this.state.me?.role !== 'admin') return;
+    const selectMode = !this.state.selectMode;
+    this.set({ selectMode, selection: new Set() });
+  }
+
+  setVmSelected(vmName, selected) {
+    if (this.state.me?.role !== 'admin') return;
+    const vm = this.findVm(vmName);
+    if (selected && (!vm || this.isBusy(vm.name))) return;
+    const key = String(vm?.name || vmName).toLowerCase();
+    const selection = new Set(this.state.selection);
+    if (selected) selection.add(key);
+    else selection.delete(key);
+    this.set({ selection });
+  }
+
+  clearSelection() {
+    if (this.state.selection.size) this.set({ selection: new Set() });
+  }
+
+  getBulkTargets(action) {
+    const states = BULK_ACTION_STATES[action];
+    if (!states) return [];
+    const byKey = new Map((this.state.state.vms || []).map((vm) => [String(vm.name).toLowerCase(), vm]));
+    const targets = [];
+    for (const key of this.state.selection) {
+      const vm = byKey.get(key);
+      if (!vm || this.isBusy(vm.name)) continue;
+      if (!states.includes(vm.state)) continue;
+      targets.push(vm);
+    }
+    return targets;
+  }
+
+  askBulkAction(action) {
+    if (this.state.me?.role !== 'admin' || this.state.bulkBusy) return;
+    if (!BULK_ACTION_STATES[action]) return;
+    const targets = this.getBulkTargets(action);
+    if (!targets.length) {
+      this.toast(
+        'info',
+        `Tidak ada VM untuk ${actionLabel(action)}`,
+        'VM yang dipilih sedang terkunci atau statusnya tidak sesuai.',
+      );
+      return;
+    }
+    const vmNames = targets.map((vm) => vm.name);
+    if (action === 'shutdown') {
+      this.openConfirm({ kind: 'bulkAction', action, vmNames });
+    } else {
+      this.executeBulkAction(action, vmNames);
+    }
+  }
+
+  async executeBulkAction(action, vmNames) {
+    if (this.state.me?.role !== 'admin' || this.state.bulkBusy) return;
+    const list = Array.isArray(vmNames) ? vmNames.filter(Boolean) : [];
+    if (!list.length) return;
+    const label = actionLabel(action);
+    this.set({ bulkBusy: true });
+    const queue = [...list];
+    const ok = [];
+    const failed = [];
+    let aborted = false;
+
+    const worker = async () => {
+      while (!aborted) {
+        const name = queue.shift();
+        if (!name) return;
+        if (this.isBusy(name)) {
+          failed.push({ name, message: 'Sedang diproses' });
+          continue;
+        }
+        try {
+          const res = await this.runVmAction(name, action, {
+            notifyError: false,
+            notifySuccess: false,
+          });
+          if (res == null) failed.push({ name, message: 'Sedang diproses' });
+          else ok.push(name);
+        } catch (err) {
+          if (err?.status === 401) {
+            aborted = true;
+            return;
+          }
+          failed.push({ name, message: err?.message || 'Permintaan gagal.' });
+        }
+      }
+    };
+
+    try {
+      const workers = Array.from(
+        { length: Math.min(BULK_CONCURRENCY, queue.length) },
+        () => worker(),
+      );
+      await Promise.all(workers);
+    } finally {
+      this.set({ bulkBusy: false, selection: new Set() });
+    }
+
+    if (aborted) return;
+    const total = ok.length + failed.length;
+    if (!failed.length) {
+      this.toast('success', `${label} selesai`, `${ok.length} VM berhasil diproses.`);
+      return;
+    }
+    const preview = failed
+      .slice(0, 3)
+      .map((f) => `${f.name} (${f.message})`)
+      .join('; ');
+    const more = failed.length > 3 ? `; dan ${failed.length - 3} lainnya` : '';
+    this.toast(
+      'error',
+      `${label} selesai dengan kegagalan`,
+      `${ok.length} dari ${total} berhasil. Gagal: ${preview}${more}`,
+    );
   }
 
   // ---- drawer detail VM ----------------------------------------------------
@@ -401,6 +1031,13 @@ class AppStore {
     const name = this.findVm(vmName)?.name || vmName;
     const { drawerVm, details } = this.state;
     if (drawerVm === name && details.vmName === name && !details.error) return;
+    this.drawerPushed = true;
+    this.openDrawerInternal(name);
+    this.syncUrl({ push: true });
+  }
+
+  openDrawerInternal(vmName) {
+    const name = this.findVm(vmName)?.name || vmName;
     const seq = ++this.detailSeq;
     this.set({
       drawerVm: name,
@@ -408,9 +1045,25 @@ class AppStore {
       lastDrawerSig: this.drawerSignature(name),
     });
     this.fetchDetails(name);
+    this.fetchVmMetrics(name);
   }
 
   closeDrawer() {
+    const shouldGoBack = this.drawerPushed;
+    this.drawerPushed = false;
+    this.set({
+      drawerVm: null,
+      lastDrawerSig: '',
+      details: { ...emptyDetails(), seq: this.detailSeq },
+    });
+    if (shouldGoBack && typeof window !== 'undefined') {
+      window.history.back();
+    } else {
+      this.syncUrl();
+    }
+  }
+
+  closeDrawerInternal() {
     this.set({
       drawerVm: null,
       lastDrawerSig: '',
@@ -419,6 +1072,7 @@ class AppStore {
   }
 
   async fetchDetails(vmName) {
+    const hostId = this.getHostId();
     const seq = ++this.detailSeq;
     const same = this.state.details.vmName === vmName;
     const prevData = same ? this.state.details.data : null;
@@ -426,13 +1080,18 @@ class AppStore {
       details: { vmName, loading: true, error: null, data: prevData, seq },
     });
     try {
-      const res = await api('GET', `/api/vms/${encodeURIComponent(vmName)}/details`);
+      const res = await api(
+        'GET',
+        this.hostApi(`/vms/${encodeURIComponent(vmName)}/details`, hostId),
+      );
       if (this.state.details.seq !== seq || this.state.drawerVm !== vmName) return;
+      if (this.getHostId() !== hostId) return;
       this.set({
         details: { ...this.state.details, data: res.details, error: null },
       });
     } catch (err) {
       if (this.state.details.seq !== seq || this.state.drawerVm !== vmName) return;
+      if (this.getHostId() !== hostId) return;
       if (err.status === 401) return;
       if (err.status === 404) {
         this.toast('info', 'VM tidak ditemukan', err.message || `VM '${vmName}' sudah tidak ada.`);
@@ -458,6 +1117,7 @@ class AppStore {
     const sig = this.drawerSignature(name);
     if (sig !== this.state.lastDrawerSig) {
       this.set({ lastDrawerSig: sig });
+      this.fetchVmMetrics(name);
       if (!details.loading) this.fetchDetails(details.vmName || name);
     }
   }
@@ -480,9 +1140,11 @@ class AppStore {
   // ---- switches ------------------------------------------------------------
   async loadSwitches() {
     if (this.state.switches.loading) return;
+    const hostId = this.getHostId();
     this.set({ switches: { ...this.state.switches, loading: true, error: null } });
     try {
-      const res = await api('GET', '/api/switches');
+      const res = await api('GET', this.hostApi('/switches', hostId));
+      if (this.getHostId() !== hostId) return;
       this.set({
         switches: {
           ...this.state.switches,
@@ -497,6 +1159,7 @@ class AppStore {
         this.set({ switches: { ...this.state.switches, loading: false } });
         return;
       }
+      if (this.getHostId() !== hostId) return;
       this.set({
         switches: {
           ...this.state.switches,
@@ -529,6 +1192,41 @@ class AppStore {
     this.set({ modal: { kind: 'checkpoint', vmName: name, error: null }, modalBusy: false });
   }
 
+  openConfigModal(vmName) {
+    if (this.state.me?.role !== 'admin') return;
+    const name = this.findVm(vmName)?.name || vmName;
+    this.set({ modal: { kind: 'config', vmName: name, error: null }, modalBusy: false });
+    if (!this.state.switches.loaded && !this.state.switches.loading) this.loadSwitches();
+    const { details } = this.state;
+    const matches = details.vmName && String(details.vmName).toLowerCase() === String(name).toLowerCase();
+    if (!matches || !details.data) {
+      if (!details.loading || !matches) this.fetchDetails(name);
+    }
+  }
+
+  openResizeDiskModal(vmName, disk) {
+    if (this.state.me?.role !== 'admin') return;
+    const name = this.findVm(vmName)?.name || vmName;
+    this.set({ modal: { kind: 'resizeDisk', vmName: name, disk, error: null }, modalBusy: false });
+  }
+
+  openPasswordModal() {
+    if (!this.state.me) return;
+    this.set({ modal: { kind: 'changePassword', error: null }, modalBusy: false });
+  }
+
+  updateMe(patch) {
+    if (!this.state.me) return;
+    const me = { ...this.state.me, ...patch };
+    const page = normalizePage(this.state.page, me.role);
+    const pageChanged = page !== this.state.page;
+    this.set({
+      me,
+      ...(pageChanged ? { page, selection: new Set(), selectMode: false } : {}),
+    });
+    if (pageChanged) this.syncUrl();
+  }
+
   setModalError(message) {
     const cur = this.state.modal;
     if (!cur) return;
@@ -536,19 +1234,22 @@ class AppStore {
   }
 
   // ---- aksi VM -------------------------------------------------------------
-  async runVmAction(vmName, act, { notifyError = true } = {}) {
+  async runVmAction(vmName, act, { notifyError = true, notifySuccess = true } = {}) {
     const key = String(vmName).toLowerCase();
     if (this.state.pending.has(key)) return null;
+    const hostId = this.getHostId();
     this.addPending(key);
     try {
       const res = await api(
         'POST',
-        `/api/vms/${encodeURIComponent(vmName)}/actions`,
+        this.hostApi(`/vms/${encodeURIComponent(vmName)}/actions`, hostId),
         { action: act },
         { timeoutMs: VM_ACTION_TIMEOUT_MS },
       );
-      const label = actionLabel(act);
-      this.toast('success', `${label} berhasil`, res?.message || `Aksi ${label} pada ${vmName} selesai.`);
+      if (notifySuccess) {
+        const label = actionLabel(act);
+        this.toast('success', `${label} berhasil`, res?.message || `Aksi ${label} pada ${vmName} selesai.`);
+      }
       return res;
     } catch (err) {
       if (notifyError && err.status !== 401) {
@@ -564,6 +1265,7 @@ class AppStore {
   async runCheckpointOp(kind, vmName, { id, cpName, notifyError = true } = {}) {
     const key = String(vmName).toLowerCase();
     if (this.state.pending.has(key)) return null;
+    const hostId = this.getHostId();
     this.addPending(key);
     try {
       let res;
@@ -571,7 +1273,7 @@ class AppStore {
       if (kind === 'create') {
         res = await api(
           'POST',
-          `/api/vms/${encodeURIComponent(vmName)}/checkpoints`,
+          this.hostApi(`/vms/${encodeURIComponent(vmName)}/checkpoints`, hostId),
           { name: cpName || '' },
           { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
         );
@@ -579,7 +1281,10 @@ class AppStore {
       } else if (kind === 'apply') {
         res = await api(
           'POST',
-          `/api/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}/restore`,
+          this.hostApi(
+            `/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}/restore`,
+            hostId,
+          ),
           {},
           { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
         );
@@ -587,7 +1292,10 @@ class AppStore {
       } else {
         res = await api(
           'DELETE',
-          `/api/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}`,
+          this.hostApi(
+            `/vms/${encodeURIComponent(vmName)}/checkpoints/${encodeURIComponent(id)}`,
+            hostId,
+          ),
           {},
           { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
         );
@@ -613,16 +1321,23 @@ class AppStore {
   async runDeleteVm(vmName, deleteVhds, { notifyError = true } = {}) {
     const key = String(vmName).toLowerCase();
     if (this.state.pending.has(key)) return null;
+    const hostId = this.getHostId();
     this.addPending(key);
     try {
       const res = await api(
         'DELETE',
-        `/api/vms/${encodeURIComponent(vmName)}`,
+        this.hostApi(`/vms/${encodeURIComponent(vmName)}`, hostId),
         { deleteVhds: Boolean(deleteVhds) },
         { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
       );
       this.toast('success', 'VM dihapus', res?.message || `VM '${vmName}' dihapus.`);
-      if (this.state.drawerVm && String(this.state.drawerVm).toLowerCase() === key) this.closeDrawer();
+      if (
+        this.getHostId() === hostId &&
+        this.state.drawerVm &&
+        String(this.state.drawerVm).toLowerCase() === key
+      ) {
+        this.closeDrawer();
+      }
       return res;
     } catch (err) {
       if (notifyError && err.status !== 401) {
@@ -662,11 +1377,13 @@ class AppStore {
   async confirmModal(deleteVhds = false) {
     const { modal, modalBusy } = this.state;
     if (!modal || modalBusy) return;
-    if (!['action', 'applyCheckpoint', 'deleteCheckpoint', 'deleteVm'].includes(modal.kind)) return;
+    if (!['action', 'applyCheckpoint', 'deleteCheckpoint', 'deleteVm', 'bulkAction'].includes(modal.kind)) return;
     this.set({ modalBusy: true, modal: { ...modal, error: null } });
     try {
       if (modal.kind === 'action') {
         await this.runVmAction(modal.vmName, modal.action, { notifyError: false });
+      } else if (modal.kind === 'bulkAction') {
+        await this.executeBulkAction(modal.action, modal.vmNames);
       } else if (modal.kind === 'applyCheckpoint') {
         await this.runCheckpointOp('apply', modal.vmName, { id: modal.cpId, notifyError: false });
       } else if (modal.kind === 'deleteCheckpoint') {
@@ -699,9 +1416,10 @@ class AppStore {
     if (this.state.me?.role !== 'admin') return false;
     const modal = this.state.modal;
     if (!modal || modal.kind !== 'create' || this.state.modalBusy) return false;
+    const hostId = this.getHostId();
     this.set({ modalBusy: true, modal: { ...modal, error: null } });
     try {
-      const res = await api('POST', '/api/vms', payload, {
+      const res = await api('POST', this.hostApi('/vms', hostId), payload, {
         timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS,
       });
       this.toast('success', 'VM dibuat', res?.message || `VM '${payload.name}' berhasil dibuat.`);
@@ -715,6 +1433,95 @@ class AppStore {
       const cur = this.state.modal;
       if (cur && cur.kind === 'create') {
         this.set({ modal: { ...cur, error: err.message || 'Gagal membuat VM.' }, modalBusy: false });
+      } else {
+        this.set({ modalBusy: false });
+      }
+      return false;
+    }
+  }
+
+  async updateVmConfig(vmName, payload) {
+    if (this.state.me?.role !== 'admin') return false;
+    const modal = this.state.modal;
+    if (!modal || modal.kind !== 'config' || this.state.modalBusy) return false;
+    const hostId = this.getHostId();
+    this.set({ modalBusy: true, modal: { ...modal, error: null } });
+    try {
+      const res = await api(
+        'PATCH',
+        this.hostApi(`/vms/${encodeURIComponent(vmName)}/config`, hostId),
+        payload,
+        { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
+      );
+      const newName = res?.vmName || vmName;
+      this.toast('success', 'Konfigurasi diperbarui', res?.message || `Konfigurasi '${vmName}' diperbarui.`);
+      this.set({ modal: null, modalBusy: false });
+      if (String(newName).toLowerCase() !== String(vmName).toLowerCase()) {
+        const wasOpen =
+          this.state.drawerVm &&
+          String(this.state.drawerVm).toLowerCase() === String(vmName).toLowerCase();
+        if (wasOpen) {
+          const seq = ++this.detailSeq;
+          this.set({
+            drawerVm: newName,
+            details: { vmName: newName, loading: true, error: null, data: null, seq },
+            lastDrawerSig: this.drawerSignature(newName),
+          });
+          this.syncUrl();
+          this.fetchDetails(newName);
+          this.fetchVmMetrics(newName);
+        }
+        this.refreshAll().catch(() => {});
+      } else {
+        this.refreshDrawerFor(vmName);
+      }
+      return true;
+    } catch (err) {
+      if (err.status === 401) {
+        this.set({ modalBusy: false });
+        return false;
+      }
+      const cur = this.state.modal;
+      if (cur && cur.kind === 'config') {
+        this.set({
+          modal: { ...cur, error: err.message || 'Gagal memperbarui konfigurasi.' },
+          modalBusy: false,
+        });
+      } else {
+        this.set({ modalBusy: false });
+      }
+      return false;
+    }
+  }
+
+  async resizeDisk(vmName, diskKey, sizeGB) {
+    if (this.state.me?.role !== 'admin') return false;
+    const modal = this.state.modal;
+    if (!modal || modal.kind !== 'resizeDisk' || this.state.modalBusy) return false;
+    const hostId = this.getHostId();
+    this.set({ modalBusy: true, modal: { ...modal, error: null } });
+    try {
+      const res = await api(
+        'POST',
+        this.hostApi(`/vms/${encodeURIComponent(vmName)}/disks/resize`, hostId),
+        { ...diskKey, sizeGB: Number(sizeGB) },
+        { timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS },
+      );
+      this.toast('success', 'Disk di-resize', res?.message || `Disk VM '${vmName}' diperbesar.`);
+      this.set({ modal: null, modalBusy: false });
+      this.refreshDrawerFor(vmName);
+      return true;
+    } catch (err) {
+      if (err.status === 401) {
+        this.set({ modalBusy: false });
+        return false;
+      }
+      const cur = this.state.modal;
+      if (cur && cur.kind === 'resizeDisk') {
+        this.set({
+          modal: { ...cur, error: err.message || 'Gagal me-resize disk.' },
+          modalBusy: false,
+        });
       } else {
         this.set({ modalBusy: false });
       }

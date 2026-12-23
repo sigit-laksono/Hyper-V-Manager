@@ -7,12 +7,261 @@ import zlib from 'node:zlib';
 import { createRequestHandler, LOGIN_RATE_LIMITS, SSE_RETRY_MS } from '../src/app.js';
 import { UserStore, SessionStore } from '../src/auth.js';
 import { AuditLog } from '../src/audit.js';
-import { DemoService } from '../src/demo.js';
 import { Manager } from '../src/manager.js';
 import { VERSION } from '../src/config.js';
 import { makeTempDir, removeTempDir, makeTestConfig, delay } from './helpers.js';
 
 const CSRF = { 'x-requested-with': 'hyperv-web' };
+
+const GB = 1024 ** 3;
+const MB = 1024 ** 2;
+
+function serviceError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+class TestVmService {
+  constructor() {
+    this.seed = 1;
+    this.vms = new Map();
+    this._add({
+      name: 'Web-Frontend-01',
+      generation: 2,
+      state: 'Off',
+      cpuCount: 2,
+      memoryStartupMB: 2048,
+      dynamic: false,
+      minMB: 512,
+      maxMB: 2048,
+      switchName: 'Default Switch',
+      mac: '00155DAA0001',
+      ips: ['192.168.10.21'],
+      notes: 'Nginx reverse proxy',
+      diskGB: 40,
+      secureBoot: true,
+      secureBootTemplate: 'MicrosoftWindows',
+      bootOrder: ['HardDrive', 'DvdDrive'],
+    });
+    this._add({
+      name: 'App-Backend-02',
+      generation: 2,
+      state: 'Running',
+      cpuCount: 2,
+      memoryStartupMB: 4096,
+      dynamic: true,
+      minMB: 1024,
+      maxMB: 8192,
+      switchName: 'Default Switch',
+      mac: '00155DAA0002',
+      ips: ['192.168.10.22'],
+      notes: 'Node.js API',
+      diskGB: 60,
+      secureBoot: true,
+      secureBootTemplate: 'MicrosoftWindows',
+      bootOrder: ['HardDrive', 'DvdDrive'],
+    });
+    this._add({
+      name: 'Legacy-ERP',
+      generation: 1,
+      state: 'Off',
+      cpuCount: 1,
+      memoryStartupMB: 1024,
+      dynamic: false,
+      minMB: 1024,
+      maxMB: 1024,
+      switchName: 'Default Switch',
+      mac: '00155DAA0003',
+      ips: ['192.168.10.23'],
+      notes: 'ERP lama',
+      diskGB: 100,
+      secureBoot: false,
+      secureBootTemplate: '',
+      bootOrder: [],
+    });
+  }
+
+  _add(vm) {
+    const base = {
+      id: `test-${vm.name}`,
+      version: '9.0',
+      notes: '',
+      isoPath: null,
+      automaticCheckpointsEnabled: true,
+      checkpointType: 'Production',
+      automaticStartAction: 'StartIfRunning',
+      automaticStopAction: 'Save',
+      secureBoot: true,
+      secureBootTemplate: 'MicrosoftWindows',
+      bootOrder: ['HardDrive', 'DvdDrive'],
+      checkpoints: [],
+      ...vm,
+    };
+    this.vms.set(base.name.toLowerCase(), base);
+  }
+
+  _find(name) {
+    const vm = this.vms.get(String(name || '').toLowerCase());
+    if (!vm) throw serviceError('NOT_FOUND', `VM '${name}' tidak ditemukan.`);
+    return vm;
+  }
+
+  _view(vm) {
+    const running = vm.state === 'Running';
+    const assigned = running ? (vm.dynamic ? vm.minMB : vm.memoryStartupMB) * MB : 0;
+    return {
+      id: vm.id,
+      name: vm.name,
+      state: vm.state,
+      status: running ? 'Operating normally' : 'Stopped',
+      cpuUsage: running ? 12 : 0,
+      memoryAssigned: assigned,
+      memoryDemand: running ? Math.round(assigned * 0.6) : 0,
+      memoryStartup: vm.memoryStartupMB * MB,
+      memoryMinimum: vm.minMB * MB,
+      memoryMaximum: vm.maxMB * MB,
+      dynamicMemoryEnabled: Boolean(vm.dynamic),
+      processorCount: vm.cpuCount,
+      uptimeMs: running ? 3600000 : 0,
+      generation: vm.generation,
+      version: vm.version,
+      notes: vm.notes || '',
+      adapters: [
+        {
+          name: 'Ethernet',
+          switchName: vm.switchName || '',
+          macAddress: vm.mac,
+          status: running ? 'Ok' : 'Disconnected',
+          isConnected: running,
+          ipAddresses: running ? [...(vm.ips || [])] : [],
+        },
+      ],
+    };
+  }
+
+  async snapshot() {
+    this.seed += 1;
+    const vms = [...this.vms.values()]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((vm) => this._view(vm));
+    const total = 16 * GB;
+    return {
+      host: {
+        computerName: 'TEST-HOST',
+        osCaption: 'Windows Server Test',
+        osVersion: '10.0.20348',
+        logicalProcessors: 8,
+        cpuLoad: 10 + (this.seed % 5),
+        memoryTotal: total,
+        memoryFree: 8 * GB,
+        lastBootUpTime: new Date().toISOString(),
+        vmmsStatus: 'Running',
+        storage: [{ name: 'C:', label: 'System', total: 200 * GB, free: 120 * GB }],
+      },
+      vms,
+    };
+  }
+
+  async details(name) {
+    const vm = this._find(name);
+    const view = this._view(vm);
+    const gen2 = vm.generation === 2;
+    return {
+      ...view,
+      automaticCheckpointsEnabled: vm.automaticCheckpointsEnabled,
+      checkpointType: vm.checkpointType,
+      automaticStartAction: vm.automaticStartAction,
+      automaticStopAction: vm.automaticStopAction,
+      secureBoot: gen2 ? Boolean(vm.secureBoot) : false,
+      secureBootTemplate: gen2 ? String(vm.secureBootTemplate || '') : '',
+      bootOrder: gen2 ? [...(vm.bootOrder || [])] : [],
+      disks: [
+        {
+          controllerType: gen2 ? 'SCSI' : 'IDE',
+          controllerNumber: 0,
+          controllerLocation: 0,
+          path: `C:\\VMs\\${vm.name}\\${vm.name}.vhdx`,
+          exists: true,
+          size: vm.diskGB * GB,
+          fileSize: Math.round(vm.diskGB * GB * 0.4),
+          vhdType: 'Dynamic',
+        },
+      ],
+      dvdDrives: [{ controllerNumber: 1, controllerLocation: 0, path: vm.isoPath || null }],
+      checkpoints: [],
+    };
+  }
+
+  async switches() {
+    return [{ name: 'Default Switch', switchType: 'Internal', netAdapter: '', allowManagementOS: true }];
+  }
+
+  async updateVmConfig(vmName, patch) {
+    await delay(120);
+    const vm = this._find(vmName);
+    const original = vm.name;
+    if (patch.cpuCount != null) vm.cpuCount = Number(patch.cpuCount);
+    if (patch.memoryMB != null) vm.memoryStartupMB = Number(patch.memoryMB);
+    if (patch.dynamicMemory != null) vm.dynamic = Boolean(patch.dynamicMemory);
+    if (patch.memoryMinMB != null) vm.minMB = Number(patch.memoryMinMB);
+    if (patch.memoryMaxMB != null) vm.maxMB = Number(patch.memoryMaxMB);
+    if (patch.notes != null) vm.notes = String(patch.notes);
+    if (patch.automaticStartAction != null) vm.automaticStartAction = String(patch.automaticStartAction);
+    if (patch.automaticStopAction != null) vm.automaticStopAction = String(patch.automaticStopAction);
+    if (patch.automaticCheckpointsEnabled != null) {
+      vm.automaticCheckpointsEnabled = Boolean(patch.automaticCheckpointsEnabled);
+    }
+    if (patch.checkpointType != null) vm.checkpointType = String(patch.checkpointType);
+    if (patch.switchName != null) vm.switchName = String(patch.switchName);
+    if (patch.isoPath != null) vm.isoPath = String(patch.isoPath) || null;
+    if (patch.secureBoot != null) vm.secureBoot = Boolean(patch.secureBoot);
+    if (patch.secureBootTemplate != null) vm.secureBootTemplate = String(patch.secureBootTemplate);
+    if (patch.bootOrder != null) vm.bootOrder = [...patch.bootOrder];
+    if (patch.renameTo) {
+      const next = String(patch.renameTo);
+      const duplicate = this.vms.get(next.toLowerCase());
+      if (duplicate && duplicate !== vm) throw serviceError('CONFLICT', `VM dengan nama '${next}' sudah ada.`);
+      this.vms.delete(vm.name.toLowerCase());
+      vm.name = next;
+      vm.id = `test-${next}`;
+      this.vms.set(next.toLowerCase(), vm);
+    }
+    return {
+      vmName: vm.name,
+      message:
+        vm.name !== original
+          ? `VM '${original}' di-rename menjadi '${vm.name}'.`
+          : `Konfigurasi VM '${vm.name}' diperbarui.`,
+    };
+  }
+
+  async createVm(spec) {
+    if (this.vms.has(String(spec.name).toLowerCase())) {
+      throw serviceError('CONFLICT', `VM dengan nama '${spec.name}' sudah ada.`);
+    }
+    this._add({
+      name: spec.name,
+      generation: spec.generation,
+      state: spec.startAfterCreate ? 'Running' : 'Off',
+      cpuCount: spec.cpuCount,
+      memoryStartupMB: spec.memoryMB,
+      dynamic: Boolean(spec.dynamicMemory),
+      minMB: spec.dynamicMemory ? spec.memoryMinMB : spec.memoryMB,
+      maxMB: spec.dynamicMemory ? spec.memoryMaxMB : spec.memoryMB,
+      switchName: spec.switchName || '',
+      mac: '00155DAA00FF',
+      ips: [],
+      notes: '',
+      diskGB: spec.diskGB,
+      secureBoot: spec.generation === 2 ? (spec.secureBoot === undefined ? true : Boolean(spec.secureBoot)) : false,
+      secureBootTemplate: spec.generation === 2 ? String(spec.secureBootTemplate || 'MicrosoftWindows') : '',
+      bootOrder: spec.generation === 2 ? ['HardDrive', 'DvdDrive'] : [],
+      isoPath: spec.isoPath || null,
+    });
+    return { vmName: spec.name, message: `VM '${spec.name}' berhasil dibuat.` };
+  }
+}
 
 async function startTestServer({ heartbeatMs = 60000 } = {}) {
   const dir = makeTempDir('hv-http-');
@@ -31,8 +280,8 @@ async function startTestServer({ heartbeatMs = 60000 } = {}) {
     maxFiles: config.auditMaxFiles,
   });
   const sessions = new SessionStore(config.sessionTtlHours * 3600 * 1000);
-  const service = new DemoService();
-  const manager = new Manager({ service, audit, config, demo: true });
+  const service = new TestVmService();
+  const manager = new Manager({ service, audit, config });
   await manager.poll();
 
   const app = createRequestHandler({
@@ -41,7 +290,6 @@ async function startTestServer({ heartbeatMs = 60000 } = {}) {
     sessions,
     audit,
     manager,
-    demo: true,
     publicDir,
     heartbeatMs,
   });
@@ -172,7 +420,6 @@ test('integration HTTP: login sukses, cookie HttpOnly, dan logout', async () => 
     assert.equal(res.status, 200);
     assert.equal(res.json.user.username, 'admin');
     assert.equal(res.json.user.role, 'admin');
-    assert.equal(res.json.demo, true);
     assert.equal(res.json.version, VERSION);
     assert.ok(cookie, 'cookie sesi harus dikirim');
     assert.match(setCookie, /HttpOnly/i);
@@ -294,7 +541,7 @@ test('integration HTTP: viewer mendapat 403 pada endpoint admin tetapi bisa memb
   }
 });
 
-test('integration HTTP: GET state, activity, dan details VM memakai DemoService', async () => {
+test('integration HTTP: GET state, activity, dan details VM memakai layanan Hyper-V pengganti', async () => {
   const ctx = await startTestServer();
   try {
     const { res, cookie } = await login(ctx.port, 'admin', 'AdminPass123');
@@ -302,10 +549,9 @@ test('integration HTTP: GET state, activity, dan details VM memakai DemoService'
 
     const state = await request(ctx.port, { urlPath: '/api/state', headers: { cookie } });
     assert.equal(state.status, 200);
-    assert.equal(state.json.demo, true);
     assert.ok(Array.isArray(state.json.vms));
     assert.ok(state.json.vms.some((vm) => vm.name === 'App-Backend-02'));
-    assert.match(state.json.host.computerName, /Demo/);
+    assert.equal(state.json.host.computerName, 'TEST-HOST');
     assert.ok(state.json.updatedAt);
     assert.deepEqual(state.json.presence, { online: 0, connections: 0, users: [] });
 
@@ -335,6 +581,198 @@ test('integration HTTP: GET state, activity, dan details VM memakai DemoService'
   }
 });
 
+test('integration HTTP: PATCH konfigurasi VM, validasi, lock, audit, rename, dan Secure Boot Gen 2', async () => {
+  const ctx = await startTestServer();
+  try {
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+    const viewerPatch = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Web-Frontend-01/config',
+      headers: { ...CSRF, cookie: viewer.cookie },
+      body: { notes: 'tidak boleh' },
+    });
+    assert.equal(viewerPatch.status, 403);
+    assert.match(viewerPatch.json.error, /read-only/i);
+
+    const { cookie } = await login(ctx.port, 'admin', 'AdminPass123');
+
+    const invalid = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Web-Frontend-01/config',
+      headers: { ...CSRF, cookie },
+      body: { fieldAneh: 1 },
+    });
+    assert.equal(invalid.status, 400);
+    assert.match(invalid.json.error, /tidak dikenal/i);
+
+    const runningCpu = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/App-Backend-02/config',
+      headers: { ...CSRF, cookie },
+      body: { cpuCount: 4 },
+    });
+    assert.equal(runningCpu.status, 409);
+    assert.match(runningCpu.json.error, /saat VM Off/i);
+
+    const runningNotes = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/App-Backend-02/config',
+      headers: { ...CSRF, cookie },
+      body: { notes: 'diubah saat running' },
+    });
+    assert.equal(runningNotes.status, 200);
+
+    const gen1Firmware = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Legacy-ERP/config',
+      headers: { ...CSRF, cookie },
+      body: { secureBoot: false },
+    });
+    assert.equal(gen1Firmware.status, 400);
+    assert.match(gen1Firmware.json.error, /Generasi 2/i);
+
+    const fullPatch = {
+      cpuCount: 4,
+      memoryMB: 4096,
+      dynamicMemory: true,
+      memoryMinMB: 1024,
+      memoryMaxMB: 8192,
+      notes: 'Nginx v2',
+      automaticStartAction: 'Start',
+      automaticStopAction: 'ShutDown',
+      automaticCheckpointsEnabled: false,
+      checkpointType: 'Standard',
+      adapterName: 'Ethernet',
+      switchName: 'Default Switch',
+      isoPath: 'D:\\ISO\\linux.iso',
+      secureBoot: true,
+      secureBootTemplate: 'MicrosoftUEFICertificateAuthority',
+      bootOrder: ['DvdDrive', 'HardDrive'],
+    };
+    const updated = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Web-Frontend-01/config',
+      headers: { ...CSRF, cookie },
+      body: fullPatch,
+    });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.json.ok, true);
+    assert.equal(updated.json.vmName, 'Web-Frontend-01');
+
+    const details = await request(ctx.port, {
+      urlPath: '/api/vms/Web-Frontend-01/details',
+      headers: { cookie },
+    });
+    assert.equal(details.status, 200);
+    const d = details.json.details;
+    assert.equal(d.processorCount, 4);
+    assert.equal(d.dynamicMemoryEnabled, true);
+    assert.equal(d.notes, 'Nginx v2');
+    assert.equal(d.secureBoot, true);
+    assert.equal(d.secureBootTemplate, 'MicrosoftUEFICertificateAuthority');
+    assert.deepEqual(d.bootOrder, ['DvdDrive', 'HardDrive']);
+    assert.equal(d.dvdDrives[0].path, 'D:\\ISO\\linux.iso');
+    assert.equal(d.adapters[0].switchName, 'Default Switch');
+
+    assert.ok(
+      ctx.audit.entries.some(
+        (entry) =>
+          entry.action === 'vm.config' &&
+          entry.target === 'Web-Frontend-01' &&
+          entry.result === 'ok' &&
+          /cpuCount=4/.test(String(entry.detail || '')),
+      ),
+    );
+
+    const firstLock = request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Web-Frontend-01/config',
+      headers: { ...CSRF, cookie },
+      body: { notes: 'lock pertama' },
+    });
+    await delay(20);
+    const secondLock = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Web-Frontend-01/config',
+      headers: { ...CSRF, cookie },
+      body: { notes: 'lock kedua' },
+    });
+    assert.equal(secondLock.status, 409);
+    assert.match(secondLock.json.error, /sedang diproses/i);
+    const firstResult = await firstLock;
+    assert.equal(firstResult.status, 200);
+
+    const renamed = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Web-Frontend-01/config',
+      headers: { ...CSRF, cookie },
+      body: { renameTo: 'Web-Frontend-Baru' },
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.json.vmName, 'Web-Frontend-Baru');
+    const newDetails = await request(ctx.port, {
+      urlPath: '/api/vms/Web-Frontend-Baru/details',
+      headers: { cookie },
+    });
+    assert.equal(newDetails.status, 200);
+    assert.equal(newDetails.json.details.name, 'Web-Frontend-Baru');
+    const oldDetails = await request(ctx.port, {
+      urlPath: '/api/vms/Web-Frontend-01/details',
+      headers: { cookie },
+    });
+    assert.equal(oldDetails.status, 404);
+
+    const createLinux = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/vms',
+      headers: { ...CSRF, cookie },
+      body: {
+        name: 'Ubuntu-New',
+        generation: 2,
+        cpuCount: 2,
+        memoryMB: 2048,
+        diskGB: 20,
+        dynamicMemory: false,
+        switchName: '',
+        isoPath: '',
+        startAfterCreate: false,
+        secureBoot: true,
+        secureBootTemplate: 'MicrosoftUEFICertificateAuthority',
+      },
+    });
+    assert.equal(createLinux.status, 201);
+    const ubuntu = await request(ctx.port, {
+      urlPath: '/api/vms/Ubuntu-New/details',
+      headers: { cookie },
+    });
+    assert.equal(ubuntu.status, 200);
+    assert.equal(ubuntu.json.details.secureBoot, true);
+    assert.equal(ubuntu.json.details.secureBootTemplate, 'MicrosoftUEFICertificateAuthority');
+
+    const createGen1Firmware = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/vms',
+      headers: { ...CSRF, cookie },
+      body: {
+        name: 'Gen1-Salah',
+        generation: 1,
+        cpuCount: 2,
+        memoryMB: 2048,
+        diskGB: 20,
+        dynamicMemory: false,
+        switchName: '',
+        isoPath: '',
+        startAfterCreate: false,
+        secureBoot: false,
+      },
+    });
+    assert.equal(createGen1Firmware.status, 400);
+    assert.match(createGen1Firmware.json.error, /Generasi 2/i);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('integration HTTP: SSE /api/events mengirim retry, event state, dan presence', async () => {
   const ctx = await startTestServer();
   try {
@@ -348,7 +786,7 @@ test('integration HTTP: SSE /api/events mengirim retry, event state, dan presenc
         () => /event: state\ndata:/.test(sse.text) && /event: presence\ndata:/.test(sse.text)
       );
       assert.ok(sse.text.includes(`retry: ${SSE_RETRY_MS}\n\n`));
-      assert.match(sse.text, /event: state\ndata: \{.*"demo":true/);
+      assert.match(sse.text, /event: state\ndata: \{.*"agentOk":true/);
       assert.match(sse.text, /event: presence\ndata: \{.*"connections":1/);
       const presenceMatch = sse.text.match(/event: presence\ndata: (\{.*\})\n\n/);
       assert.ok(presenceMatch);
@@ -410,6 +848,377 @@ test('integration HTTP: rate limit login mengembalikan 429 setelah batas kegagal
     });
     assert.equal(limited.status, 429);
     assert.match(limited.json.error, /terlalu banyak percobaan login/i);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: otorisasi dan CRUD manajemen pengguna admin serta audit tanpa password', async () => {
+  const ctx = await startTestServer();
+  const secrets = ['AdminPass123', 'ViewerPass123'];
+  try {
+    const noLoginList = await request(ctx.port, { urlPath: '/api/users' });
+    assert.equal(noLoginList.status, 401);
+    const noLoginPost = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: CSRF,
+      body: { username: 'x1', role: 'viewer' },
+    });
+    assert.equal(noLoginPost.status, 401);
+
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+    assert.ok(viewer.cookie);
+    const viewerList = await request(ctx.port, {
+      urlPath: '/api/users',
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(viewerList.status, 403);
+    const viewerPost = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: { ...CSRF, cookie: viewer.cookie },
+      body: { username: 'x1', role: 'viewer' },
+    });
+    assert.equal(viewerPost.status, 403);
+    const viewerPatch = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/users/admin',
+      headers: { ...CSRF, cookie: viewer.cookie },
+      body: { role: 'viewer' },
+    });
+    assert.equal(viewerPatch.status, 403);
+    const viewerDelete = await request(ctx.port, {
+      method: 'DELETE',
+      urlPath: '/api/users/admin',
+      headers: { ...CSRF, cookie: viewer.cookie },
+    });
+    assert.equal(viewerDelete.status, 403);
+
+    const admin = await login(ctx.port, 'admin', 'AdminPass123');
+    assert.ok(admin.cookie);
+
+    const list = await request(ctx.port, {
+      urlPath: '/api/users',
+      headers: { cookie: admin.cookie },
+    });
+    assert.equal(list.status, 200);
+    assert.equal(list.json.users.length, 2);
+    assert.ok(list.json.users.every((u) => !('passwordHash' in u)));
+    assert.ok(!list.text.includes('passwordHash'));
+
+    const noCsrf = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: { cookie: admin.cookie },
+      body: { username: 'operator', role: 'viewer' },
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const badRole = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { username: 'operator', role: 'owner' },
+    });
+    assert.equal(badRole.status, 400);
+    assert.equal(badRole.json.code, 'INVALID_INPUT');
+
+    const badName = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { username: 'a', role: 'viewer' },
+    });
+    assert.equal(badName.status, 400);
+
+    const shortPw = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { username: 'operator', role: 'viewer', password: 'pendek' },
+    });
+    assert.equal(shortPw.status, 400);
+
+    const created = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { username: 'operator', role: 'viewer' },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.json.user.username, 'operator');
+    assert.equal(created.json.user.role, 'viewer');
+    assert.ok(created.json.generatedPassword);
+    assert.ok(!created.text.includes('passwordHash'));
+    secrets.push(created.json.generatedPassword);
+
+    const duplicate = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/users',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { username: 'operator', role: 'viewer', password: 'PasswordValid1' },
+    });
+    assert.equal(duplicate.status, 409);
+    assert.equal(duplicate.json.code, 'CONFLICT');
+
+    const lastAdminDemote = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/users/admin',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { role: 'viewer' },
+    });
+    assert.equal(lastAdminDemote.status, 409);
+
+    const lastAdminDelete = await request(ctx.port, {
+      method: 'DELETE',
+      urlPath: '/api/users/admin',
+      headers: { ...CSRF, cookie: admin.cookie },
+    });
+    assert.equal(lastAdminDelete.status, 409);
+
+    const missingPatch = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/users/tidak-ada',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { role: 'viewer' },
+    });
+    assert.equal(missingPatch.status, 404);
+    assert.equal(missingPatch.json.code, 'NOT_FOUND');
+
+    const emptyPatch = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/users/operator',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: {},
+    });
+    assert.equal(emptyPatch.status, 400);
+
+    const operatorLogin = await login(ctx.port, 'operator', created.json.generatedPassword);
+    assert.equal(operatorLogin.res.status, 200);
+    assert.ok(operatorLogin.cookie);
+    const operatorSse = await openSse(ctx.port, operatorLogin.cookie);
+    await waitUntil(() => /event: state\ndata:/.test(operatorSse.text));
+
+    const changedRole = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/users/operator',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { role: 'admin' },
+    });
+    assert.equal(changedRole.status, 200);
+    assert.equal(changedRole.json.user.role, 'admin');
+    const operatorMe = await request(ctx.port, {
+      urlPath: '/api/me',
+      headers: { cookie: operatorLogin.cookie },
+    });
+    assert.equal(operatorMe.json.user.role, 'admin');
+
+    const reset = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/users/operator',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { password: '' },
+    });
+    assert.equal(reset.status, 200);
+    assert.ok(reset.json.generatedPassword);
+    assert.ok(!reset.text.includes('passwordHash'));
+    secrets.push(reset.json.generatedPassword);
+    await waitUntil(() => /event: expired/.test(operatorSse.text));
+    operatorSse.close();
+    const operatorAfterReset = await request(ctx.port, {
+      urlPath: '/api/me',
+      headers: { cookie: operatorLogin.cookie },
+    });
+    assert.equal(operatorAfterReset.status, 401);
+    const oldGeneratedLogin = await login(ctx.port, 'operator', created.json.generatedPassword);
+    assert.equal(oldGeneratedLogin.res.status, 401);
+    const newGeneratedLogin = await login(ctx.port, 'operator', reset.json.generatedPassword);
+    assert.equal(newGeneratedLogin.res.status, 200);
+
+    const removed = await request(ctx.port, {
+      method: 'DELETE',
+      urlPath: '/api/users/operator',
+      headers: { ...CSRF, cookie: admin.cookie },
+    });
+    assert.equal(removed.status, 200);
+    const removedList = await request(ctx.port, {
+      urlPath: '/api/users',
+      headers: { cookie: admin.cookie },
+    });
+    assert.equal(removedList.json.users.length, 2);
+    assert.equal(removedList.json.users.some((u) => u.username === 'operator'), false);
+
+    const actions = ctx.audit.list(500).map((e) => e.action);
+    for (const action of ['user.add', 'user.role', 'user.password_reset', 'user.remove']) {
+      assert.ok(actions.includes(action), `audit harus memuat ${action}`);
+    }
+    const auditText = JSON.stringify(ctx.audit.list(500));
+    assert.ok(!auditText.includes('passwordHash'));
+    assert.ok(!auditText.includes('scrypt$'));
+    for (const secret of secrets) assert.ok(!auditText.includes(secret));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: ganti password sendiri memverifikasi password lama dan memutus sesi lain', async () => {
+  const ctx = await startTestServer();
+  try {
+    const first = await login(ctx.port, 'admin', 'AdminPass123');
+    const second = await login(ctx.port, 'admin', 'AdminPass123');
+    assert.ok(first.cookie && second.cookie);
+    const secondSse = await openSse(ctx.port, second.cookie);
+    await waitUntil(() => /event: state\ndata:/.test(secondSse.text));
+
+    const noLogin = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/me/password',
+      headers: CSRF,
+      body: { currentPassword: 'AdminPass123', newPassword: 'NewAdminPass456' },
+    });
+    assert.equal(noLogin.status, 401);
+
+    const wrongOld = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/me/password',
+      headers: { ...CSRF, cookie: first.cookie },
+      body: { currentPassword: 'SalahPass123', newPassword: 'NewAdminPass456' },
+    });
+    assert.equal(wrongOld.status, 400);
+    assert.match(wrongOld.json.error, /password saat ini salah/i);
+    const stillValid = await request(ctx.port, {
+      urlPath: '/api/me',
+      headers: { cookie: first.cookie },
+    });
+    assert.equal(stillValid.status, 200);
+
+    const weakNew = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/me/password',
+      headers: { ...CSRF, cookie: first.cookie },
+      body: { currentPassword: 'AdminPass123', newPassword: 'pendek' },
+    });
+    assert.equal(weakNew.status, 400);
+
+    const changed = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/me/password',
+      headers: { ...CSRF, cookie: first.cookie },
+      body: { currentPassword: 'AdminPass123', newPassword: 'NewAdminPass456' },
+    });
+    assert.equal(changed.status, 200);
+
+    const firstStillValid = await request(ctx.port, {
+      urlPath: '/api/me',
+      headers: { cookie: first.cookie },
+    });
+    assert.equal(firstStillValid.status, 200);
+    const secondInvalid = await request(ctx.port, {
+      urlPath: '/api/me',
+      headers: { cookie: second.cookie },
+    });
+    assert.equal(secondInvalid.status, 401);
+    await waitUntil(() => /event: expired/.test(secondSse.text));
+    secondSse.close();
+
+    const oldLogin = await login(ctx.port, 'admin', 'AdminPass123');
+    assert.equal(oldLogin.res.status, 401);
+    const newLogin = await login(ctx.port, 'admin', 'NewAdminPass456');
+    assert.equal(newLogin.res.status, 200);
+
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+    const viewerChanged = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/me/password',
+      headers: { ...CSRF, cookie: viewer.cookie },
+      body: { currentPassword: 'ViewerPass123', newPassword: 'NewViewerPass789' },
+    });
+    assert.equal(viewerChanged.status, 200);
+
+    const entries = ctx.audit.list(500);
+    const changeEntries = entries.filter((e) => e.action === 'auth.password_change');
+    assert.ok(changeEntries.some((e) => e.result === 'ok'));
+    assert.ok(changeEntries.some((e) => e.result === 'error'));
+    const auditText = JSON.stringify(entries);
+    for (const secret of [
+      'AdminPass123',
+      'NewAdminPass456',
+      'ViewerPass123',
+      'NewViewerPass789',
+      'SalahPass123',
+    ]) {
+      assert.ok(!auditText.includes(secret));
+    }
+    assert.ok(!auditText.includes('passwordHash'));
+    assert.ok(!auditText.includes('scrypt$'));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: endpoint metrik butuh login, mendukung rentang valid, dan menolak rentang salah', async () => {
+  const ctx = await startTestServer();
+  try {
+    const noLogin = await request(ctx.port, { urlPath: '/api/metrics' });
+    assert.equal(noLogin.status, 401);
+    const noLoginVm = await request(ctx.port, { urlPath: '/api/vms/App-Backend-02/metrics' });
+    assert.equal(noLoginVm.status, 401);
+
+    const { cookie } = await login(ctx.port, 'viewer', 'ViewerPass123');
+    // Sampel tambahan agar grafik berisi banyak titik.
+    for (let i = 0; i < 3; i++) {
+      await delay(20);
+      await ctx.manager.poll(true);
+    }
+
+    const host = await request(ctx.port, { urlPath: '/api/metrics?range=15m', headers: { cookie } });
+    assert.equal(host.status, 200);
+    assert.equal(host.json.intervalMs, 15000);
+    assert.ok(Array.isArray(host.json.points));
+    assert.ok(host.json.points.length > 0, 'riwayat metrik harus berisi titik');
+    const point = host.json.points[host.json.points.length - 1];
+    assert.ok(Number.isFinite(point.ts));
+    assert.ok(point.cpuLoad == null || Number.isFinite(point.cpuLoad));
+    assert.ok(Number.isFinite(point.memoryUsed));
+
+    const vm = await request(ctx.port, {
+      urlPath: '/api/vms/App-Backend-02/metrics?range=15m',
+      headers: { cookie },
+    });
+    assert.equal(vm.status, 200);
+    assert.equal(vm.json.found, true);
+    assert.ok(vm.json.points.length > 0);
+    const vmPoint = vm.json.points[vm.json.points.length - 1];
+    assert.ok(Number.isFinite(vmPoint.cpuUsage));
+    assert.equal('memoryAssigned' in vmPoint, false, 'metrik VM hanya berisi CPU, tanpa turunan memori');
+
+    const missing = await request(ctx.port, {
+      urlPath: '/api/vms/Tidak-Ada/metrics',
+      headers: { cookie },
+    });
+    assert.equal(missing.status, 404);
+
+    const invalid = await request(ctx.port, {
+      urlPath: '/api/metrics?range=abc',
+      headers: { cookie },
+    });
+    assert.equal(invalid.status, 400);
+    assert.match(invalid.json.error, /rentang metrik/i);
+
+    const clamped = await request(ctx.port, {
+      urlPath: '/api/metrics?range=10h',
+      headers: { cookie },
+    });
+    assert.equal(clamped.status, 200);
+    assert.equal(clamped.json.rangeMs, 60 * 60 * 1000);
+
+    // Payload tetap wajar: sampel maksimal 1 jam dengan 240 titik.
+    assert.ok(host.json.points.length <= 240);
+    const raw = host.raw.length;
+    assert.ok(raw < 200 * 1024, `payload metrik terlalu besar: ${raw} byte`);
+    assert.ok(Array.isArray(ctx.manager.getState().host.storage));
+    assert.ok(ctx.manager.getState().host.storage.length > 0, 'layanan uji menyediakan storage host');
   } finally {
     await ctx.close();
   }

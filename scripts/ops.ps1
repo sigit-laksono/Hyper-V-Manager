@@ -29,7 +29,82 @@ $Limits = @{
   DiskMaxGB        = 65536
   StoragePathMax   = 500
   SwitchNameMax    = 100
+  AdapterNameMax   = 100
   IsoPathMax       = 500
+  NotesMax         = 1000
+  BootOrderMax     = 4
+  SecureBootTemplates = @('MicrosoftWindows', 'MicrosoftUEFICertificateAuthority', 'OpenSourceShieldedVM')
+  BootDevices      = @('HardDrive', 'DvdDrive', 'Network')
+  AutomaticStartActions = @('None', 'StartIfRunning', 'Start')
+  AutomaticStopActions = @('TurnOff', 'Save', 'ShutDown')
+  CheckpointTypes  = @('Disabled', 'Production', 'ProductionOnly', 'Standard')
+  SwitchTypes      = @('External', 'Internal', 'Private')
+}
+
+function Assert-SwitchName([string]$Name, [string]$Label = 'Nama switch') {
+  $value = ([string]$Name).Trim()
+  if ([string]::IsNullOrWhiteSpace($value)) { throw (New-OpsError -Code 'INVALID_INPUT' -Message "$Label wajib diisi.") }
+  if ($value.Length -gt $Limits.SwitchNameMax) { throw (New-OpsError -Code 'INVALID_INPUT' -Message "$Label maksimal $($Limits.SwitchNameMax) karakter.") }
+  if ($value -match '[\\/:*?"<>|]') { throw (New-OpsError -Code 'INVALID_INPUT' -Message "$Label mengandung karakter yang tidak diizinkan (\\ / : * ? < > |).") }
+  if ($value -match '^\.+$') { throw (New-OpsError -Code 'INVALID_INPUT' -Message "$Label tidak boleh hanya berisi titik.") }
+  if ($value -match '^\s|\s$') { throw (New-OpsError -Code 'INVALID_INPUT' -Message "$Label tidak boleh diawali atau diakhiri spasi.") }
+  return $value
+}
+
+function Find-VMSwitchByName([string]$Name) {
+  $all = @(Get-VMSwitch -ErrorAction Stop)
+  $match = $all | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+  if (-not $match) { $match = $all | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1 }
+  if (-not $match) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Virtual switch '$Name' tidak ditemukan.") }
+  return $match
+}
+
+function Test-HasField($obj, [string]$Name) {
+  if ($null -eq $obj) { return $false }
+  return (@($obj.PSObject.Properties | ForEach-Object { $_.Name }) -contains $Name)
+}
+
+function Get-BootOrderNames($firmware) {
+  $order = @()
+  foreach ($dev in @($firmware.BootOrder)) {
+    if ($null -eq $dev) { continue }
+    $typeName = ''
+    try { $typeName = [string]$dev.GetType().Name } catch {}
+    $text = ''
+    try { $text = [string]$dev } catch {}
+    $probe = ($typeName + ' ' + $text).ToLowerInvariant()
+    if ($probe -match 'dvd') { $order += 'DvdDrive' }
+    elseif ($probe -match 'harddisk|hard drive|harddrive') { $order += 'HardDrive' }
+    elseif ($probe -match 'network') { $order += 'Network' }
+  }
+  return @($order)
+}
+
+function Resolve-VmBootComponents($vm, [string[]]$Order) {
+  $components = @()
+  foreach ($name in $Order) {
+    switch ($name) {
+      'HardDrive' {
+        $dev = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | Select-Object -First 1)
+        if ($dev.Count -eq 0) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'VM tidak memiliki hard disk virtual untuk urutan boot.') }
+        $components += $dev[0]
+      }
+      'DvdDrive' {
+        $dev = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop | Select-Object -First 1)
+        if ($dev.Count -eq 0) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'VM tidak memiliki drive DVD untuk urutan boot.') }
+        $components += $dev[0]
+      }
+      'Network' {
+        $dev = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | Select-Object -First 1)
+        if ($dev.Count -eq 0) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'VM tidak memiliki adapter jaringan untuk urutan boot.') }
+        $components += $dev[0]
+      }
+      default {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Perangkat boot '$name' tidak dikenal.")
+      }
+    }
+  }
+  return @($components)
 }
 
 function New-OpsError {
@@ -75,7 +150,7 @@ function Get-OpsErrorCode {
   if ([string]::IsNullOrWhiteSpace($message)) { return $Default }
   if ($message -match '(?i)required permission|access is denied|akses ditolak|0x80070005|unauthorized|not authorized|permission denied') { return 'PERMISSION' }
   if ($message -match '(?i)timeout|timed out|waktu habis|took too long|exceeded') { return 'TIMEOUT' }
-  if ($message -match '(?i)already exists|sudah ada|is in use|being used|sedang digunakan|invalid state|cannot be performed|tidak dapat dilakukan|must be in|harus dalam keadaan|not in a state') { return 'CONFLICT' }
+  if ($message -match '(?i)already exists|sudah ada|is in use|being used|sedang digunakan|already bound|is bound|invalid state|cannot be performed|tidak dapat dilakukan|must be in|harus dalam keadaan|not in a state|is attached|still connected') { return 'CONFLICT' }
   if ($message -match '(?i)not found|tidak ditemukan|cannot find|does not exist|no such|0x80070002') { return 'NOT_FOUND' }
   return $Default
 }
@@ -209,6 +284,24 @@ try {
       $gen = [int]$spec.generation
       if ($gen -notin @(1, 2)) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Generasi VM harus 1 atau 2.') }
 
+      $hasSecureBoot = Test-HasField $spec 'secureBoot'
+      $hasSecureBootTemplate = (Test-HasField $spec 'secureBootTemplate') -and -not [string]::IsNullOrWhiteSpace([string]$spec.secureBootTemplate)
+      if ($gen -eq 1 -and ($hasSecureBoot -or $hasSecureBootTemplate)) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Pengaturan Secure Boot hanya berlaku untuk VM Generasi 2.')
+      }
+      $createSecureBoot = $true
+      $createSecureBootTemplate = 'MicrosoftWindows'
+      if ($gen -eq 2) {
+        if ($hasSecureBoot) { $createSecureBoot = [bool]$spec.secureBoot }
+        if ($hasSecureBootTemplate) {
+          $tpl = ([string]$spec.secureBootTemplate).Trim()
+          if ($Limits.SecureBootTemplates -notcontains $tpl) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Template Secure Boot harus salah satu dari: $($Limits.SecureBootTemplates -join ', ').")
+          }
+          $createSecureBootTemplate = $tpl
+        }
+      }
+
       $cpu = [int]$spec.cpuCount
       if ($cpu -lt $Limits.CpuMin -or $cpu -gt $Limits.CpuMax) {
         throw (New-OpsError -Code 'INVALID_INPUT' -Message "Jumlah CPU virtual harus antara $($Limits.CpuMin) dan $($Limits.CpuMax).")
@@ -287,6 +380,12 @@ try {
         $vm = New-VM -Name $name -MemoryStartupBytes $startupBytes -Generation ([int16]$gen) `
           -NewVHDPath $vhdFile -NewVHDSizeBytes $sizeBytes -ErrorAction Stop
 
+        if ($gen -eq 2) {
+          $fwCreate = @{ VM = $vm; EnableSecureBoot = $(if ($createSecureBoot) { 'On' } else { 'Off' }) }
+          if ($createSecureBoot) { $fwCreate['SecureBootTemplate'] = $createSecureBootTemplate }
+          Set-VMFirmware @fwCreate -ErrorAction Stop
+        }
+
         Set-VMProcessor -VM $vm -Count ([int64]$cpu) -ErrorAction Stop
 
         if ($dynamic) {
@@ -333,6 +432,344 @@ try {
         message  = "VM '$name' berhasil dibuat."
         vmName   = $name
         vhdPath  = $vhdFile
+      }
+    }
+
+    'config-vm' {
+      $vm = Find-Vm -Name ([string]$p.vmName)
+      $cfg = $p.config
+      if ($null -eq $cfg) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Konfigurasi tidak boleh kosong.') }
+      $fields = @($cfg.PSObject.Properties | ForEach-Object { $_.Name })
+      if ($fields.Count -eq 0) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Tidak ada perubahan yang diminta.') }
+      $allowedFields = @(
+        'cpuCount', 'memoryMB', 'dynamicMemory', 'memoryMinMB', 'memoryMaxMB',
+        'notes', 'automaticStartAction', 'automaticStopAction', 'automaticCheckpointsEnabled',
+        'checkpointType', 'adapterName', 'switchName', 'isoPath', 'renameTo',
+        'secureBoot', 'secureBootTemplate', 'bootOrder'
+      )
+      foreach ($f in $fields) {
+        if ($allowedFields -notcontains $f) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Field konfigurasi tidak dikenal: $f.")
+        }
+      }
+
+      $originalName = [string]$vm.Name
+      $vmState = $vm.State.ToString()
+      $gen = [int]$vm.Generation
+      $requiresOff = @(
+        'cpuCount', 'memoryMB', 'dynamicMemory', 'memoryMinMB', 'memoryMaxMB',
+        'renameTo', 'secureBoot', 'secureBootTemplate', 'bootOrder'
+      )
+      if ($vmState -ne 'Off') {
+        foreach ($f in $fields) {
+          if ($requiresOff -contains $f) {
+            throw (New-OpsError -Code 'CONFLICT' -Message "Perubahan '$f' hanya dapat dilakukan saat VM Off (status: $vmState).")
+          }
+        }
+      }
+      $firmwareFields = @('secureBoot', 'secureBootTemplate', 'bootOrder')
+      if ($gen -ne 2) {
+        foreach ($f in $fields) {
+          if ($firmwareFields -contains $f) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Pengaturan firmware/boot hanya berlaku untuk VM Generasi 2.')
+          }
+        }
+      }
+
+      # ---- validasi seluruh field sebelum mengubah apa pun ----
+      if (Test-HasField $cfg 'cpuCount') {
+        $cpuVal = [int]$cfg.cpuCount
+        if ($cpuVal -lt $Limits.CpuMin -or $cpuVal -gt $Limits.CpuMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Jumlah CPU virtual harus antara $($Limits.CpuMin) dan $($Limits.CpuMax).")
+        }
+      }
+
+      $hasMem = (Test-HasField $cfg 'memoryMB') -or (Test-HasField $cfg 'dynamicMemory') -or (Test-HasField $cfg 'memoryMinMB') -or (Test-HasField $cfg 'memoryMaxMB')
+      $targetDynamic = [bool]$vm.DynamicMemoryEnabled
+      $targetStartupMB = [int64]($vm.MemoryStartup / 1MB)
+      $targetMinMB = [int64]($vm.MemoryMinimum / 1MB)
+      $targetMaxMB = [int64]($vm.MemoryMaximum / 1MB)
+      if ($hasMem) {
+        if (Test-HasField $cfg 'dynamicMemory') { $targetDynamic = [bool]$cfg.dynamicMemory }
+        if (Test-HasField $cfg 'memoryMB') { $targetStartupMB = [int64]$cfg.memoryMB }
+        if ($targetStartupMB -lt $Limits.MemoryMinMB -or $targetStartupMB -gt $Limits.MemoryMaxMB) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Memori startup tidak valid (minimal $($Limits.MemoryMinMB) MB, maksimal $($Limits.MemoryMaxMB) MB).")
+        }
+        if ($targetDynamic) {
+          if (Test-HasField $cfg 'memoryMinMB') { $targetMinMB = [int64]$cfg.memoryMinMB }
+          elseif (-not [bool]$vm.DynamicMemoryEnabled) { $targetMinMB = $targetStartupMB }
+          if (Test-HasField $cfg 'memoryMaxMB') { $targetMaxMB = [int64]$cfg.memoryMaxMB }
+          elseif (-not [bool]$vm.DynamicMemoryEnabled) { $targetMaxMB = $targetStartupMB }
+          if ($targetMinMB -lt $Limits.MemoryMinMB) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Memori minimum dinamis minimal $($Limits.MemoryMinMB) MB.")
+          }
+          if ($targetMaxMB -gt $Limits.MemoryMaxMB) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Memori maksimum dinamis maksimal $($Limits.MemoryMaxMB) MB.")
+          }
+          if ($targetMaxMB -lt $targetMinMB) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Memori maksimum harus lebih besar atau sama dengan memori minimum.')
+          }
+          if ($targetStartupMB -lt $targetMinMB -or $targetStartupMB -gt $targetMaxMB) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Memori startup harus berada di antara memori minimum dan maksimum.')
+          }
+        } else {
+          $targetMinMB = $targetStartupMB
+          $targetMaxMB = $targetStartupMB
+        }
+      }
+
+      if (Test-HasField $cfg 'notes') {
+        $notesVal = [string]$cfg.notes
+        if ($notesVal.Length -gt $Limits.NotesMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Catatan maksimal $($Limits.NotesMax) karakter.")
+        }
+      }
+      if (Test-HasField $cfg 'automaticStartAction') {
+        $startAct = ([string]$cfg.automaticStartAction).Trim()
+        if ($Limits.AutomaticStartActions -notcontains $startAct) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Aksi start otomatis harus salah satu dari: $($Limits.AutomaticStartActions -join ', ').")
+        }
+      }
+      if (Test-HasField $cfg 'automaticStopAction') {
+        $stopAct = ([string]$cfg.automaticStopAction).Trim()
+        if ($Limits.AutomaticStopActions -notcontains $stopAct) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Aksi stop otomatis harus salah satu dari: $($Limits.AutomaticStopActions -join ', ').")
+        }
+      }
+      if (Test-HasField $cfg 'checkpointType') {
+        $cpType = ([string]$cfg.checkpointType).Trim()
+        if ($Limits.CheckpointTypes -notcontains $cpType) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Jenis checkpoint harus salah satu dari: $($Limits.CheckpointTypes -join ', ').")
+        }
+      }
+
+      $hasSwitchField = Test-HasField $cfg 'switchName'
+      $adapterName = ''
+      if (Test-HasField $cfg 'adapterName') {
+        $adapterName = ([string]$cfg.adapterName).Trim()
+        if ($adapterName.Length -gt $Limits.AdapterNameMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama adapter maksimal $($Limits.AdapterNameMax) karakter.")
+        }
+      }
+      if ($adapterName -and -not $hasSwitchField) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'switchName wajib diisi saat memilih adapterName.')
+      }
+      $targetAdapter = $null
+      $targetSwitch = $null
+      if ($hasSwitchField) {
+        $switchName = ([string]$cfg.switchName).Trim()
+        if ($switchName.Length -gt $Limits.SwitchNameMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama switch maksimal $($Limits.SwitchNameMax) karakter.")
+        }
+        if ($switchName) {
+          $targetSwitch = Get-VMSwitch -ErrorAction Stop | Where-Object { $_.Name -eq $switchName } | Select-Object -First 1
+          if (-not $targetSwitch) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Virtual switch '$switchName' tidak ditemukan.") }
+        }
+        $adapters = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
+        if ($adapterName) {
+          $targetAdapter = $adapters | Where-Object { $_.Name -eq $adapterName } | Select-Object -First 1
+          if (-not $targetAdapter) { $targetAdapter = $adapters | Where-Object { $_.Name -ieq $adapterName } | Select-Object -First 1 }
+          if (-not $targetAdapter) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Adapter jaringan '$adapterName' tidak ditemukan pada VM '$originalName'.") }
+        } elseif ($adapters.Count -gt 0) {
+          $targetAdapter = $adapters[0]
+        }
+        if (-not $targetAdapter) {
+          throw (New-OpsError -Code 'CONFLICT' -Message "VM '$originalName' tidak memiliki adapter jaringan.")
+        }
+      }
+
+      $hasIsoField = Test-HasField $cfg 'isoPath'
+      $targetIso = ''
+      if ($hasIsoField) {
+        $targetIso = ([string]$cfg.isoPath).Trim()
+        if ($targetIso.Length -gt $Limits.IsoPathMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Lokasi ISO terlalu panjang (maksimal $($Limits.IsoPathMax) karakter).")
+        }
+        if ($targetIso -and -not (Test-Path -LiteralPath $targetIso -PathType Leaf)) {
+          throw (New-OpsError -Code 'NOT_FOUND' -Message "File ISO tidak ditemukan di host: $targetIso")
+        }
+      }
+
+      $hasFirmwareField = (Test-HasField $cfg 'secureBoot') -or (Test-HasField $cfg 'secureBootTemplate') -or (Test-HasField $cfg 'bootOrder')
+      $targetSecureBoot = $false
+      $targetSecureBootTemplate = ''
+      $hasBootOrder = Test-HasField $cfg 'bootOrder'
+      $bootOrderNames = @()
+      if ($gen -eq 2 -and $hasFirmwareField) {
+        $currentFirmware = Get-VMFirmware -VM $vm -ErrorAction Stop
+        $targetSecureBoot = ([string]$currentFirmware.EnableSecureBoot -eq 'On')
+        $targetSecureBootTemplate = [string]$currentFirmware.SecureBootTemplate
+        if (Test-HasField $cfg 'secureBoot') { $targetSecureBoot = [bool]$cfg.secureBoot }
+        if (Test-HasField $cfg 'secureBootTemplate') {
+          $tpl = ([string]$cfg.secureBootTemplate).Trim()
+          if ($Limits.SecureBootTemplates -notcontains $tpl) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Template Secure Boot harus salah satu dari: $($Limits.SecureBootTemplates -join ', ').")
+          }
+          if (-not $targetSecureBoot) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Template Secure Boot hanya dapat diubah saat Secure Boot aktif.')
+          }
+          $targetSecureBootTemplate = $tpl
+        }
+        if ($hasBootOrder) {
+          $bootOrderNames = @($cfg.bootOrder | ForEach-Object { [string]$_ })
+          if ($bootOrderNames.Count -lt 1 -or $bootOrderNames.Count -gt $Limits.BootOrderMax) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Urutan boot harus berisi 1 sampai $($Limits.BootOrderMax) perangkat.")
+          }
+          $seenBoot = @{}
+          foreach ($devName in $bootOrderNames) {
+            if ($Limits.BootDevices -notcontains $devName) {
+              throw (New-OpsError -Code 'INVALID_INPUT' -Message "Perangkat boot harus salah satu dari: $($Limits.BootDevices -join ', ').")
+            }
+            $bootKey = $devName.ToLowerInvariant()
+            if ($seenBoot.ContainsKey($bootKey)) {
+              throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Perangkat boot tidak boleh duplikat.')
+            }
+            $seenBoot[$bootKey] = $true
+          }
+          if ($bootOrderNames -contains 'HardDrive') {
+            $bootHd = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | Select-Object -First 1)
+            if ($bootHd.Count -eq 0) {
+              throw (New-OpsError -Code 'INVALID_INPUT' -Message 'VM tidak memiliki hard disk virtual untuk urutan boot.')
+            }
+          }
+          if ($bootOrderNames -contains 'Network') {
+            $bootNic = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | Select-Object -First 1)
+            if ($bootNic.Count -eq 0) {
+              throw (New-OpsError -Code 'INVALID_INPUT' -Message 'VM tidak memiliki adapter jaringan untuk urutan boot.')
+            }
+          }
+          if ($bootOrderNames -contains 'DvdDrive') {
+            $bootDvd = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop | Select-Object -First 1)
+            if ($bootDvd.Count -eq 0 -and (-not $hasIsoField -or -not $targetIso)) {
+              throw (New-OpsError -Code 'INVALID_INPUT' -Message 'VM tidak memiliki drive DVD untuk urutan boot.')
+            }
+          }
+        }
+      }
+
+      $renameTo = ''
+      if (Test-HasField $cfg 'renameTo') {
+        $renameTo = ([string]$cfg.renameTo).Trim()
+        if (-not $renameTo) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM baru wajib diisi.') }
+        if ($renameTo.Length -gt $Limits.VmNameMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama VM maksimal $($Limits.VmNameMax) karakter.")
+        }
+        if ($renameTo -match '[\\/:*?"<>|]') {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM mengandung karakter yang tidak diizinkan (\\ / : * ? " < > |).')
+        }
+        if ($renameTo -match '^\.+$') {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM tidak boleh hanya berisi titik.')
+        }
+        if ($renameTo -ieq $originalName) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama VM baru harus berbeda dari nama saat ini.')
+        }
+        $existingName = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ieq $renameTo })
+        if ($existingName.Count -gt 0) {
+          throw (New-OpsError -Code 'CONFLICT' -Message "VM dengan nama '$renameTo' sudah ada.")
+        }
+      }
+
+      # ---- eksekusi perubahan (rename paling akhir) ----
+      $changes = [ordered]@{}
+      foreach ($f in $fields) { $changes[$f] = $cfg.$f }
+
+      if (Test-HasField $cfg 'cpuCount') {
+        Set-VMProcessor -VM $vm -Count ([int64]$cfg.cpuCount) -ErrorAction Stop
+      }
+
+      if ($hasMem) {
+        $startupBytesCfg = [int64]$targetStartupMB * 1MB
+        if ($targetDynamic) {
+          Set-VMMemory -VM $vm -DynamicMemoryEnabled $true -StartupBytes $startupBytesCfg `
+            -MinimumBytes ([int64]$targetMinMB * 1MB) -MaximumBytes ([int64]$targetMaxMB * 1MB) -ErrorAction Stop
+        } else {
+          Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes $startupBytesCfg -ErrorAction Stop
+        }
+      }
+
+      $vmParams = @{}
+      if (Test-HasField $cfg 'notes') { $vmParams['Notes'] = [string]$cfg.notes }
+      if (Test-HasField $cfg 'automaticStartAction') { $vmParams['AutomaticStartAction'] = ([string]$cfg.automaticStartAction).Trim() }
+      if (Test-HasField $cfg 'automaticStopAction') { $vmParams['AutomaticStopAction'] = ([string]$cfg.automaticStopAction).Trim() }
+      if (Test-HasField $cfg 'automaticCheckpointsEnabled') { $vmParams['AutomaticCheckpointsEnabled'] = [bool]$cfg.automaticCheckpointsEnabled }
+      if (Test-HasField $cfg 'checkpointType') { $vmParams['CheckpointType'] = ([string]$cfg.checkpointType).Trim() }
+      if ($vmParams.Count -gt 0) {
+        Set-VM -VM $vm @vmParams -ErrorAction Stop
+      }
+
+      if ($hasSwitchField) {
+        if ($targetSwitch) {
+          Connect-VMNetworkAdapter -VMNetworkAdapter $targetAdapter -VMSwitch $targetSwitch -ErrorAction Stop
+        } else {
+          Disconnect-VMNetworkAdapter -VMNetworkAdapter $targetAdapter -ErrorAction Stop
+        }
+      }
+
+      if ($hasIsoField) {
+        $dvdList = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop)
+        if ($targetIso) {
+          if ($dvdList.Count -gt 0) {
+            Set-VMDvdDrive -VMDvdDrive $dvdList[0] -Path $targetIso -ErrorAction Stop
+          } else {
+            Add-VMDvdDrive -VM $vm -Path $targetIso -ErrorAction Stop
+          }
+        } else {
+          $withPath = @($dvdList | Where-Object { $_.Path } | Select-Object -First 1)
+          $toDetach = $null
+          if ($withPath.Count -gt 0) { $toDetach = $withPath[0] }
+          elseif ($dvdList.Count -gt 0) { $toDetach = $dvdList[0] }
+          if ($null -ne $toDetach) {
+            try {
+              Set-VMDvdDrive -VMDvdDrive $toDetach -Path $null -ErrorAction Stop
+            } catch {
+              Remove-VMDvdDrive -VMDvdDrive $toDetach -ErrorAction Stop
+            }
+          }
+        }
+      }
+
+      if ($gen -eq 2 -and $hasFirmwareField) {
+        $fwParams = @{}
+        if ((Test-HasField $cfg 'secureBoot') -or (Test-HasField $cfg 'secureBootTemplate')) {
+          $fwParams['EnableSecureBoot'] = $(if ($targetSecureBoot) { 'On' } else { 'Off' })
+          if ($targetSecureBoot) { $fwParams['SecureBootTemplate'] = $targetSecureBootTemplate }
+        }
+        if ($fwParams.Count -gt 0) {
+          Set-VMFirmware -VM $vm @fwParams -ErrorAction Stop
+        }
+        if ($hasBootOrder) {
+          $components = @(Resolve-VmBootComponents -vm $vm -order $bootOrderNames)
+          Set-VMFirmware -VM $vm -BootOrder $components -ErrorAction Stop
+        }
+      }
+
+      if ($gen -eq 2 -and -not $hasBootOrder -and $hasIsoField -and $targetIso) {
+        $dvdBoot = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop | Select-Object -First 1)
+        if ($dvdBoot.Count -gt 0) {
+          $fwNow = Get-VMFirmware -VM $vm -ErrorAction Stop
+          $newBootOrder = @($dvdBoot[0])
+          foreach ($dev in @($fwNow.BootOrder)) {
+            $probe = ''
+            try { $probe = ([string]$dev.GetType().Name + ' ' + [string]$dev).ToLowerInvariant() } catch {}
+            if ($probe -match 'dvd') { continue }
+            $newBootOrder += $dev
+          }
+          try { Set-VMFirmware -VM $vm -BootOrder $newBootOrder -ErrorAction Stop } catch {}
+        }
+      }
+
+      $finalName = $originalName
+      if ($renameTo) {
+        Rename-VM -VM $vm -NewName $renameTo -ErrorAction Stop
+        $finalName = $renameTo
+      }
+
+      $msg = "Konfigurasi VM '$originalName' diperbarui."
+      if ($renameTo) { $msg = "Konfigurasi VM '$originalName' diperbarui; VM di-rename menjadi '$finalName'." }
+      $data = [ordered]@{
+        message = $msg
+        vmName  = $finalName
+        changes = $changes
       }
     }
 
@@ -386,6 +823,165 @@ try {
         deletedFiles = $deletedFiles
         failedFiles  = @($failedFiles)
       }
+    }
+
+    'resize-disk' {
+      $vm = Find-Vm -Name ([string]$p.vmName)
+      $state = $vm.State.ToString()
+      if ($state -ne 'Off') {
+        throw (New-OpsError -Code 'CONFLICT' -Message "Disk VM '$($vm.Name)' hanya dapat di-resize saat VM Off (status: $state).")
+      }
+      $sizeGB = [int]$p.sizeGB
+      if ($sizeGB -lt $Limits.DiskMinGB -or $sizeGB -gt $Limits.DiskMaxGB) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Ukuran disk harus antara $($Limits.DiskMinGB) dan $($Limits.DiskMaxGB) GB.")
+      }
+      $ctrlType = ([string]$p.controllerType).Trim()
+      $ctrlNum = [int]$p.controllerNumber
+      $ctrlLoc = [int]$p.controllerLocation
+      if ($ctrlType -notin @('IDE', 'SCSI') -or $ctrlNum -lt 0 -or $ctrlLoc -lt 0) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Lokasi controller disk tidak valid.')
+      }
+      $disk = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | Where-Object {
+        $_.ControllerType.ToString() -ieq $ctrlType -and [int]$_.ControllerNumber -eq $ctrlNum -and [int]$_.ControllerLocation -eq $ctrlLoc
+      } | Select-Object -First 1)
+      if ($disk.Count -eq 0) {
+        throw (New-OpsError -Code 'NOT_FOUND' -Message "Disk di $ctrlType ${ctrlNum}:${ctrlLoc} tidak ditemukan pada VM '$($vm.Name)'.")
+      }
+      $diskPath = [string]$disk[0].Path
+      if ([string]::IsNullOrWhiteSpace($diskPath) -or -not (Test-Path -LiteralPath $diskPath -PathType Leaf)) {
+        throw (New-OpsError -Code 'NOT_FOUND' -Message 'File disk virtual tidak ditemukan di host.')
+      }
+      $vhd = Get-VHD -Path $diskPath -ErrorAction Stop
+      $currentBytes = [int64]$vhd.Size
+      $newBytes = [int64]$sizeGB * 1GB
+      if ($newBytes -le $currentBytes) {
+        $currentGB = [math]::Round($currentBytes / 1GB, 2)
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Ukuran baru ($sizeGB GB) harus lebih besar dari ukuran saat ini ($currentGB GB). Hyper-V tidak mendukung shrink disk.")
+      }
+      Resize-VHD -Path $diskPath -SizeBytes $newBytes -ErrorAction Stop
+      $data = [ordered]@{
+        message  = "Disk $ctrlType $ctrlNum`:$ctrlLoc pada VM '$($vm.Name)' di-resize menjadi $sizeGB GB. Perluas partisi/filesystem di dalam guest agar ruang baru terpakai."
+        vmName   = [string]$vm.Name
+        size     = $newBytes
+        diskPath = $diskPath
+      }
+    }
+
+    'switch-create' {
+      $switchName = Assert-SwitchName -Name ([string]$p.name)
+      $switchType = ([string]$p.switchType).Trim()
+      if ($Limits.SwitchTypes -notcontains $switchType) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Tipe switch harus salah satu dari: $($Limits.SwitchTypes -join ', ').")
+      }
+      $notes = ''
+      if (Test-HasField $p 'notes') {
+        $notes = ([string]$p.notes).Trim()
+        if ($notes.Length -gt $Limits.NotesMax) { throw (New-OpsError -Code 'INVALID_INPUT' -Message "Catatan switch maksimal $($Limits.NotesMax) karakter.") }
+      }
+      $allowMgmt = $true
+      if (Test-HasField $p 'allowManagementOS') { $allowMgmt = [bool]$p.allowManagementOS }
+      $existing = @(Get-VMSwitch -ErrorAction Stop | Where-Object { $_.Name -ieq $switchName })
+      if ($existing.Count -gt 0) { throw (New-OpsError -Code 'CONFLICT' -Message "Virtual switch dengan nama '$switchName' sudah ada.") }
+
+      $adapterName = ([string]$p.netAdapterName).Trim()
+      if ($switchType -eq 'External') {
+        if ([string]::IsNullOrWhiteSpace($adapterName)) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Switch External memerlukan nama network adapter fisik host.')
+        }
+        if ($adapterName.Length -gt $Limits.SwitchNameMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama network adapter maksimal $($Limits.SwitchNameMax) karakter.")
+        }
+        $adapter = Get-NetAdapter -Name $adapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $adapter) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Network adapter '$adapterName' tidak ditemukan di host.") }
+        $bound = @(Get-VMSwitch -ErrorAction Stop | Where-Object { [string]$_.NetAdapterInterfaceDescription -eq [string]$adapter.InterfaceDescription })
+        if ($bound.Count -gt 0) {
+          throw (New-OpsError -Code 'CONFLICT' -Message "Network adapter '$adapterName' sudah dipakai oleh virtual switch '$($bound[0].Name)'.")
+        }
+        $params = @{ Name = $switchName; SwitchType = 'External'; NetAdapterName = $adapter.Name; AllowManagementOS = $allowMgmt }
+        $sw = New-VMSwitch @params -ErrorAction Stop
+      } else {
+        $sw = New-VMSwitch -Name $switchName -SwitchType $switchType -ErrorAction Stop
+      }
+      if ($notes) {
+        try { Set-VMSwitch -Name $switchName -Notes $notes -ErrorAction Stop } catch {}
+      }
+      $data = [ordered]@{ message = "Virtual switch '$switchName' ($switchType) berhasil dibuat."; switchName = $switchName }
+    }
+
+    'switch-update' {
+      $sw = Find-VMSwitchByName -Name ([string]$p.name)
+      $cfg = $p.config
+      if ($null -eq $cfg) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Konfigurasi switch tidak boleh kosong.') }
+      $fields = @($cfg.PSObject.Properties | ForEach-Object { $_.Name })
+      if ($fields.Count -eq 0) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Tidak ada perubahan yang diminta.') }
+      $allowedFields = @('renameTo', 'allowManagementOS', 'netAdapterName', 'notes')
+      foreach ($f in $fields) {
+        if ($allowedFields -notcontains $f) { throw (New-OpsError -Code 'INVALID_INPUT' -Message "Field konfigurasi switch tidak dikenal: $f.") }
+      }
+      $currentName = [string]$sw.Name
+      $switchType = $sw.SwitchType.ToString()
+      if ($switchType -ne 'External') {
+        foreach ($f in @('allowManagementOS', 'netAdapterName')) {
+          if (Test-HasField $cfg $f) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Field '$f' hanya berlaku untuk switch External.")
+          }
+        }
+      }
+      $renameTo = ''
+      if (Test-HasField $cfg 'renameTo') {
+        $renameTo = Assert-SwitchName -Name ([string]$cfg.renameTo) -Label 'Nama switch baru'
+        if ($renameTo -ieq $currentName) { throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama switch baru harus berbeda dari nama saat ini.') }
+        $dup = @(Get-VMSwitch -ErrorAction Stop | Where-Object { $_.Name -ieq $renameTo })
+        if ($dup.Count -gt 0) { throw (New-OpsError -Code 'CONFLICT' -Message "Virtual switch dengan nama '$renameTo' sudah ada.") }
+      }
+      $adapterName = ''
+      if (Test-HasField $cfg 'netAdapterName') {
+        $adapterName = ([string]$cfg.netAdapterName).Trim()
+        if ([string]::IsNullOrWhiteSpace($adapterName)) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama network adapter wajib diisi untuk mengubah adapter switch External.')
+        }
+        if ($adapterName.Length -gt $Limits.SwitchNameMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama network adapter maksimal $($Limits.SwitchNameMax) karakter.")
+        }
+        $adapter = Get-NetAdapter -Name $adapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $adapter) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Network adapter '$adapterName' tidak ditemukan di host.") }
+        $bound = @(Get-VMSwitch -ErrorAction Stop | Where-Object {
+          $_.Name -ine $currentName -and [string]$_.NetAdapterInterfaceDescription -eq [string]$adapter.InterfaceDescription
+        })
+        if ($bound.Count -gt 0) {
+          throw (New-OpsError -Code 'CONFLICT' -Message "Network adapter '$adapterName' sudah dipakai oleh virtual switch '$($bound[0].Name)'.")
+        }
+      }
+      $notes = $null
+      if (Test-HasField $cfg 'notes') {
+        $notes = ([string]$cfg.notes).Trim()
+        if ($notes.Length -gt $Limits.NotesMax) { throw (New-OpsError -Code 'INVALID_INPUT' -Message "Catatan switch maksimal $($Limits.NotesMax) karakter.") }
+      }
+
+      $setParams = @{ Name = $currentName }
+      if ($adapterName) { $setParams['NetAdapterName'] = $adapterName }
+      if (Test-HasField $cfg 'allowManagementOS') { $setParams['AllowManagementOS'] = [bool]$cfg.allowManagementOS }
+      if ($null -ne $notes) { $setParams['Notes'] = $notes }
+      if ($setParams.Count -gt 1) { Set-VMSwitch @setParams -ErrorAction Stop }
+      $finalName = $currentName
+      if ($renameTo) {
+        Rename-VMSwitch -Name $currentName -NewName $renameTo -ErrorAction Stop
+        $finalName = $renameTo
+      }
+      $data = [ordered]@{ message = "Virtual switch '$currentName' diperbarui."; switchName = $finalName }
+    }
+
+    'switch-delete' {
+      $sw = Find-VMSwitchByName -Name ([string]$p.name)
+      $swName = [string]$sw.Name
+      $attached = @(Get-VMNetworkAdapter -SwitchName $swName -ErrorAction SilentlyContinue)
+      if ($attached.Count -gt 0) {
+        $vmNames = @($attached | ForEach-Object { [string]$_.VMName } | Where-Object { $_ } | Select-Object -Unique)
+        $list = if ($vmNames.Count -gt 0) { $vmNames -join ', ' } else { "$($attached.Count) adapter" }
+        throw (New-OpsError -Code 'CONFLICT' -Message "Virtual switch '$swName' masih dipakai oleh: $list. Pindahkan/lepaskan adapter VM terlebih dahulu.")
+      }
+      Remove-VMSwitch -Name $swName -Confirm:$false -ErrorAction Stop
+      $data = [ordered]@{ message = "Virtual switch '$swName' dihapus."; switchName = $swName }
     }
 
     default {

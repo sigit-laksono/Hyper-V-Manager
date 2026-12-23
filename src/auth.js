@@ -12,6 +12,15 @@ export function validateUsername(username) {
 export const PASSWORD_MIN_LENGTH = 8;
 export const PASSWORD_MAX_LENGTH = 200;
 
+export class UserStoreError extends Error {
+  constructor(message, status = 400, code = 'INVALID_INPUT') {
+    super(message);
+    this.name = 'UserStoreError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export function validatePassword(password, username = '') {
   if (typeof password !== 'string' || password.length < PASSWORD_MIN_LENGTH) {
     throw new Error(`Password minimal ${PASSWORD_MIN_LENGTH} karakter.`);
@@ -140,11 +149,23 @@ export class UserStore {
   add(username, role, password) {
     const name = String(username || '').trim();
     if (!validateUsername(name)) {
-      throw new Error('Username harus 2-32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah, atau tanda hubung.');
+      throw new UserStoreError(
+        'Username harus 2-32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah, atau tanda hubung.',
+        400,
+        'INVALID_INPUT',
+      );
     }
-    if (!ROLES.includes(role)) throw new Error(`Peran harus salah satu dari: ${ROLES.join(', ')}.`);
-    if (this.find(name)) throw new Error(`Pengguna '${name}' sudah ada.`);
-    validatePassword(password, name);
+    if (!ROLES.includes(role)) {
+      throw new UserStoreError(`Peran harus salah satu dari: ${ROLES.join(', ')}.`, 400, 'INVALID_INPUT');
+    }
+    if (this.find(name)) {
+      throw new UserStoreError(`Pengguna '${name}' sudah ada.`, 409, 'CONFLICT');
+    }
+    try {
+      validatePassword(password, name);
+    } catch (err) {
+      throw new UserStoreError(err.message, 400, 'INVALID_INPUT');
+    }
     const now = new Date().toISOString();
     const user = {
       username: name,
@@ -160,8 +181,14 @@ export class UserStore {
 
   setPassword(username, password) {
     const user = this.find(username);
-    if (!user) throw new Error(`Pengguna '${username}' tidak ditemukan.`);
-    validatePassword(password, user.username);
+    if (!user) {
+      throw new UserStoreError(`Pengguna '${username}' tidak ditemukan.`, 404, 'NOT_FOUND');
+    }
+    try {
+      validatePassword(password, user.username);
+    } catch (err) {
+      throw new UserStoreError(err.message, 400, 'INVALID_INPUT');
+    }
     user.passwordHash = hashPassword(password);
     user.passwordChangedAt = new Date().toISOString();
     this.save();
@@ -169,10 +196,14 @@ export class UserStore {
 
   setRole(username, role) {
     const user = this.find(username);
-    if (!user) throw new Error(`Pengguna '${username}' tidak ditemukan.`);
-    if (!ROLES.includes(role)) throw new Error(`Peran harus salah satu dari: ${ROLES.join(', ')}.`);
+    if (!user) {
+      throw new UserStoreError(`Pengguna '${username}' tidak ditemukan.`, 404, 'NOT_FOUND');
+    }
+    if (!ROLES.includes(role)) {
+      throw new UserStoreError(`Peran harus salah satu dari: ${ROLES.join(', ')}.`, 400, 'INVALID_INPUT');
+    }
     if (user.role === 'admin' && role !== 'admin' && this.countAdmins() <= 1) {
-      throw new Error('Tidak dapat menurunkan peran admin terakhir.');
+      throw new UserStoreError('Tidak dapat menurunkan peran admin terakhir.', 409, 'CONFLICT');
     }
     user.role = role;
     this.save();
@@ -180,9 +211,11 @@ export class UserStore {
 
   remove(username) {
     const user = this.find(username);
-    if (!user) throw new Error(`Pengguna '${username}' tidak ditemukan.`);
+    if (!user) {
+      throw new UserStoreError(`Pengguna '${username}' tidak ditemukan.`, 404, 'NOT_FOUND');
+    }
     if (user.role === 'admin' && this.countAdmins() <= 1) {
-      throw new Error('Tidak dapat menghapus admin terakhir.');
+      throw new UserStoreError('Tidak dapat menghapus admin terakhir.', 409, 'CONFLICT');
     }
     this.users = this.users.filter((u) => u !== user);
     this.save();
@@ -230,10 +263,19 @@ export class SessionStore {
     return this.sessions.delete(token);
   }
 
-  destroyForUser(username) {
+  updateAuth(token, user) {
+    const session = this.get(token);
+    if (!session) return null;
+    session.authStamp = credentialVersion(user);
+    session.role = user.role;
+    return session;
+  }
+
+  destroyForUser(username, exceptToken = null) {
     const key = String(username || '').toLowerCase();
     let count = 0;
     for (const [token, session] of this.sessions) {
+      if (exceptToken && token === exceptToken) continue;
       if (session.username.toLowerCase() === key) {
         this.sessions.delete(token);
         count++;

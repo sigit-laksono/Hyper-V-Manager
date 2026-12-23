@@ -6,6 +6,10 @@
 #   <-- {"id": 1, "ok": true, "data": { ... }}
 #   <-- {"id": 1, "ok": false, "code": "...", "error": "message"}
 
+param(
+  [Parameter(Position = 0)][string]$PayloadBase64 = ''
+)
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
@@ -125,6 +129,49 @@ $script:HostStaticPollCount = 0
 $script:HostStaticTtlSeconds = 30
 $script:HostStaticRefreshPolls = 10
 
+# Ringkasan storage host di-cache terpisah karena Get-Volume/CIM relatif berat;
+# TTL 60 dtk dan fallback array kosong bila cmdlet tidak tersedia.
+$script:StorageCache = $null
+$script:StorageCacheAt = [DateTime]::MinValue
+$script:StorageTtlSeconds = 60
+
+function Get-StorageSummary {
+  $now = Get-Date
+  if ($null -ne $script:StorageCache -and (($now - $script:StorageCacheAt).TotalSeconds -lt $script:StorageTtlSeconds)) {
+    return @($script:StorageCache)
+  }
+  $volumes = @()
+  try {
+    $volumes = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType = 3' -ErrorAction Stop | ForEach-Object {
+      $total = [int64]$_.Size
+      $free = [int64]$_.FreeSpace
+      if ($total -le 0) { return }
+      [ordered]@{
+        name  = [string]$_.DeviceID
+        label = [string]$_.VolumeName
+        total = $total
+        free  = $free
+      }
+    })
+  } catch {
+    try {
+      $volumes = @(Get-Volume -ErrorAction Stop | Where-Object { $_.DriveType -eq 'Fixed' -and $_.Size -gt 0 } | ForEach-Object {
+        [ordered]@{
+          name  = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { [string]$_.UniqueId }
+          label = [string]$_.FileSystemLabel
+          total = [int64]$_.Size
+          free  = [int64]$_.SizeRemaining
+        }
+      })
+    } catch {
+      $volumes = @()
+    }
+  }
+  $script:StorageCache = @($volumes)
+  $script:StorageCacheAt = $now
+  return @($volumes)
+}
+
 function Get-HostSummary {
   $now = Get-Date
   $staticExpired = $false
@@ -172,6 +219,7 @@ function Get-HostSummary {
     memoryFree        = $freeKb * 1024
     lastBootUpTime    = $static.lastBootUpTime
     vmmsStatus        = $vmms
+    storage           = @(Get-StorageSummary)
   }
 }
 
@@ -181,7 +229,7 @@ function Convert-AdapterToObject($adapter) {
     switchName  = [string]$adapter.SwitchName
     macAddress  = [string]$adapter.MacAddress
     status      = [string]$adapter.Status
-    isConnected = [bool]$adapter.IsConnected
+    isConnected = [bool]$adapter.Connected
     ipAddresses = @($adapter.IPAddresses | Where-Object { $_ })
   }
 }
@@ -190,7 +238,7 @@ function Get-VMAdapterMap {
   $byId = @{}
   $byName = @{}
   try {
-    $all = @(Get-VMNetworkAdapter -VM * -ErrorAction SilentlyContinue)
+    $all = @(Get-VMNetworkAdapter -VMName '*' -ErrorAction SilentlyContinue)
     foreach ($adapter in $all) {
       $obj = Convert-AdapterToObject $adapter
       $id = ''
@@ -211,11 +259,69 @@ function Get-VMAdapterMap {
   return @{ ById = $byId; ByName = $byName }
 }
 
-function Convert-VmToObject($vm, [switch]$WithAdapters, $Adapters = $null) {
+# Hyper-V hanya tahu IP guest lewat KVP (Key-Value Pair Exchange). Bila KVP tidak
+# aktif di guest, cocokkan MAC adapter dengan tabel tetangga/ARP host sebagai
+# cadangan untuk switch eksternal. Hasilnya di-cache agar polling tetap ringan.
+$script:NeighborIpCache = $null
+$script:NeighborIpCacheAt = [DateTime]::MinValue
+$script:NeighborIpTtlSeconds = 10
+
+function Get-NeighborIpMap {
+  $now = Get-Date
+  if ($null -ne $script:NeighborIpCache -and (($now - $script:NeighborIpCacheAt).TotalSeconds -lt $script:NeighborIpTtlSeconds)) {
+    return $script:NeighborIpCache
+  }
+  $byMac = @{}
+  $neighbors = @()
+  try {
+    $neighbors = @(Get-NetNeighbor -AddressFamily IPv4 -State @('Reachable', 'Stale', 'Delay', 'Probe') -ErrorAction Stop)
+  } catch {
+    $byMac = @{}
+  }
+  foreach ($n in $neighbors) {
+    $mac = ([string]$n.LinkLayerAddress).Replace('-', '').Replace(':', '').ToUpperInvariant()
+    if ($mac.Length -ne 12 -or $mac -eq '000000000000' -or $mac -eq 'FFFFFFFFFFFF') { continue }
+    $ip = ([string]$n.IPAddress).Trim()
+    if (-not $ip -or $ip -eq '0.0.0.0' -or $ip -eq '255.255.255.255') { continue }
+    if ($ip -match '^(22[4-9]|23[0-9])\.') { continue }
+    $state = [string]$n.State
+    if ($state -eq 'Unreachable') { continue }
+    if (-not $byMac.ContainsKey($mac)) { $byMac[$mac] = [System.Collections.Generic.List[object]]::new() }
+    [void]$byMac[$mac].Add([pscustomobject]@{
+      ip    = $ip
+      fresh = ($state -in @('Reachable', 'Delay', 'Probe'))
+    })
+  }
+  $result = @{}
+  foreach ($key in $byMac.Keys) {
+    $entries = @($byMac[$key])
+    $fresh = @($entries | Where-Object { $_.fresh })
+    $chosen = if ($fresh.Count -gt 0) { $fresh } else { $entries }
+    $ips = @($chosen | ForEach-Object { $_.ip } | Select-Object -Unique)
+    if ($ips.Count -gt 0) { $result[$key] = $ips }
+  }
+  $script:NeighborIpCache = $result
+  $script:NeighborIpCacheAt = $now
+  return $result
+}
+
+function Add-FallbackIpAddresses($adapters, $NeighborMap) {
+  if ($null -eq $NeighborMap -or $NeighborMap.Count -eq 0) { return }
+  foreach ($adapter in @($adapters)) {
+    if ($null -eq $adapter) { continue }
+    if (@($adapter.ipAddresses).Count -gt 0) { continue }
+    $mac = ([string]$adapter.macAddress).Replace('-', '').Replace(':', '').ToUpperInvariant()
+    if ($mac -and $NeighborMap.ContainsKey($mac)) {
+      $adapter.ipAddresses = @($NeighborMap[$mac])
+    }
+  }
+}
+
+function Convert-VmToObject($vm, [switch]$WithAdapters, $AdapterList = $null) {
   $adapters = @()
   if ($WithAdapters) {
-    if ($PSBoundParameters.ContainsKey('Adapters')) {
-      $adapters = @($Adapters | Where-Object { $null -ne $_ })
+    if ($PSBoundParameters.ContainsKey('AdapterList')) {
+      $adapters = @($AdapterList | Where-Object { $null -ne $_ })
     } else {
       $adapterList = @(Get-VMNetworkAdapter -VM $vm -ErrorAction SilentlyContinue | ForEach-Object {
         Convert-AdapterToObject $_
@@ -248,6 +354,7 @@ function Get-SnapshotData {
   $hostInfo = Get-HostSummary
   $vmList = @(Get-VM -ErrorAction Stop | Sort-Object Name)
   $adapterMap = Get-VMAdapterMap
+  $neighborMap = $null
   $vms = [System.Collections.Generic.List[object]]::new()
   foreach ($vm in $vmList) {
     $vmId = $vm.Id.ToString()
@@ -260,12 +367,33 @@ function Get-SnapshotData {
         $vmAdapters = @($adapterMap.ByName[$vmNameKey].ToArray())
       }
     }
-    $vms.Add((Convert-VmToObject -vm $vm -WithAdapters -Adapters $vmAdapters))
+    $state = $vm.State.ToString()
+    if ($state -in @('Running', 'Paused', 'PausedCritical') -and @($vmAdapters | Where-Object { @($_.ipAddresses).Count -eq 0 }).Count -gt 0) {
+      if ($null -eq $neighborMap) { $neighborMap = Get-NeighborIpMap }
+      Add-FallbackIpAddresses $vmAdapters $neighborMap
+    }
+    $vms.Add((Convert-VmToObject -vm $vm -WithAdapters -AdapterList $vmAdapters))
   }
   return [ordered]@{
     host = $hostInfo
     vms  = @($vms)
   }
+}
+
+function Convert-FirmwareBootOrder($firmware) {
+  $order = @()
+  foreach ($dev in @($firmware.BootOrder)) {
+    if ($null -eq $dev) { continue }
+    $typeName = ''
+    try { $typeName = [string]$dev.GetType().Name } catch {}
+    $text = ''
+    try { $text = [string]$dev } catch {}
+    $probe = ($typeName + ' ' + $text).ToLowerInvariant()
+    if ($probe -match 'dvd') { $order += 'DvdDrive' }
+    elseif ($probe -match 'harddisk|hard drive|harddrive') { $order += 'HardDrive' }
+    elseif ($probe -match 'network') { $order += 'Network' }
+  }
+  return @($order)
 }
 
 function Get-VmDetails([string]$Name) {
@@ -317,7 +445,23 @@ function Get-VmDetails([string]$Name) {
     }
   })
 
+  $secureBoot = $false
+  $secureBootTemplate = ''
+  $bootOrder = @()
+  if ([int]$vm.Generation -eq 2) {
+    try {
+      $firmware = Get-VMFirmware -VM $vm -ErrorAction Stop
+      $secureBoot = ([string]$firmware.EnableSecureBoot -eq 'On')
+      $secureBootTemplate = [string]$firmware.SecureBootTemplate
+      $bootOrder = @(Convert-FirmwareBootOrder $firmware)
+    } catch {}
+  }
+
   $obj = Convert-VmToObject -vm $vm -WithAdapters
+  $state = $vm.State.ToString()
+  if ($state -in @('Running', 'Paused', 'PausedCritical') -and @($obj['adapters'] | Where-Object { @($_.ipAddresses).Count -eq 0 }).Count -gt 0) {
+    Add-FallbackIpAddresses $obj['adapters'] (Get-NeighborIpMap)
+  }
   $obj['disks'] = @($disks)
   $obj['dvdDrives'] = @($dvds)
   $obj['checkpoints'] = @($checkpoints)
@@ -325,6 +469,9 @@ function Get-VmDetails([string]$Name) {
   $obj['checkpointType'] = [string]$vm.CheckpointType
   $obj['automaticStartAction'] = [string]$vm.AutomaticStartAction
   $obj['automaticStopAction'] = [string]$vm.AutomaticStopAction
+  $obj['secureBoot'] = $secureBoot
+  $obj['secureBootTemplate'] = $secureBootTemplate
+  $obj['bootOrder'] = @($bootOrder)
   return $obj
 }
 
@@ -395,30 +542,28 @@ function Get-SwitchList {
       switchType  = $_.SwitchType.ToString()
       netAdapter  = [string]$_.NetAdapterInterfaceDescription
       allowManagementOS = [bool]$_.AllowManagementOS
+      notes       = [string]$_.Notes
     }
   })
   return @($switches)
 }
 
-while ($true) {
-  $line = $null
-  try {
-    $line = [Console]::In.ReadLine()
-  } catch {
-    break
-  }
-  if ($null -eq $line) { break }
-  $line = $line.Trim()
-  if ($line.Length -eq 0) { continue }
+function Get-NetAdapterList {
+  $adapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object {
+    [string]$_.Name -notlike 'vEthernet*' -and [string]$_.Status -ne 'Not Present'
+  } | Sort-Object Name | ForEach-Object {
+    [ordered]@{
+      name                 = [string]$_.Name
+      interfaceDescription = [string]$_.InterfaceDescription
+      status               = [string]$_.Status
+      linkSpeed            = [string]$_.LinkSpeed
+      macAddress           = [string]$_.MacAddress
+    }
+  })
+  return @($adapters)
+}
 
-  $req = $null
-  try {
-    $req = $line | ConvertFrom-Json
-  } catch {
-    Write-Response ([ordered]@{ id = $null; ok = $false; code = 'INVALID_INPUT'; error = "Permintaan JSON tidak valid: $($_.Exception.Message)" })
-    continue
-  }
-
+function Invoke-AgentRequest($req) {
   $id = $req.id
   try {
     $cmd = [string]$req.cmd
@@ -446,6 +591,10 @@ while ($true) {
         Assert-Module
         $data = Get-SwitchList
       }
+      'netadapters' {
+        Assert-Module
+        $data = Get-NetAdapterList
+      }
       'action' {
         Assert-Module
         $data = Invoke-VmAction -Name ([string]$reqArgs.vmName) -Action ([string]$reqArgs.action)
@@ -455,11 +604,49 @@ while ($true) {
       }
     }
 
-    Write-Response ([ordered]@{ id = $id; ok = $true; data = $data })
+    return [ordered]@{ id = $id; ok = $true; data = $data }
   } catch {
     $message = $_.Exception.Message
     if ([string]::IsNullOrWhiteSpace($message)) { $message = 'Terjadi kesalahan tidak diketahui.' }
     $code = Get-AgentErrorCode -ErrorRecord $_ -Default 'INTERNAL'
-    Write-Response ([ordered]@{ id = $id; ok = $false; code = $code; error = $message })
+    return [ordered]@{ id = $id; ok = $false; code = $code; error = $message }
   }
+}
+
+function ConvertTo-AgentRequest([string]$jsonLine) {
+  try {
+    return ($jsonLine | ConvertFrom-Json)
+  } catch {
+    return $null
+  }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($PayloadBase64)) {
+  $payloadJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PayloadBase64))
+  $reqOnce = ConvertTo-AgentRequest $payloadJson
+  if ($null -eq $reqOnce) {
+    Write-Response ([ordered]@{ id = $null; ok = $false; code = 'INVALID_INPUT'; error = 'Permintaan JSON tidak valid.' })
+    exit 1
+  }
+  Write-Response (Invoke-AgentRequest $reqOnce)
+  exit 0
+}
+
+while ($true) {
+  $line = $null
+  try {
+    $line = [Console]::In.ReadLine()
+  } catch {
+    break
+  }
+  if ($null -eq $line) { break }
+  $line = $line.Trim()
+  if ($line.Length -eq 0) { continue }
+
+  $req = ConvertTo-AgentRequest $line
+  if ($null -eq $req) {
+    Write-Response ([ordered]@{ id = $null; ok = $false; code = 'INVALID_INPUT'; error = "Permintaan JSON tidak valid." })
+    continue
+  }
+  Write-Response (Invoke-AgentRequest $req)
 }

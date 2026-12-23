@@ -141,7 +141,17 @@ export class AuditLog extends EventEmitter {
     if (sig !== this._diskSignature) this.load();
   }
 
-  add({ user = '-', role = '-', action, target = '-', detail = null, result = 'ok', message = '', ip = null }) {
+  add({
+    user = '-',
+    role = '-',
+    host = null,
+    action,
+    target = '-',
+    detail = null,
+    result = 'ok',
+    message = '',
+    ip = null,
+  }) {
     // Ambil entri/nextId terbaru bila proses lain (mis. CLI) baru saja menulis.
     this._syncExternalIfIdle();
     const entry = {
@@ -149,6 +159,7 @@ export class AuditLog extends EventEmitter {
       ts: new Date().toISOString(),
       user,
       role,
+      host: host || null,
       action,
       target,
       detail: detail || null,
@@ -257,9 +268,13 @@ export class AuditLog extends EventEmitter {
     return wait();
   }
 
-  list(limit = 100) {
+  list(limit = 100, options = {}) {
     this._syncExternalIfIdle();
     const n = Math.min(MAX_MEMORY_ENTRIES, Math.max(1, Number.parseInt(limit, 10) || 100));
-    return this.entries.slice(-n).reverse();
+    const hostFilter = options && options.host ? String(options.host) : null;
+    const source = hostFilter
+      ? this.entries.filter((entry) => String(entry.host || '') === hostFilter)
+      : this.entries;
+    return source.slice(-n).reverse();
   }
 }

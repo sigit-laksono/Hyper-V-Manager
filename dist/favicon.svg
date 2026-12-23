@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <!-- Placeholder monogram (H), lihat DESIGN.md. Ganti dengan logo resmi bila tersedia. -->
-  <rect width="64" height="64" rx="14" fill="#1b1b1b"/>
-  <path d="M18 16h8v12h12V16h8v32h-8V36H26v12h-8z" fill="#f1f1f1"/>
+  <rect width="64" height="64" rx="14" fill="#0b0d14"/>
+  <path d="M18 16h8v12h12V16h8v32h-8V36H26v12h-8z" fill="#eef0f5"/>
 </svg>
+

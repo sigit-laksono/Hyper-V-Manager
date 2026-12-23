@@ -50,7 +50,7 @@ function BootError({ message, onRetry }) {
             label="Coba Lagi"
             variant="primary"
             size="lg"
-            icon={<RefreshCw size={17} />}
+            icon={<RefreshCw size={16} />}
             onClick={onRetry}
           />
         </VStack>
@@ -68,6 +68,7 @@ export default function App() {
   useEffect(() => {
     if (booted.current) return;
     booted.current = true;
+    store.installUrlSync();
     store.boot();
   }, []);
 
@@ -89,3 +90,4 @@ export default function App() {
     </>
   );
 }
+

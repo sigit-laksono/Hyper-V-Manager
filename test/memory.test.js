@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { vmMemoryInfo } from '../web/src/memory.js';
+
+const MB = 1024 * 1024;
+const GB = 1024 * MB;
+
+test('vmMemoryInfo membaca nilai memori apa adanya dari properti Hyper-V', () => {
+  const info = vmMemoryInfo({
+    dynamicMemoryEnabled: true,
+    memoryStartup: 4 * GB,
+    memoryMinimum: 512 * MB,
+    memoryMaximum: 1024 * GB,
+    memoryAssigned: 2.11 * GB,
+  });
+  assert.deepEqual(info, {
+    startup: 4 * GB,
+    assigned: 2.11 * GB,
+    minimum: 512 * MB,
+    maximum: 1024 * GB,
+    dynamic: true,
+  });
+});
+
+test('vmMemoryInfo aman untuk data kosong dan tidak pernah negatif', () => {
+  assert.deepEqual(vmMemoryInfo(null), {
+    startup: 0,
+    assigned: 0,
+    minimum: 0,
+    maximum: 0,
+    dynamic: false,
+  });
+  assert.equal(vmMemoryInfo({ memoryStartup: -100, memoryAssigned: -5 }).startup, 0);
+  assert.equal(vmMemoryInfo({ memoryStartup: -100, memoryAssigned: -5 }).assigned, 0);
+});

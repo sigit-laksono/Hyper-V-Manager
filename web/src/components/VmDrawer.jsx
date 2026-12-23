@@ -1,63 +1,67 @@
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
-import { Drawer, DrawerHeader } from '@astryxdesign/core/Drawer';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
+import { Grid } from '@astryxdesign/core/Grid';
 import { Layout, LayoutContent, HStack, VStack } from '@astryxdesign/core/Layout';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { Text } from '@astryxdesign/core/Text';
 import {
   Camera,
-  Eye,
-  HardDrive,
-  Info,
-  Network,
+  Maximize2,
   Plus,
   RefreshCw,
   RotateCcw,
-  RotateCw,
+  Settings,
   Trash2,
   TriangleAlert,
 } from 'lucide-react';
 import {
   ACTION_UI,
+  bootDeviceLabel,
   DRAWER_ACTIONS,
+  secureBootTemplateLabel,
   stateMeta,
 } from '../constants.js';
-import {
-  clampPct,
-  fmtBytes,
-  fmtDateTime,
-  fmtUptime,
-} from '../format.js';
+import { clampPct, fmtBytes, fmtDateTime, fmtUptime } from '../format.js';
 import { store } from '../store.js';
-import { useStoreSelector, useStoreState } from './useStoreState.js';
+import MetricChart from './MetricChart.jsx';
+import { vmMemoryInfo } from '../memory.js';
+import { shallowEqual, useStoreSelector, useStoreState } from './useStoreState.js';
 
 const selectDrawerVm = (state) => state.drawerVm;
 
-function SectionTitle({ icon, children }) {
+const selectDrawerMetrics = (state) => {
+  const base = String(state.drawerVm || '').toLowerCase();
+  const hostId = state.selectedHostId || state.state?.hostId || '';
+  const key = base ? `${hostId}:${base}` : '';
+  const entry = key
+    ? state.metrics?.vms?.[key] || state.metrics?.vms?.[base] || null
+    : null;
+  return {
+    points: entry?.points || [],
+    isLoading: Boolean(entry?.loading) && !entry?.points?.length,
+    error: entry?.error || null,
+  };
+};
+
+function SectionTitle({ children }) {
   return (
-    <HStack gap={2} vAlign="center">
-      {icon}
-      <Text weight="semibold">{children}</Text>
-    </HStack>
+    <Text as="h3" weight="medium" className="detail-title">
+      {children}
+    </Text>
   );
 }
 
 function InfoSection({ live }) {
   const isRunning = live.state === 'Running';
-  const memVal = live.dynamicMemoryEnabled
-    ? `Dinamis ${fmtBytes(live.memoryMinimum)} – ${fmtBytes(live.memoryMaximum)}${
-        live.memoryAssigned > 0 ? ` · terpasang ${fmtBytes(live.memoryAssigned)}` : ''
-      }`
-    : `Statis ${fmtBytes(live.memoryStartup)}${
-        live.memoryAssigned > 0 ? ` · terpasang ${fmtBytes(live.memoryAssigned)}` : ''
-      }`;
+  const mem = vmMemoryInfo(live);
 
   return (
-    <VStack className="detail-section" gap={2}>
-      <SectionTitle icon={<Info size={14} />}>Informasi</SectionTitle>
-      <MetadataList columns={2}>
+    <VStack className="detail-section" gap={3}>
+      <SectionTitle>Informasi</SectionTitle>
+      <MetadataList columns={2} className="vm-detail-meta">
         <MetadataListItem label="Status">
           {live.state ? stateMeta(live.state).label : live.status || '-'}
         </MetadataListItem>
@@ -68,7 +72,15 @@ function InfoSection({ live }) {
           }`}
         </MetadataListItem>
         <MetadataListItem label="Versi">{live.version || '-'}</MetadataListItem>
-        <MetadataListItem label="Memori">{memVal}</MetadataListItem>
+        <MetadataListItem label="Memori startup">{fmtBytes(mem.startup)}</MetadataListItem>
+        {mem.dynamic ? (
+          <MetadataListItem label="Dynamic Memory">
+            {`Aktif (${fmtBytes(mem.minimum)} – ${fmtBytes(mem.maximum)})`}
+          </MetadataListItem>
+        ) : null}
+        <MetadataListItem label="Memori terpasang">
+          {mem.assigned > 0 ? fmtBytes(mem.assigned) : '-'}
+        </MetadataListItem>
         <MetadataListItem label="Generasi">{`Generasi ${live.generation}`}</MetadataListItem>
         <MetadataListItem label="Aksi start otomatis">
           {live.automaticStartAction || '-'}
@@ -77,11 +89,25 @@ function InfoSection({ live }) {
           {live.automaticStopAction || '-'}
         </MetadataListItem>
         <MetadataListItem label="ID VM">
-          <Text as="span" type="code">{live.id || '-'}</Text>
+          <Text as="span" type="code" className="drawer-id">
+            {live.id || '-'}
+          </Text>
         </MetadataListItem>
-        {live.notes ? (
-          <MetadataListItem label="Catatan">{live.notes}</MetadataListItem>
+        {Number(live.generation) === 2 ? (
+          <>
+            <MetadataListItem label="Secure Boot">
+              {live.secureBoot
+                ? `Aktif (${secureBootTemplateLabel(live.secureBootTemplate)})`
+                : 'Nonaktif'}
+            </MetadataListItem>
+            <MetadataListItem label="Boot pertama">
+              {Array.isArray(live.bootOrder) && live.bootOrder.length
+                ? bootDeviceLabel(live.bootOrder[0])
+                : '-'}
+            </MetadataListItem>
+          </>
         ) : null}
+        {live.notes ? <MetadataListItem label="Catatan">{live.notes}</MetadataListItem> : null}
       </MetadataList>
     </VStack>
   );
@@ -93,15 +119,15 @@ function CheckpointSection({ data, name, isAdmin, busy }) {
   );
 
   return (
-    <VStack className="detail-section" gap={2}>
+    <VStack className="detail-section" gap={3}>
       <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-        <SectionTitle icon={<Camera size={14} />}>{`Checkpoint (${cps.length})`}</SectionTitle>
+        <SectionTitle>{`Checkpoint (${cps.length})`}</SectionTitle>
         {isAdmin ? (
           <Button
-            label="Buat Checkpoint"
+            label="Buat checkpoint"
             variant="ghost"
             size="sm"
-            icon={<Plus size={14} />}
+            icon={<Plus size={16} />}
             isDisabled={busy}
             onClick={() => store.openCheckpointModal(name)}
           />
@@ -109,7 +135,7 @@ function CheckpointSection({ data, name, isAdmin, busy }) {
       </HStack>
       <Text type="supporting">
         Checkpoint otomatis:{' '}
-        <Text as="span" weight="semibold">
+        <Text as="span" weight="medium">
           {data.automaticCheckpointsEnabled ? 'Aktif' : 'Nonaktif'}
         </Text>{' '}
         · Jenis: {data.checkpointType || '-'}
@@ -119,30 +145,29 @@ function CheckpointSection({ data, name, isAdmin, busy }) {
           Belum ada checkpoint untuk VM ini.
         </Text>
       ) : (
-        <VStack gap={2} className="list-rows">
+        <VStack gap={0} className="list-rows">
           {cps.map((cp) => {
             const cpLabel = cp.name || 'Checkpoint';
             return (
-              <HStack key={cp.id} className="cp-item" gap={2} vAlign="center">
-                <HStack className="cp-ico" hAlign="center" vAlign="center">
-                  <Camera size={15} />
-                </HStack>
+              <HStack key={cp.id} className="cp-item" gap={3} vAlign="center" wrap="wrap">
                 <VStack gap={1} className="cp-main">
-                  <Text weight="semibold">{cpLabel}</Text>
+                  <Text weight="medium">{cpLabel}</Text>
                   <HStack gap={2} vAlign="center" wrap="wrap">
-                    <Badge variant="neutral" label={cp.snapshotType || 'Standard'} />
                     <Text as="span" type="supporting">
+                      {cp.snapshotType || 'Standard'}
+                    </Text>
+                    <Text as="span" type="supporting" className="mono">
                       {fmtDateTime(cp.creationTime)}
                     </Text>
                   </HStack>
                 </VStack>
                 {isAdmin ? (
-                  <HStack gap={1} vAlign="center">
+                  <HStack gap={1} vAlign="center" className="cp-actions">
                     <Button
                       label="Terapkan"
                       variant="ghost"
                       size="sm"
-                      icon={<RotateCcw size={14} />}
+                      icon={<RotateCcw size={16} />}
                       isDisabled={busy}
                       onClick={() => store.askApplyCheckpoint(name, cp.id, cpLabel)}
                     />
@@ -150,7 +175,7 @@ function CheckpointSection({ data, name, isAdmin, busy }) {
                       label="Hapus"
                       variant="ghost"
                       size="sm"
-                      icon={<Trash2 size={14} />}
+                      icon={<Trash2 size={16} />}
                       isDisabled={busy}
                       onClick={() => store.askDeleteCheckpoint(name, cp.id, cpLabel)}
                     />
@@ -165,16 +190,48 @@ function CheckpointSection({ data, name, isAdmin, busy }) {
   );
 }
 
-function DiskSection({ data }) {
+function TrendSection({ points, isLoading, error }) {
+  const hasPoints = points.length >= 2;
+  return (
+    <VStack className="detail-section" gap={3}>
+      <SectionTitle>Tren 15 menit</SectionTitle>
+      {error && !hasPoints ? (
+        <Text type="supporting" className="text-error">
+          {error}
+        </Text>
+      ) : null}
+      <VStack gap={2}>
+        <Text as="span" type="supporting">
+          CPU VM (%)
+        </Text>
+        <MetricChart
+          points={points}
+          valueKey="cpuUsage"
+          maxValue={100}
+          label="Tren pemakaian CPU VM 15 menit terakhir"
+          isLoading={isLoading}
+        />
+      </VStack>
+      {!hasPoints && !isLoading && !error ? (
+        <Text type="supporting" className="empty-hint">
+          Grafik terisi setelah beberapa sampel metrik terkumpul (interval sekitar 15 dtk).
+        </Text>
+      ) : null}
+    </VStack>
+  );
+}
+
+function DiskSection({ data, name, isAdmin, busy, vstate }) {
   const disks = Array.isArray(data.disks) ? data.disks : [];
   const dvds = (Array.isArray(data.dvdDrives) ? data.dvdDrives : []).filter(
     (d) => d && d.path,
   );
+  const canResize = vstate === 'Off' && !busy;
 
   return (
-    <VStack className="detail-section" gap={2}>
-      <SectionTitle icon={<HardDrive size={14} />}>Disk &amp; DVD</SectionTitle>
-      <VStack gap={2} className="list-rows">
+    <VStack className="detail-section" gap={3}>
+      <SectionTitle>Disk &amp; DVD</SectionTitle>
+      <VStack gap={0} className="list-rows">
         {disks.length ? (
           disks.map((d, i) => {
             const ctrl = `${d.controllerType || 'Controller'} ${d.controllerNumber ?? '?'}:${
@@ -182,24 +239,51 @@ function DiskSection({ data }) {
             }`;
             return (
               <VStack key={`${d.path}-${i}`} gap={1} className="disk-item">
-                <Text as="span" className="disk-path">{d.path || '(tanpa path)'}</Text>
-                <HStack gap={2} wrap="wrap" vAlign="center" className="disk-meta">
-                  <Badge variant="neutral" label={ctrl} />
+                <Text as="span" className="disk-path">
+                  {d.path || '(tanpa path)'}
+                </Text>
+                <HStack gap={3} wrap="wrap" vAlign="center" className="disk-meta">
+                  <Text as="span" type="supporting" className="mono">
+                    {ctrl}
+                  </Text>
                   {d.vhdType ? (
-                    <Text as="span" type="supporting">{d.vhdType}</Text>
+                    <Text as="span" type="supporting">
+                      {d.vhdType}
+                    </Text>
                   ) : null}
                   {d.size != null ? (
-                    <Text as="span" type="supporting">{fmtBytes(d.size)}</Text>
+                    <Text as="span" type="supporting">
+                      {fmtBytes(d.size)}
+                    </Text>
                   ) : null}
                   {d.exists ? (
                     d.fileSize != null ? (
                       <Text as="span" type="supporting">
-                        Ukuran file: {fmtBytes(d.fileSize)}
+                        File {fmtBytes(d.fileSize)}
                       </Text>
                     ) : null
                   ) : (
-                    <Badge variant="error" label="File tidak ditemukan" />
+                    <Text as="span" type="supporting" className="text-error">
+                      File tidak ditemukan
+                    </Text>
                   )}
+                  {isAdmin && d.size != null ? (
+                    <Button
+                      label="Resize"
+                      variant="ghost"
+                      size="sm"
+                      icon={<Maximize2 size={14} />}
+                      isDisabled={!canResize}
+                      tooltip={
+                        vstate !== 'Off'
+                          ? 'Matikan VM (Off) untuk me-resize disk.'
+                          : busy
+                            ? 'Operasi VM sedang berjalan.'
+                            : 'Perbesar ukuran disk virtual'
+                      }
+                      onClick={() => store.openResizeDiskModal(name, d)}
+                    />
+                  ) : null}
                 </HStack>
               </VStack>
             );
@@ -213,10 +297,16 @@ function DiskSection({ data }) {
           const ctrl = `${d.controllerNumber ?? '?'}:${d.controllerLocation ?? '?'}`;
           return (
             <VStack key={`${d.path}-dvd-${i}`} gap={1} className="disk-item">
-              <Text as="span" className="disk-path">{d.path}</Text>
-              <HStack gap={2} wrap="wrap" vAlign="center" className="disk-meta">
-                <Badge variant="neutral" label={`DVD ${ctrl}`} />
-                <Text as="span" type="supporting">ISO terpasang</Text>
+              <Text as="span" className="disk-path">
+                {d.path}
+              </Text>
+              <HStack gap={3} wrap="wrap" vAlign="center" className="disk-meta">
+                <Text as="span" type="supporting" className="mono">
+                  {`DVD ${ctrl}`}
+                </Text>
+                <Text as="span" type="supporting">
+                  ISO terpasang
+                </Text>
               </HStack>
             </VStack>
           );
@@ -234,46 +324,46 @@ function DiskSection({ data }) {
 function NetworkSection({ data }) {
   const adapters = Array.isArray(data.adapters) ? data.adapters : [];
   return (
-    <VStack className="detail-section" gap={2}>
-      <SectionTitle icon={<Network size={14} />}>{`Jaringan (${adapters.length})`}</SectionTitle>
+    <VStack className="detail-section" gap={3}>
+      <SectionTitle>{`Jaringan (${adapters.length})`}</SectionTitle>
       {adapters.length ? (
-        <VStack gap={2} className="list-rows">
+        <VStack gap={0} className="list-rows">
           {adapters.map((a, i) => {
             const ips = Array.isArray(a.ipAddresses) ? a.ipAddresses : [];
             return (
-              <HStack key={`${a.name}-${i}`} className="net-item" gap={2} vAlign="start">
-                <HStack className="cp-ico" hAlign="center" vAlign="center">
-                  <Network size={15} />
-                </HStack>
-                <VStack gap={1} className="net-main">
-                  <HStack gap={2} vAlign="center" wrap="wrap">
-                    <Text weight="semibold">{a.name || 'Adapter'}</Text>
-                    <Badge
+              <VStack key={`${a.name}-${i}`} className="net-item" gap={2}>
+                <HStack gap={3} vAlign="center" wrap="wrap">
+                  <Text weight="medium">{a.name || 'Adapter'}</Text>
+                  <HStack gap={1.5} vAlign="center">
+                    <StatusDot
                       variant={a.isConnected ? 'success' : 'neutral'}
                       label={a.isConnected ? 'Terhubung' : 'Tidak terhubung'}
                     />
-                  </HStack>
-                  <HStack gap={3} wrap="wrap" className="net-meta">
                     <Text as="span" type="supporting">
-                      Switch:{' '}
-                      <Text as="span" weight="semibold">{a.switchName || '-'}</Text>
+                      {a.isConnected ? 'Terhubung' : 'Tidak terhubung'}
                     </Text>
+                  </HStack>
+                </HStack>
+                <HStack gap={3} wrap="wrap" className="net-meta">
+                  <Text as="span" type="supporting">
+                    Switch:{' '}
+                    <Text as="span" weight="medium">
+                      {a.switchName || '-'}
+                    </Text>
+                  </Text>
+                  <Text as="span" type="supporting">
+                    MAC: <Text as="span" type="code">{a.macAddress || '-'}</Text>
+                  </Text>
+                  {a.status ? (
                     <Text as="span" type="supporting">
-                      MAC: <Text as="span" type="code">{a.macAddress || '-'}</Text>
+                      {a.status}
                     </Text>
-                    {a.status ? (
-                      <Text as="span" type="supporting">{a.status}</Text>
-                    ) : null}
-                  </HStack>
-                  <HStack gap={1.5} wrap="wrap" vAlign="center">
-                    {ips.length ? (
-                      ips.map((ip) => <Badge key={ip} variant="info" label={ip} />)
-                    ) : (
-                      <Text as="span" type="supporting">Tidak ada IP</Text>
-                    )}
-                  </HStack>
-                </VStack>
-              </HStack>
+                  ) : null}
+                </HStack>
+                <Text as="span" type="supporting" className="mono net-ip">
+                  {ips.length ? ips.join(' · ') : 'Tidak ada IP'}
+                </Text>
+              </VStack>
             );
           })}
         </VStack>
@@ -292,10 +382,10 @@ function DrawerSkeleton() {
       <VStack className="detail-section" gap={3}>
         <Skeleton width="35%" height={14} />
         <VStack gap={2}>
-          <Skeleton width="100%" height={46} radius={2} />
-          <Skeleton width="100%" height={46} radius={2} />
-          <Skeleton width="100%" height={46} radius={2} />
-          <Skeleton width="100%" height={46} radius={2} />
+          <Skeleton width="100%" height={44} radius={2} />
+          <Skeleton width="100%" height={44} radius={2} />
+          <Skeleton width="100%" height={44} radius={2} />
+          <Skeleton width="100%" height={44} radius={2} />
         </VStack>
       </VStack>
       <VStack className="detail-section" gap={2}>
@@ -310,6 +400,8 @@ function DrawerSkeleton() {
 
 function VmDrawerContent({ state }) {
   const name = state.drawerVm;
+  // Hook harus dipanggil tanpa kondisi; selector aman saat drawerVm kosong.
+  const trend = useStoreSelector(selectDrawerMetrics, shallowEqual);
   if (!name) return null;
 
   const vm = store.findVm(name);
@@ -320,10 +412,7 @@ function VmDrawerContent({ state }) {
   const live = data ? { ...data, ...(vm || {}) } : vm || null;
   const displayName = live?.name || name;
   const vstate = live?.state || '';
-  const meta = live
-    ? stateMeta(vstate)
-    : { label: 'Memuat…', tone: 'gray', badge: 'neutral', icon: RotateCw, spin: true };
-  const StateIcon = meta.icon;
+  const meta = live ? stateMeta(vstate) : { label: 'Memuat…', dot: 'neutral' };
   const lock = store.getLock(name);
   const pendingLocal = state.pending.has(name.toLowerCase());
   const busy = Boolean(lock) || pendingLocal;
@@ -349,22 +438,25 @@ function VmDrawerContent({ state }) {
                 label={a.label}
                 variant={a.buttonVariant}
                 size="sm"
-                icon={
-                  <ActIcon
-                    size={15}
-                    className={a.buttonVariant === 'ghost' && a.tone ? `icon-${a.tone}` : undefined}
-                  />
-                }
+                icon={<ActIcon size={16} />}
                 isDisabled={busy}
                 onClick={() => store.askAction(act, displayName)}
               />
             );
           })}
           <Button
+            label="Edit konfigurasi"
+            variant="ghost"
+            size="sm"
+            icon={<Settings size={16} />}
+            isDisabled={busy}
+            onClick={() => store.openConfigModal(displayName)}
+          />
+          <Button
             label="Checkpoint"
             variant="ghost"
             size="sm"
-            icon={<Camera size={15} />}
+            icon={<Camera size={16} />}
             isDisabled={busy}
             onClick={() => store.openCheckpointModal(displayName)}
           />
@@ -373,7 +465,7 @@ function VmDrawerContent({ state }) {
               label="Hapus VM"
               variant="ghost"
               size="sm"
-              icon={<Trash2 size={15} className="icon-red" />}
+              icon={<Trash2 size={16} />}
               isDisabled={busy}
               onClick={() => store.askDeleteVm(displayName)}
             />
@@ -384,7 +476,9 @@ function VmDrawerContent({ state }) {
   } else {
     actions = (
       <HStack>
-        <Badge variant="neutral" label="Hanya lihat" icon={<Eye size={14} />} />
+        <Text as="span" type="supporting">
+          Hanya lihat
+        </Text>
       </HStack>
     );
   }
@@ -401,7 +495,10 @@ function VmDrawerContent({ state }) {
             ) : (
               <>
                 {lock.actionLabel} oleh{' '}
-                <Text as="span" weight="semibold">{lock.username}</Text> sedang berjalan…
+                <Text as="span" weight="medium">
+                  {lock.username}
+                </Text>{' '}
+                sedang berjalan…
               </>
             )
           ) : (
@@ -414,13 +511,23 @@ function VmDrawerContent({ state }) {
 
   const subtitle = (
     <HStack gap={2} vAlign="center" wrap="wrap">
-      <Badge variant={meta.badge} label={meta.label} />
+      <StatusDot variant={meta.dot} label={meta.label} />
+      <Text as="span" type="supporting" weight="medium">
+        {meta.label}
+      </Text>
       {live ? (
         <>
-          <Text as="span" type="supporting">Generasi {live.generation}</Text>
-          <Text as="span" type="supporting">·</Text>
-          <Text as="span" type="supporting">{live.processorCount} vCPU</Text>
-          <Text as="span" type="supporting">·</Text>
+          <Text as="span" type="supporting">
+            ·
+          </Text>
+          <Text as="span" type="supporting">{`Gen ${live.generation}`}</Text>
+          <Text as="span" type="supporting">
+            ·
+          </Text>
+          <Text as="span" type="supporting">{`${live.processorCount} vCPU`}</Text>
+          <Text as="span" type="supporting">
+            ·
+          </Text>
           <Text as="span" type="supporting">{fmtBytes(live.memoryStartup)}</Text>
         </>
       ) : null}
@@ -430,25 +537,42 @@ function VmDrawerContent({ state }) {
   let body;
   if (data) {
     body = (
-      <>
-        <InfoSection live={live} />
-        <CheckpointSection data={data} name={displayName} isAdmin={isAdmin} busy={busy} />
-        <DiskSection data={data} />
-        <NetworkSection data={data} />
-      </>
+      <Grid
+        columns={{ minWidth: 300, max: 2 }}
+        gap={5}
+        align="start"
+        width="100%"
+        className="vm-detail-grid"
+      >
+        <VStack gap={5} className="vm-detail-col">
+          <InfoSection live={live} />
+          <CheckpointSection data={data} name={displayName} isAdmin={isAdmin} busy={busy} />
+        </VStack>
+        <VStack gap={5} className="vm-detail-col">
+          <TrendSection points={trend.points} isLoading={trend.isLoading} error={trend.error} />
+          <DiskSection
+            data={data}
+            name={displayName}
+            isAdmin={isAdmin}
+            busy={busy}
+            vstate={vstate}
+          />
+          <NetworkSection data={data} />
+        </VStack>
+      </Grid>
     );
   } else if (loading || !matched || !error) {
     body = <DrawerSkeleton />;
   } else {
     body = (
       <VStack className="detail-section drawer-error" gap={3} hAlign="center" vAlign="center">
-        <TriangleAlert size={28} />
+        <TriangleAlert size={24} />
         <Text className="text-error">{error}</Text>
         <Button
-          label="Coba Lagi"
+          label="Coba lagi"
           variant="ghost"
           size="sm"
-          icon={<RefreshCw size={15} />}
+          icon={<RefreshCw size={16} />}
           onClick={() => store.retryDetails()}
         />
       </VStack>
@@ -456,30 +580,21 @@ function VmDrawerContent({ state }) {
   }
 
   return (
-    <Drawer
+    <Dialog
       isOpen
       onOpenChange={(open) => {
         if (!open) close();
       }}
-      side="end"
-      width={560}
-      label={`Detail VM ${displayName}`}
+      width={1120}
+      maxHeight="calc(100dvh - 2rem)"
       purpose="info"
+      aria-label={`Detail VM ${displayName}`}
     >
       <Layout
         header={
-          <DrawerHeader
+          <DialogHeader
             title={displayName}
             subtitle={subtitle}
-            startContent={
-              <HStack
-                className={`tone-tile tone-${meta.tone}`}
-                hAlign="center"
-                vAlign="center"
-              >
-                <StateIcon size={20} className={meta.spin ? 'spin' : ''} />
-              </HStack>
-            }
             onOpenChange={(open) => {
               if (!open) close();
             }}
@@ -487,7 +602,7 @@ function VmDrawerContent({ state }) {
         }
         content={
           <LayoutContent>
-            <VStack gap={4} className="drawer-body">
+            <VStack gap={5} className="drawer-body">
               {actions}
               {busyNote}
               {body}
@@ -495,7 +610,7 @@ function VmDrawerContent({ state }) {
           </LayoutContent>
         }
       />
-    </Drawer>
+    </Dialog>
   );
 }
 

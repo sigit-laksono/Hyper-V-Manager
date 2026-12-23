@@ -1,12 +1,15 @@
-import { memo } from 'react';
+import { memo, useMemo, useState } from 'react';
+import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
-import { Divider } from '@astryxdesign/core/Divider';
+import { IconButton } from '@astryxdesign/core/IconButton';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import {
-  Activity,
   Camera,
+  FileJson,
+  FileSpreadsheet,
   Info,
   LogOut,
   Pause,
@@ -37,14 +40,74 @@ const ACTION_ICON = {
   'vm.delete': Trash2,
 };
 
+const ACTIVITY_FILTERS = [
+  { value: 'all', label: 'Semua' },
+  { value: 'vm', label: 'Aksi VM' },
+  { value: 'auth', label: 'Autentikasi' },
+  { value: 'error', label: 'Error' },
+];
+
+function matchActivityFilter(entry, filter) {
+  if (filter === 'all') return true;
+  const action = String(entry.action || '');
+  if (filter === 'auth') return action.startsWith('auth.');
+  if (filter === 'vm') return action.startsWith('vm.') || action.startsWith('checkpoint.');
+  if (filter === 'error') return entry.result === 'error';
+  return true;
+}
+
+function csvCell(value) {
+  const s = value == null ? '' : String(value);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function downloadFile(filename, content, type) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.rel = 'noopener';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportActivity(entries, format) {
+  if (!entries.length) return;
+  const stamp = new Date().toISOString().slice(0, 10);
+  if (format === 'json') {
+    downloadFile(
+      `aktivitas-${stamp}.json`,
+      JSON.stringify(entries, null, 2),
+      'application/json;charset=utf-8',
+    );
+    return;
+  }
+  const cols = ['ts', 'user', 'role', 'host', 'action', 'target', 'result', 'message', 'detail', 'ip'];
+  const lines = [cols.join(',')];
+  for (const entry of entries) {
+    lines.push(cols.map((col) => csvCell(entry[col])).join(','));
+  }
+  downloadFile(
+    `aktivitas-${stamp}.csv`,
+    `\ufeff${lines.join('\r\n')}`,
+    'text/csv;charset=utf-8',
+  );
+}
+
 function Bold({ children }) {
-  return <Text as="span" weight="semibold">{children}</Text>;
+  return (
+    <Text as="span" weight="medium">
+      {children}
+    </Text>
+  );
 }
 
 function activityView(entry) {
   const action = String(entry.action || '');
   const isError = entry.result === 'error';
-  const isAuth = action.startsWith('auth.');
   let Icon;
   let text;
 
@@ -94,27 +157,81 @@ function activityView(entry) {
     }
   }
 
-  const role =
-    entry.role && entry.role !== 'guest' && !isAuth ? ` · ${entry.role}` : '';
+  const role = entry.role && entry.role !== 'guest' && !action.startsWith('auth.') ? ` · ${entry.role}` : '';
 
-  return { Icon, text, role, isError, isAuth };
+  return { Icon, text, role, isError };
 }
 
-export const ActivityPanel = memo(function ActivityPanel({ list = [] }) {
-  const entries = Array.isArray(list) ? list : [];
+export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = [] }) {
+  const entries = useMemo(() => (Array.isArray(list) ? list : []), [list]);
+  const hostNames = useMemo(
+    () => new Map((Array.isArray(hosts) ? hosts : []).map((h) => [h.id, h.name])),
+    [hosts],
+  );
+  const [filter, setFilter] = useState('all');
+  const visible = useMemo(
+    () => (filter === 'all' ? entries : entries.filter((entry) => matchActivityFilter(entry, filter))),
+    [entries, filter],
+  );
 
   return (
     <Card className="activity-panel" padding={4}>
       <VStack gap={3}>
-        <HStack gap={2} vAlign="center">
-          <Activity size={17} />
-          <Text weight="semibold">Aktivitas</Text>
+        <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
+          <HStack gap={2} vAlign="center">
+            <Text as="h2" weight="medium" className="section-title">
+              Aktivitas
+            </Text>
+            {entries.length ? (
+              <Text as="span" type="supporting" className="mono">
+                {entries.length}
+              </Text>
+            ) : null}
+          </HStack>
+          <HStack gap={1} vAlign="center">
+            <IconButton
+              label="Unduh aktivitas yang tampil sebagai JSON"
+              tooltip="Unduh JSON"
+              icon={<FileJson size={16} />}
+              variant="ghost"
+              size="sm"
+              isDisabled={!visible.length}
+              onClick={() => exportActivity(visible, 'json')}
+            />
+            <IconButton
+              label="Unduh aktivitas yang tampil sebagai CSV"
+              tooltip="Unduh CSV"
+              icon={<FileSpreadsheet size={16} />}
+              variant="ghost"
+              size="sm"
+              isDisabled={!visible.length}
+              onClick={() => exportActivity(visible, 'csv')}
+            />
+          </HStack>
         </HStack>
-        <Divider />
+        <Selector
+          label="Filter aktivitas"
+          isLabelHidden
+          value={filter}
+          onChange={setFilter}
+          options={ACTIVITY_FILTERS}
+          size="sm"
+          width="100%"
+        />
         {!entries.length ? (
           <Text type="supporting" className="activity-empty">
             Belum ada aktivitas. Aksi pengguna akan muncul di sini secara real-time.
           </Text>
+        ) : !visible.length ? (
+          <VStack gap={2} className="activity-empty" hAlign="center">
+            <Text type="supporting">Tidak ada aktivitas untuk filter ini.</Text>
+            <Button
+              label="Tampilkan semua"
+              variant="ghost"
+              size="sm"
+              onClick={() => setFilter('all')}
+            />
+          </VStack>
         ) : (
           <List
             className="activity-list"
@@ -123,24 +240,31 @@ export const ActivityPanel = memo(function ActivityPanel({ list = [] }) {
             listStyle="none"
             aria-label="Aktivitas terbaru"
           >
-            {entries.map((entry) => {
-              const { Icon, text, role, isError, isAuth } = activityView(entry);
+            {visible.map((entry) => {
+              const { Icon, text, role, isError } = activityView(entry);
+              const hostLabel =
+                hosts.length > 1 && entry.host ? hostNames.get(entry.host) || entry.host : '';
               return (
                 <ListItem
                   key={entry.id}
                   startContent={
                     <HStack
-                      className={`activity-ico${isError ? ' is-error' : ''}${isAuth ? ' is-auth' : ''}`}
+                      className={`activity-ico${isError ? ' is-error' : ''}`}
                       hAlign="center"
                       vAlign="center"
                     >
-                      <Icon size={15} />
+                      <Icon size={16} />
                     </HStack>
                   }
                   label={
                     <Text as="span" className="activity-text">
                       {text}
                       {role}
+                      {hostLabel ? (
+                        <Text as="span" type="supporting">
+                          {` - ${hostLabel}`}
+                        </Text>
+                      ) : null}
                     </Text>
                   }
                   description={
@@ -166,8 +290,10 @@ export const ActivityPanel = memo(function ActivityPanel({ list = [] }) {
 });
 
 const selectActivity = (state) => state.activity;
+const selectHosts = (state) => state.hosts || [];
 
 export default function ActivityPanelConnected() {
   const list = useStoreSelector(selectActivity);
-  return <ActivityPanel list={list} />;
+  const hosts = useStoreSelector(selectHosts);
+  return <ActivityPanel list={list} hosts={hosts} />;
 }

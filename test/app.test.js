@@ -56,7 +56,6 @@ function callAction(actionError) {
       },
       audit: Object.assign(new EventEmitter(), { add() {} }),
       manager,
-      demo: false,
     });
     close = created.close;
     created.handler(req, res).catch((err) => {
@@ -107,7 +106,7 @@ function setupLiveServer({ heartbeatMs } = {}) {
   const manager = new EventEmitter();
   const demands = [];
   manager.setDemand = (count) => demands.push(count);
-  manager.getState = () => ({ host: {}, vms: [], locks: {}, updatedAt: null, demo: false, agentOk: true, agentError: null });
+  manager.getState = () => ({ host: {}, vms: [], locks: {}, updatedAt: null, agentOk: true, agentError: null });
   const audit = Object.assign(new EventEmitter(), {
     add() {},
     list() {
@@ -124,7 +123,6 @@ function setupLiveServer({ heartbeatMs } = {}) {
     },
     audit,
     manager,
-    demo: false,
     heartbeatMs,
   });
   const server = http.createServer(created.handler);
@@ -286,7 +284,6 @@ async function connectMockSse() {
     },
     audit,
     manager,
-    demo: false,
   });
   const { req, res } = createMockSseRequest();
   await created.handler(req, res);

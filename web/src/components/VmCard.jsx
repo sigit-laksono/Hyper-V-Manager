@@ -1,36 +1,44 @@
 import { memo } from 'react';
 import { Card } from '@astryxdesign/core/Card';
-import { Badge } from '@astryxdesign/core/Badge';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
-import {
-  Camera,
-  ChevronRight,
-  Clock,
-  Network,
-} from 'lucide-react';
+import { Camera, ChevronRight, Clock, Network } from 'lucide-react';
 import { ACTION_UI, CARD_ACTIONS, stateMeta } from '../constants.js';
 import { clampPct, fmtBytes, fmtUptime } from '../format.js';
+import { vmMemoryInfo } from '../memory.js';
 import { store } from '../store.js';
 
 function BusyNote({ lock, username }) {
   let content;
   if (lock) {
     if (lock.username === username) {
-      content = <Text as="span" type="supporting">Memproses {lock.actionLabel}…</Text>;
+      content = (
+        <Text as="span" type="supporting">
+          Memproses {lock.actionLabel}…
+        </Text>
+      );
     } else {
       content = (
         <Text as="span" type="supporting">
-          {lock.actionLabel} oleh <Text as="span" weight="semibold">{lock.username}</Text> sedang
-          berjalan…
+          {lock.actionLabel} oleh{' '}
+          <Text as="span" weight="medium">
+            {lock.username}
+          </Text>{' '}
+          sedang berjalan…
         </Text>
       );
     }
   } else {
-    content = <Text as="span" type="supporting">Mengirim permintaan…</Text>;
+    content = (
+      <Text as="span" type="supporting">
+        Mengirim permintaan…
+      </Text>
+    );
   }
   return (
     <HStack className="vm-busy" gap={2} vAlign="center">
@@ -46,40 +54,49 @@ function MetaRow({ vm }) {
   const ips = adapters.flatMap((a) => (Array.isArray(a.ipAddresses) ? a.ipAddresses : []));
   const hasMeta = switchNames.length || ips.length || Number(vm.uptimeMs) > 0;
 
-  if (!hasMeta) {
-    return (
-      <HStack className="vm-meta" gap={2} wrap="wrap">
-        <Text as="span" type="supporting">Generasi {vm.generation}</Text>
-      </HStack>
-    );
-  }
+  if (!hasMeta) return null;
 
   return (
-    <HStack className="vm-meta" gap={2} wrap="wrap" vAlign="center">
+    <HStack className="vm-meta" gap={3} wrap="wrap" vAlign="center">
       {switchNames.length ? (
-        <HStack gap={1} vAlign="center" className="meta-inline">
-          <Network size={13} />
-          <Text as="span" type="supporting">{switchNames.join(', ')}</Text>
+        <HStack gap={1.5} vAlign="center" className="meta-inline">
+          <Network size={16} />
+          <Text as="span" type="supporting">
+            {switchNames.join(', ')}
+          </Text>
         </HStack>
       ) : null}
-      {ips.length
-        ? ips.slice(0, 3).map((ip) => <Badge key={ip} variant="info" label={ip} />)
-        : vm.state === 'Running'
-          ? <Text as="span" type="supporting">Tidak ada IP</Text>
-          : null}
+      {ips.length ? (
+        <Text as="span" type="supporting" className="mono vm-ip">
+          {ips.slice(0, 3).join(' · ')}
+        </Text>
+      ) : vm.state === 'Running' ? (
+        <Text as="span" type="supporting">
+          Tidak ada IP
+        </Text>
+      ) : null}
       {Number(vm.uptimeMs) > 0 ? (
-        <HStack gap={1} vAlign="center" className="meta-inline">
-          <Clock size={13} />
-          <Text as="span" type="supporting">{fmtUptime(vm.uptimeMs)}</Text>
+        <HStack gap={1.5} vAlign="center" className="meta-inline">
+          <Clock size={16} />
+          <Text as="span" type="supporting">
+            {fmtUptime(vm.uptimeMs)}
+          </Text>
         </HStack>
       ) : null}
     </HStack>
   );
 }
 
-export const VmCard = memo(function VmCard({ vm, lock, busy, isAdmin, username }) {
+export const VmCard = memo(function VmCard({
+  vm,
+  lock,
+  busy,
+  isAdmin,
+  username,
+  selectMode = false,
+  selected = false,
+}) {
   const meta = stateMeta(vm.state);
-  const StateIcon = meta.icon;
   const actions = CARD_ACTIONS[vm.state] || [];
 
   const cpuPct = vm.state === 'Running' ? clampPct(vm.cpuUsage) : 0;
@@ -88,56 +105,75 @@ export const VmCard = memo(function VmCard({ vm, lock, busy, isAdmin, username }
       ? `${cpuPct}%`
       : vm.state === 'Paused' || vm.state === 'PausedCritical'
         ? 'Dijeda'
-        : '-';
-  const memBase = Number(vm.dynamicMemoryEnabled ? vm.memoryMaximum : vm.memoryStartup) || 0;
-  const memAssigned = Number(vm.memoryAssigned) || 0;
-  const memPct = memBase > 0 ? clampPct((memAssigned / memBase) * 100) : 0;
-  const memText =
-    memAssigned > 0
-      ? `${fmtBytes(memAssigned)}${memBase > 0 ? ` / ${fmtBytes(memBase)}` : ''}`
-      : '-';
+        : '—';
+  const mem = vmMemoryInfo(vm);
+  const memText = mem.assigned > 0 ? fmtBytes(mem.assigned) : '—';
 
   function openDrawer() {
     store.openDrawer(vm.name);
   }
 
   return (
-    <Card className={`vm-card${busy ? ' is-busy' : ''}`} padding={4}>
-      <VStack gap={3}>
-        <HStack hAlign="between" vAlign="start" gap={2}>
+    <Card
+      className={`vm-card${busy ? ' is-busy' : ''}${selected ? ' is-selected' : ''}`}
+      padding={5}
+    >
+      <VStack gap={4} className="vm-card-body">
+        <HStack className="vm-head" hAlign="between" vAlign="start" gap={3}>
           <HStack gap={3} vAlign="center" className="vm-ident">
-            <HStack
-              className={`tone-tile tone-${meta.tone}`}
-              hAlign="center"
-              vAlign="center"
-            >
-              <StateIcon size={20} className={meta.spin ? 'spin' : ''} />
-            </HStack>
-            <VStack gap={0} className="vm-title-wrap">
-              <Text as="h2" weight="semibold" className="vm-name">{vm.name}</Text>
+            {selectMode ? (
+              <CheckboxInput
+                label={`Pilih VM ${vm.name}`}
+                isLabelHidden
+                size="sm"
+                value={selected}
+                onChange={(checked) => store.setVmSelected(vm.name, checked)}
+                isDisabled={busy}
+                disabledMessage={busy ? 'VM sedang diproses dan tidak dapat dipilih.' : undefined}
+              />
+            ) : null}
+            <VStack gap={1} className="vm-title-wrap">
+              <Text as="h2" weight="medium" className="vm-name">
+                {vm.name}
+              </Text>
               <Text type="supporting" className="vm-sub">
                 Gen {vm.generation} · {vm.processorCount} vCPU · {fmtBytes(vm.memoryStartup)}
               </Text>
             </VStack>
           </HStack>
-          <Badge variant={meta.badge} label={meta.label} />
+          <HStack gap={2} vAlign="center" className="vm-state">
+            <StatusDot variant={meta.dot} label={meta.label} />
+            <Text as="span" type="supporting" weight="medium" className="vm-state-label">
+              {meta.label}
+            </Text>
+          </HStack>
         </HStack>
 
-        <VStack gap={2} className="vm-metrics">
-          <VStack gap={1}>
-            <HStack hAlign="between" gap={2}>
-              <Text as="span" type="supporting">CPU</Text>
-              <Text as="span" weight="semibold">{cpuText}</Text>
+        <VStack gap={3} className="vm-metrics">
+          <VStack gap={1.5}>
+            <HStack hAlign="between" gap={2} vAlign="center">
+              <Text as="span" type="supporting">
+                CPU
+              </Text>
+              <Text as="span" weight="medium" className="mono">
+                {cpuText}
+              </Text>
             </HStack>
-            <ProgressBar label="Pemakaian CPU" isLabelHidden hasValueLabel={false} value={cpuPct} />
+            <ProgressBar
+              label="Pemakaian CPU"
+              isLabelHidden
+              hasValueLabel={false}
+              value={cpuPct}
+            />
           </VStack>
-          <VStack gap={1}>
-            <HStack hAlign="between" gap={2}>
-              <Text as="span" type="supporting">Memori</Text>
-              <Text as="span" weight="semibold">{memText}</Text>
-            </HStack>
-            <ProgressBar label="Pemakaian memori" isLabelHidden hasValueLabel={false} value={memPct} />
-          </VStack>
+          <HStack hAlign="between" gap={2} vAlign="center">
+            <Text as="span" type="supporting">
+              Memori terpasang
+            </Text>
+            <Text as="span" weight="medium" className="mono">
+              {memText}
+            </Text>
+          </HStack>
         </VStack>
 
         <MetaRow vm={vm} />
@@ -157,7 +193,7 @@ export const VmCard = memo(function VmCard({ vm, lock, busy, isAdmin, username }
                       key={act}
                       label={`${a.label} ${vm.name}`}
                       tooltip={a.label}
-                      icon={<ActIcon size={16} className={a.tone ? `icon-${a.tone}` : undefined} />}
+                      icon={<ActIcon size={16} />}
                       variant="ghost"
                       size="sm"
                       isDisabled={busy}
@@ -167,7 +203,7 @@ export const VmCard = memo(function VmCard({ vm, lock, busy, isAdmin, username }
                 })}
                 <IconButton
                   label={`Buat checkpoint ${vm.name}`}
-                  tooltip="Buat Checkpoint"
+                  tooltip="Buat checkpoint"
                   icon={<Camera size={16} />}
                   variant="ghost"
                   size="sm"
@@ -176,13 +212,15 @@ export const VmCard = memo(function VmCard({ vm, lock, busy, isAdmin, username }
                 />
               </>
             ) : (
-              <Text as="span" type="supporting">Hanya lihat</Text>
+              <Text as="span" type="supporting">
+                Hanya lihat
+              </Text>
             )}
           </HStack>
           <IconButton
             label={`Detail ${vm.name}`}
             tooltip="Detail VM"
-            icon={<ChevronRight size={18} />}
+            icon={<ChevronRight size={16} />}
             variant="ghost"
             size="sm"
             onClick={openDrawer}

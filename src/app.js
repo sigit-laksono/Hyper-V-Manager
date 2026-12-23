@@ -3,7 +3,14 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { PUBLIC_DIR, VERSION } from './config.js';
-import { verifyPassword, hashPassword, credentialVersion } from './auth.js';
+import {
+  ROLES,
+  verifyPassword,
+  validatePassword,
+  generatePassword,
+  hashPassword,
+  credentialVersion,
+} from './auth.js';
 import { cleanError, httpStatusForError } from './manager.js';
 
 const COOKIE_NAME = 'hv_session';
@@ -281,13 +288,27 @@ function decodeParam(value) {
   }
 }
 
+function publicUser(user) {
+  return { username: user.username, role: user.role, createdAt: user.createdAt };
+}
+
+function generateValidPassword(username) {
+  for (let i = 0; i < 10; i++) {
+    const password = generatePassword(14);
+    try {
+      validatePassword(password, username);
+      return password;
+    } catch {}
+  }
+  return generatePassword(16);
+}
+
 export function createRequestHandler({
   config,
   users,
   sessions,
   audit,
   manager,
-  demo,
   publicDir = PUBLIC_DIR,
   heartbeatMs = SSE_HEARTBEAT_MS,
   sseMaxBufferBytes = SSE_BACKPRESSURE_MAX_BYTES,
@@ -298,6 +319,39 @@ export function createRequestHandler({
   const loginFails = new Map();
   const loginUserFails = new Map();
   const compressedCache = new Map();
+  const isMultiHost = typeof manager?.managerFor === 'function';
+  const defaultHostId = isMultiHost
+    ? manager.getDefaultHostId?.() || manager.defaultHostId || 'local'
+    : 'local';
+
+  const listHosts = () => {
+    if (isMultiHost) return manager.getHosts();
+    const state = manager.getState?.() || {};
+    return [
+      {
+        id: defaultHostId,
+        name: 'Hyper-V Lokal',
+        type: 'local',
+        isDefault: true,
+        computerName: state.host?.computerName || '',
+        agentOk: Boolean(state.agentOk),
+        agentError: state.agentError ?? null,
+        vmCount: Array.isArray(state.vms) ? state.vms.length : 0,
+        updatedAt: state.updatedAt ?? null,
+        version: VERSION,
+      },
+    ];
+  };
+
+  const managerForHost = (hostId) => {
+    if (isMultiHost) {
+      return manager.managerFor(hostId == null || hostId === '' ? defaultHostId : hostId);
+    }
+    if (hostId != null && hostId !== '' && hostId !== defaultHostId) {
+      throw new HttpError(404, `Host '${hostId}' tidak ditemukan.`, { code: 'NOT_FOUND' });
+    }
+    return manager;
+  };
 
   // ---- real-time fan-out -------------------------------------------------
   const syncDemand = () => {
@@ -338,12 +392,23 @@ export function createRequestHandler({
     }
   };
 
-  function broadcast(event, data) {
+  function broadcast(event, data, options = {}) {
     if (sseClients.size === 0) return;
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     let removed = 0;
     for (const client of [...sseClients]) {
       if (!sseClients.has(client)) continue;
+      if (client.hostFilter && options.scoped !== false) {
+        const eventHostId = data?.hostId ?? null;
+        if ((event === 'state' || event === 'vm-event') && eventHostId !== client.hostFilter) continue;
+        if (
+          event === 'activity' &&
+          data?.host != null &&
+          String(data.host) !== client.hostFilter
+        ) {
+          continue;
+        }
+      }
       if (!writeSse(client, payload)) removed += 1;
     }
     if (removed > 0) broadcastPresence();
@@ -384,7 +449,13 @@ export function createRequestHandler({
   }
 
   manager.on('state', (state) => broadcast('state', state));
-  manager.on('vmChanged', (vmName) => broadcast('vm-event', { vmName }));
+  manager.on('vmChanged', (payload) => {
+    if (payload && typeof payload === 'object' && payload.hostId) {
+      broadcast('vm-event', payload);
+    } else {
+      broadcast('vm-event', { vmName: payload });
+    }
+  });
   audit.on('entry', (entry) => broadcast('activity', entry));
 
   // ---- helpers -----------------------------------------------------------
@@ -485,6 +556,39 @@ export function createRequestHandler({
       broadcastPresence();
     }
   }
+
+  function closeSseForUser(username, { exceptToken = null, reason = 'kredensial' } = {}) {
+    const key = String(username || '').toLowerCase();
+    let closed = false;
+    for (const client of [...sseClients]) {
+      if (exceptToken && client.token === exceptToken) continue;
+      if (String(client.username || '').toLowerCase() !== key) continue;
+      try {
+        client.res.write(`event: expired\ndata: ${JSON.stringify({ reason })}\n\n`);
+        client.res.end();
+      } catch {}
+      sseClients.delete(client);
+      closed = true;
+    }
+    if (closed) {
+      syncDemand();
+      broadcastPresence();
+    }
+    return closed;
+  }
+
+  const auditUserAction = (req, session, { action, target, detail = null, result = 'ok', message = '' }) => {
+    audit.add({
+      user: session?.username || '-',
+      role: session?.role || '-',
+      action,
+      target: target || '-',
+      detail,
+      result,
+      message,
+      ip: getClientIp(req),
+    });
+  };
 
   // ---- static files ------------------------------------------------------
   function getCompressedBuffer(filePath, stat, encoding) {
@@ -603,8 +707,10 @@ export function createRequestHandler({
   }
 
   // ---- SSE endpoint ------------------------------------------------------
-  function handleEvents(req, res) {
+  function handleEvents(req, res, { hostId = null } = {}) {
     const session = requireAuth(req);
+    const scopedHostId = hostId != null && hostId !== '' ? String(hostId) : null;
+    if (scopedHostId) managerForHost(scopedHostId);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -617,7 +723,14 @@ export function createRequestHandler({
       res.write(`retry: ${SSE_RETRY_MS}\n\n`);
     } catch {}
 
-    const client = { id: ++clientSeq, res, token: session.token, username: session.username, role: session.role };
+    const client = {
+      id: ++clientSeq,
+      res,
+      token: session.token,
+      username: session.username,
+      role: session.role,
+      hostFilter: scopedHostId,
+    };
     sseClients.add(client);
     syncDemand();
 
@@ -634,7 +747,14 @@ export function createRequestHandler({
         dropSseClient(client);
       }
     };
-    send('state', manager.getState());
+    if (scopedHostId) {
+      send('state', managerForHost(scopedHostId).getState());
+    } else if (isMultiHost) {
+      for (const state of manager.getAllStates ? manager.getAllStates() : []) send('state', state);
+      if (!manager.getAllStates) send('state', manager.getState());
+    } else {
+      send('state', manager.getState());
+    }
     send('presence', buildPresence());
     broadcastPresence();
 
@@ -659,6 +779,22 @@ export function createRequestHandler({
     // ----- API -----
     if (pathname.startsWith('/api/')) {
       if (method !== 'GET' && method !== 'HEAD') checkCsrf(req);
+
+      if (pathname === '/api/hosts' && method === 'GET') {
+        requireAuth(req);
+        sendJson(res, 200, { hosts: listHosts(), defaultHostId });
+        return;
+      }
+
+      let hostId = null;
+      if (pathname.startsWith('/api/hosts/')) {
+        const rest = pathname.slice('/api/hosts/'.length);
+        const slash = rest.indexOf('/');
+        if (slash <= 0) throw new HttpError(404, 'Endpoint API tidak ditemukan.');
+        hostId = decodeParam(rest.slice(0, slash));
+        pathname = `/api${rest.slice(slash)}`;
+      }
+      const mgr = managerForHost(hostId);
 
       if (pathname === '/api/login' && method === 'POST') {
         const ip = getClientIp(req);
@@ -708,7 +844,7 @@ export function createRequestHandler({
           message: 'Berhasil masuk.',
           ip,
         });
-        sendJson(res, 200, { user: { username: user.username, role: user.role }, demo: Boolean(demo), version: VERSION });
+        sendJson(res, 200, { user: { username: user.username, role: user.role }, version: VERSION });
         return;
       }
 
@@ -737,7 +873,6 @@ export function createRequestHandler({
         const session = requireAuth(req);
         sendJson(res, 200, {
           user: { username: session.username, role: session.role },
-          demo: Boolean(demo),
           version: VERSION,
           config: {
             pollIntervalMs: config.pollIntervalMs,
@@ -747,34 +882,312 @@ export function createRequestHandler({
         return;
       }
 
+      if (pathname === '/api/me/password' && method === 'POST') {
+        const session = requireAuth(req);
+        const now = Date.now();
+        const failKey = `pwchange:${session.username.toLowerCase()}`;
+        const fails = recentFailures(loginUserFails, failKey, now, LOGIN_USER_WINDOW_MS);
+        if (fails.length >= LOGIN_MAX_USER_FAILS) {
+          const waitMin = Math.max(1, Math.ceil((fails[0] + LOGIN_USER_WINDOW_MS - now) / 60000));
+          throw new HttpError(429, `Terlalu banyak percobaan ganti password yang gagal. Coba lagi dalam ${waitMin} menit.`);
+        }
+        const body = await readJsonBody(req);
+        const currentPassword = String(body.currentPassword ?? '');
+        const newPassword = String(body.newPassword ?? '');
+        if (!currentPassword || !newPassword) {
+          throw new HttpError(400, 'Password saat ini dan password baru wajib diisi.', {
+            code: 'INVALID_INPUT',
+          });
+        }
+        const user = users.find(session.username);
+        if (!user) throw new HttpError(401, 'Silakan masuk terlebih dahulu.');
+        if (!verifyPassword(currentPassword, user.passwordHash)) {
+          recordFailure(
+            loginUserFails,
+            failKey,
+            now,
+            LOGIN_USER_WINDOW_MS,
+            LOGIN_USER_FAILS_MAX_ENTRIES,
+          );
+          auditUserAction(req, session, {
+            action: 'auth.password_change',
+            target: session.username,
+            result: 'error',
+            message: 'Password saat ini salah.',
+          });
+          throw new HttpError(400, 'Password saat ini salah.', { code: 'INVALID_INPUT' });
+        }
+        try {
+          validatePassword(newPassword, user.username);
+        } catch (err) {
+          auditUserAction(req, session, {
+            action: 'auth.password_change',
+            target: session.username,
+            result: 'error',
+            message: err.message,
+          });
+          throw new HttpError(400, err.message, { code: 'INVALID_INPUT' });
+        }
+        users.setPassword(user.username, newPassword);
+        const updated = users.find(user.username);
+        sessions.updateAuth(session.token, updated);
+        sessions.destroyForUser(user.username, session.token);
+        closeSseForUser(user.username, { exceptToken: session.token, reason: 'kredensial' });
+        loginUserFails.delete(failKey);
+        auditUserAction(req, session, {
+          action: 'auth.password_change',
+          target: user.username,
+          message: 'Password berhasil diubah; sesi lain diputus.',
+        });
+        sendJson(res, 200, {
+          ok: true,
+          message: 'Password berhasil diubah. Sesi lain telah diputus.',
+        });
+        return;
+      }
+
+      if (pathname === '/api/users' && method === 'GET') {
+        requireAdmin(req);
+        sendJson(res, 200, { users: users.list() });
+        return;
+      }
+
+      if (pathname === '/api/users' && method === 'POST') {
+        const session = requireAdmin(req);
+        const body = await readJsonBody(req);
+        const username = String(body.username ?? '').trim();
+        try {
+          const role = String(body.role ?? '').trim();
+          const rawPassword = body.password;
+          if (rawPassword !== undefined && rawPassword !== null && typeof rawPassword !== 'string') {
+            throw new HttpError(400, 'Password tidak valid.', { code: 'INVALID_INPUT' });
+          }
+          const generated = !rawPassword;
+          const password = generated ? generateValidPassword(username) : rawPassword;
+          const user = users.add(username, role, password);
+          auditUserAction(req, session, {
+            action: 'user.add',
+            target: user.username,
+            detail: user.role,
+            message: `Pengguna '${user.username}' (${user.role}) ditambahkan.`,
+          });
+          sendJson(res, 201, generated ? { user, generatedPassword: password } : { user });
+        } catch (err) {
+          auditUserAction(req, session, {
+            action: 'user.add',
+            target: username,
+            result: 'error',
+            message: err.message,
+          });
+          throw err;
+        }
+        return;
+      }
+
+      const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
+      if (userMatch && method === 'PATCH') {
+        const session = requireAdmin(req);
+        const username = decodeParam(userMatch[1]);
+        const body = await readJsonBody(req);
+        const hasRole = Object.prototype.hasOwnProperty.call(body, 'role') && body.role !== undefined;
+        const hasPasswordField =
+          Object.prototype.hasOwnProperty.call(body, 'password') && body.password !== undefined;
+        const wantsReset = hasPasswordField || body.resetPassword === true;
+        const auditAction = hasRole ? 'user.role' : 'user.password_reset';
+        try {
+          if (!hasRole && !wantsReset) {
+            throw new HttpError(400, 'Tidak ada perubahan yang diminta.', { code: 'INVALID_INPUT' });
+          }
+          const target = users.find(username);
+          if (!target) {
+            throw new HttpError(404, `Pengguna '${username}' tidak ditemukan.`, {
+              code: 'NOT_FOUND',
+            });
+          }
+          let role = null;
+          if (hasRole) {
+            role = String(body.role ?? '').trim();
+            if (!ROLES.includes(role)) {
+              throw new HttpError(400, `Peran harus salah satu dari: ${ROLES.join(', ')}.`, {
+                code: 'INVALID_INPUT',
+              });
+            }
+          }
+          let explicitPassword = null;
+          let generateReset = false;
+          if (wantsReset) {
+            const raw = body.password;
+            if (typeof raw === 'string' && raw.length > 0) {
+              try {
+                validatePassword(raw, target.username);
+              } catch (err) {
+                throw new HttpError(400, err.message, { code: 'INVALID_INPUT' });
+              }
+              explicitPassword = raw;
+            } else if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+              throw new HttpError(400, 'Password tidak valid.', { code: 'INVALID_INPUT' });
+            } else {
+              generateReset = true;
+            }
+          }
+          let generatedPassword = null;
+          if (hasRole) {
+            const oldRole = target.role;
+            users.setRole(target.username, role);
+            auditUserAction(req, session, {
+              action: 'user.role',
+              target: target.username,
+              detail: `${oldRole} -> ${role}`,
+              message: `Peran '${target.username}' diubah dari ${oldRole} menjadi ${role}.`,
+            });
+          }
+          if (wantsReset) {
+            const newPassword = generateReset
+              ? generateValidPassword(target.username)
+              : explicitPassword;
+            users.setPassword(target.username, newPassword);
+            sessions.destroyForUser(target.username);
+            closeSseForUser(target.username, { reason: 'kredensial' });
+            if (generateReset) generatedPassword = newPassword;
+            auditUserAction(req, session, {
+              action: 'user.password_reset',
+              target: target.username,
+              detail: generateReset ? 'password acak' : null,
+              message: `Password '${target.username}' direset; semua sesi diputus.`,
+            });
+          }
+          if (hasRole) broadcastPresence();
+          const fresh = users.find(target.username);
+          const payload = { user: publicUser(fresh) };
+          if (generatedPassword) payload.generatedPassword = generatedPassword;
+          sendJson(res, 200, payload);
+        } catch (err) {
+          auditUserAction(req, session, {
+            action: auditAction,
+            target: username,
+            result: 'error',
+            message: err.message,
+          });
+          throw err;
+        }
+        return;
+      }
+
+      if (userMatch && method === 'DELETE') {
+        const session = requireAdmin(req);
+        const username = decodeParam(userMatch[1]);
+        try {
+          const target = users.find(username);
+          if (!target) {
+            throw new HttpError(404, `Pengguna '${username}' tidak ditemukan.`, {
+              code: 'NOT_FOUND',
+            });
+          }
+          users.remove(target.username);
+          sessions.destroyForUser(target.username);
+          closeSseForUser(target.username, { reason: 'dihapus' });
+          if (session.username.toLowerCase() === target.username.toLowerCase()) {
+            clearSessionCookie(res);
+          }
+          broadcastPresence();
+          auditUserAction(req, session, {
+            action: 'user.remove',
+            target: target.username,
+            message: `Pengguna '${target.username}' dihapus.`,
+          });
+          sendJson(res, 200, { ok: true, message: `Pengguna '${target.username}' dihapus.` });
+        } catch (err) {
+          auditUserAction(req, session, {
+            action: 'user.remove',
+            target: username,
+            result: 'error',
+            message: err.message,
+          });
+          throw err;
+        }
+        return;
+      }
+
       if (pathname === '/api/state' && method === 'GET') {
         requireAuth(req);
-        sendJson(res, 200, { ...manager.getState(), presence: buildPresence() });
+        sendJson(res, 200, { ...mgr.getState(), presence: buildPresence() });
+        return;
+      }
+
+      if (pathname === '/api/metrics' && method === 'GET') {
+        requireAuth(req);
+        const metrics = mgr.getMetrics(url.searchParams.get('range'));
+        sendJson(res, 200, metrics);
+        return;
+      }
+
+      const metricsMatch = pathname.match(/^\/api\/vms\/([^/]+)\/metrics$/);
+      if (metricsMatch && method === 'GET') {
+        requireAuth(req);
+        const vmName = decodeParam(metricsMatch[1]);
+        const metrics = mgr.getMetrics(url.searchParams.get('range'), { vmName });
+        sendJson(res, 200, metrics);
         return;
       }
 
       if (pathname === '/api/activity' && method === 'GET') {
         requireAuth(req);
-        sendJson(res, 200, { entries: audit.list(url.searchParams.get('limit') || 100) });
+        const filterHost = hostId || url.searchParams.get('host') || null;
+        sendJson(res, 200, {
+          entries: audit.list(url.searchParams.get('limit') || 100, { host: filterHost }),
+        });
         return;
       }
 
       if (pathname === '/api/events' && method === 'GET') {
-        handleEvents(req, res);
+        handleEvents(req, res, { hostId });
         return;
       }
 
       if (pathname === '/api/switches' && method === 'GET') {
         requireAuth(req);
-        const switches = await manager.getSwitches();
+        const switches = await mgr.getSwitches();
         sendJson(res, 200, { switches });
+        return;
+      }
+
+      if (pathname === '/api/netadapters' && method === 'GET') {
+        requireAuth(req);
+        const adapters = await mgr.getNetAdapters();
+        sendJson(res, 200, { adapters });
+        return;
+      }
+
+      if (pathname === '/api/switches' && method === 'POST') {
+        const session = requireAdmin(req);
+        const body = await readJsonBody(req);
+        const result = await mgr.createSwitch(body, session, getClientIp(req));
+        sendJson(res, 201, result);
+        return;
+      }
+
+      const switchMatch = pathname.match(/^\/api\/switches\/([^/]+)$/);
+      if (switchMatch && method === 'PATCH') {
+        const session = requireAdmin(req);
+        const switchName = decodeParam(switchMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await mgr.updateSwitch(switchName, body, session, getClientIp(req));
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (switchMatch && method === 'DELETE') {
+        const session = requireAdmin(req);
+        const switchName = decodeParam(switchMatch[1]);
+        const result = await mgr.deleteSwitch(switchName, session, getClientIp(req));
+        sendJson(res, 200, result);
         return;
       }
 
       if (pathname === '/api/vms' && method === 'POST') {
         const session = requireAdmin(req);
         const body = await readJsonBody(req);
-        const result = await manager.createVm(body, session, getClientIp(req));
+        const result = await mgr.createVm(body, session, getClientIp(req));
         sendJson(res, 201, result);
         return;
       }
@@ -783,8 +1196,28 @@ export function createRequestHandler({
       if (m && method === 'GET') {
         requireAuth(req);
         const vmName = decodeParam(m[1]);
-        const details = await manager.getDetails(vmName);
+        const details = await mgr.getDetails(vmName);
         sendJson(res, 200, { details });
+        return;
+      }
+
+      m = pathname.match(/^\/api\/vms\/([^/]+)\/config$/);
+      if (m && method === 'PATCH') {
+        const session = requireAdmin(req);
+        const vmName = decodeParam(m[1]);
+        const body = await readJsonBody(req);
+        const result = await mgr.updateVmConfig(vmName, body, session, getClientIp(req));
+        sendJson(res, 200, result);
+        return;
+      }
+
+      m = pathname.match(/^\/api\/vms\/([^/]+)\/disks\/resize$/);
+      if (m && method === 'POST') {
+        const session = requireAdmin(req);
+        const vmName = decodeParam(m[1]);
+        const body = await readJsonBody(req);
+        const result = await mgr.resizeDisk(vmName, body, session, getClientIp(req));
+        sendJson(res, 200, result);
         return;
       }
 
@@ -794,7 +1227,7 @@ export function createRequestHandler({
         const vmName = decodeParam(m[1]);
         const body = await readJsonBody(req);
         const action = String(body.action ?? '').trim();
-        const result = await manager.performAction(vmName, action, session, getClientIp(req));
+        const result = await mgr.performAction(vmName, action, session, getClientIp(req));
         sendJson(res, 200, result);
         return;
       }
@@ -804,7 +1237,7 @@ export function createRequestHandler({
         const session = requireAdmin(req);
         const vmName = decodeParam(m[1]);
         const body = await readJsonBody(req);
-        const result = await manager.createCheckpoint(vmName, body.name, session, getClientIp(req));
+        const result = await mgr.createCheckpoint(vmName, body.name, session, getClientIp(req));
         sendJson(res, 201, result);
         return;
       }
@@ -814,7 +1247,7 @@ export function createRequestHandler({
         const session = requireAdmin(req);
         const vmName = decodeParam(m[1]);
         const checkpointId = decodeParam(m[2]);
-        const result = await manager.applyCheckpoint(vmName, checkpointId, session, getClientIp(req));
+        const result = await mgr.applyCheckpoint(vmName, checkpointId, session, getClientIp(req));
         sendJson(res, 200, result);
         return;
       }
@@ -824,7 +1257,7 @@ export function createRequestHandler({
         const session = requireAdmin(req);
         const vmName = decodeParam(m[1]);
         const checkpointId = decodeParam(m[2]);
-        const result = await manager.deleteCheckpoint(vmName, checkpointId, session, getClientIp(req));
+        const result = await mgr.deleteCheckpoint(vmName, checkpointId, session, getClientIp(req));
         sendJson(res, 200, result);
         return;
       }
@@ -834,7 +1267,7 @@ export function createRequestHandler({
         const session = requireAdmin(req);
         const vmName = decodeParam(m[1]);
         const body = await readJsonBody(req);
-        const result = await manager.deleteVm(vmName, Boolean(body.deleteVhds), session, getClientIp(req));
+        const result = await mgr.deleteVm(vmName, Boolean(body.deleteVhds), session, getClientIp(req));
         sendJson(res, 200, result);
         return;
       }

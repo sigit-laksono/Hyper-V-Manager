@@ -106,7 +106,6 @@ function createTestApp(store) {
     sessions,
     audit,
     manager,
-    demo: false,
   });
   return { ...app, sessions, manager };
 }

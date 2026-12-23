@@ -35,3 +35,11 @@ RULES:
   upgrade --from <old version> --apply   run after a dependency bump
 To remove this block, run `astryx init --remove-agents`, which removes it from the agent files at the project root and in the folder you run it in; from any other file it leaves, delete everything from ASTRYX:START to ASTRYX:END.
 <!-- ASTRYX:END -->
+
+## Mode pengujian (host Hyper-V nyata)
+
+- Untuk verifikasi manual di host ini, jalankan aplikasi: `node server.js` (port 8787) lalu `npm run dev` (Vite 5173, proxy `/api` ke 8787) bila sedang mengubah frontend.
+- `npm test` tidak membutuhkan Hyper-V (test HTTP memakai layanan Hyper-V pengganti di dalam test) dan bukan pengganti verifikasi manual di host nyata.
+- Izin Hyper-V bisa didapat tanpa elevasi per-perintah dengan menambahkan akun ke grup `Hyper-V Administrators` lalu login ulang Windows; setelah itu `node server.js` cukup dijalankan dari PowerShell biasa.
+- Akun tes untuk verifikasi bisa dibuat lewat `node cli.js user add <nama> --role admin` dengan env `HV_PASSWORD` (hapus setelah selesai); login lewat `POST /api/login`, dan request `POST`/`DELETE` wajib menyertakan header `X-Requested-With: hyperv-web`.
+- Polling state hanya berjalan selama ada klien SSE di `/api/events` (UI membukanya otomatis setelah login). Untuk uji API-only, buka SSE (atau halaman UI) dulu; kalau tidak, `GET /api/state` akan berisi `host: null`, `vms: []`, `updatedAt: null`.

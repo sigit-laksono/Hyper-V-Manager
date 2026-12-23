@@ -1,0 +1,366 @@
+import { AgentError } from '../src/hyperv.js';
+
+const MB = 1024 * 1024;
+const GB = 1024 * 1024 * 1024;
+
+function clone(value) {
+  return value == null ? value : JSON.parse(JSON.stringify(value));
+}
+
+function error(code, message) {
+  return new AgentError(code, message);
+}
+
+function seedVms(hostId) {
+  const now = new Date('2026-01-01T00:00:00.000Z').toISOString();
+  return [
+    {
+      name: 'Web-01',
+      generation: 2,
+      state: 'Running',
+      stateBeforePause: 'Running',
+      cpuCount: 2,
+      memoryStartupMB: 2048,
+      dynamic: false,
+      minMB: 512,
+      maxMB: 2048,
+      switchName: 'Default Switch',
+      mac: `00155D${String(hostId).replace(/[^0-9a-f]/gi, '').padEnd(6, '0').slice(0, 6)}01`.toUpperCase(),
+      ips: ['192.168.10.21'],
+      notes: 'Web server (uji)',
+      diskGB: 40,
+      isoPath: null,
+      adapterName: 'Ethernet',
+      automaticCheckpointsEnabled: true,
+      checkpointType: 'Production',
+      automaticStartAction: 'StartIfRunning',
+      automaticStopAction: 'Save',
+      secureBoot: true,
+      secureBootTemplate: 'MicrosoftWindows',
+      bootOrder: ['HardDrive', 'DvdDrive'],
+      uptimeMs: 3600000,
+      checkpoints: [
+        {
+          id: `${hostId}-cp-baseline`,
+          name: 'Baseline',
+          snapshotType: 'Standard',
+          creationTime: now,
+          parentId: null,
+        },
+      ],
+      createdAt: now,
+    },
+    {
+      name: 'Db-01',
+      generation: 2,
+      state: 'Off',
+      stateBeforePause: 'Off',
+      cpuCount: 4,
+      memoryStartupMB: 4096,
+      dynamic: true,
+      minMB: 1024,
+      maxMB: 8192,
+      switchName: 'Default Switch',
+      mac: `00155D${String(hostId).replace(/[^0-9a-f]/gi, '').padEnd(6, '0').slice(0, 6)}02`.toUpperCase(),
+      ips: ['192.168.10.22'],
+      notes: 'Database server (uji)',
+      diskGB: 80,
+      isoPath: null,
+      adapterName: 'Ethernet',
+      automaticCheckpointsEnabled: true,
+      checkpointType: 'Production',
+      automaticStartAction: 'StartIfRunning',
+      automaticStopAction: 'Save',
+      secureBoot: true,
+      secureBootTemplate: 'MicrosoftWindows',
+      bootOrder: ['HardDrive', 'DvdDrive'],
+      uptimeMs: 0,
+      checkpoints: [],
+      createdAt: now,
+    },
+  ];
+}
+
+/**
+ * Layanan Hyper-V tiruan untuk uji multi-host. Setiap instance punya
+ * state VM sendiri sehingga dua host uji dapat menguji isolasi state/lock.
+ */
+export class FakeVmService {
+  constructor(hostConfig = {}, options = {}) {
+    this.hostConfig = hostConfig;
+    this.hostId = String(hostConfig.id || 'fake');
+    this.displayName = String(hostConfig.name || hostConfig.id || 'Fake Host');
+    this.computerName = String(hostConfig.computerName || this.displayName);
+    this.actionDelayMs = Math.max(0, Number(options.actionDelayMs) || Number(hostConfig.actionDelayMs) || 0);
+    this.seed = 0;
+    this.checkpointSeq = 1;
+    this.vms = new Map();
+    for (const vm of seedVms(this.hostId)) {
+      this.vms.set(vm.name.toLowerCase(), vm);
+    }
+  }
+
+  async _delay() {
+    if (this.actionDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.actionDelayMs));
+    }
+  }
+
+  _find(vmName) {
+    const vm = this.vms.get(String(vmName || '').toLowerCase());
+    if (!vm) throw error('NOT_FOUND', `VM '${vmName}' tidak ditemukan.`);
+    return vm;
+  }
+
+  _view(vm) {
+    const running = vm.state === 'Running';
+    const assigned = running ? (vm.dynamic ? vm.minMB : vm.memoryStartupMB) * MB : 0;
+    return {
+      id: `fake-${this.hostId}-${vm.name}`,
+      name: vm.name,
+      state: vm.state,
+      status: running ? 'Operating normally' : 'Stopped',
+      cpuUsage: running ? 18 : 0,
+      memoryAssigned: assigned,
+      memoryDemand: running ? Math.round(assigned * 0.6) : 0,
+      memoryStartup: vm.memoryStartupMB * MB,
+      memoryMinimum: vm.minMB * MB,
+      memoryMaximum: vm.maxMB * MB,
+      dynamicMemoryEnabled: Boolean(vm.dynamic),
+      processorCount: vm.cpuCount,
+      uptimeMs: running ? vm.uptimeMs : 0,
+      generation: vm.generation,
+      version: '9.0',
+      notes: vm.notes || '',
+      adapters: [
+        {
+          name: vm.adapterName || 'Ethernet',
+          switchName: vm.switchName || '',
+          macAddress: vm.mac || '',
+          status: running ? 'Ok' : 'Disconnected',
+          isConnected: running,
+          ipAddresses: running ? [...(vm.ips || [])] : [],
+        },
+      ],
+    };
+  }
+
+  _details(vm) {
+    const view = this._view(vm);
+    const gen2 = Number(vm.generation) === 2;
+    return {
+      ...view,
+      automaticCheckpointsEnabled: Boolean(vm.automaticCheckpointsEnabled),
+      checkpointType: vm.checkpointType || 'Production',
+      automaticStartAction: vm.automaticStartAction || 'StartIfRunning',
+      automaticStopAction: vm.automaticStopAction || 'Save',
+      secureBoot: gen2 ? Boolean(vm.secureBoot) : false,
+      secureBootTemplate: gen2 ? String(vm.secureBootTemplate || '') : '',
+      bootOrder: gen2 ? [...(vm.bootOrder || [])] : [],
+      disks: [
+        {
+          controllerType: 'SCSI',
+          controllerNumber: 0,
+          controllerLocation: 0,
+          path: `D:\\Uji\\${this.hostId}\\${vm.name}.vhdx`,
+          exists: true,
+          size: Number(vm.diskGB) * GB,
+          fileSize: Math.round(Number(vm.diskGB) * GB * 0.35),
+          vhdType: 'Dynamic',
+        },
+      ],
+      dvdDrives: vm.isoPath
+        ? [{ controllerNumber: 1, controllerLocation: 0, path: vm.isoPath }]
+        : [],
+      checkpoints: clone(vm.checkpoints).map((cp) => ({ ...cp })),
+    };
+  }
+
+  async ping() {
+    return {
+      moduleLoaded: true,
+      moduleError: null,
+      capabilities: { psVersion: 'test', elevated: true, hyperVAdminGroup: true, canManage: true, user: 'test' },
+    };
+  }
+
+  async snapshot() {
+    this.seed += 1;
+    const vms = [...this.vms.values()]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((vm) => this._view(vm));
+    return {
+      host: {
+        computerName: this.computerName,
+        osCaption: 'Windows Server 2022 (Uji)',
+        osVersion: '10.0.20348',
+        logicalProcessors: 8,
+        cpuLoad: 12 + (this.seed % 5),
+        memoryTotal: 16 * GB,
+        memoryFree: 8 * GB,
+        lastBootUpTime: new Date(Date.now() - 86400000).toISOString(),
+        vmmsStatus: 'Running',
+        storage: [
+          { name: 'C:', label: 'System', total: 200 * GB, free: 120 * GB, used: 80 * GB },
+          { name: 'D:', label: 'VMs', total: 500 * GB, free: 320 * GB, used: 180 * GB },
+        ],
+      },
+      vms,
+    };
+  }
+
+  async details(vmName) {
+    return this._details(this._find(vmName));
+  }
+
+  async switches() {
+    return [
+      { name: 'Default Switch', switchType: 'External', netAdapter: 'Ethernet', allowManagementOS: true },
+    ];
+  }
+
+  async action(vmName, action) {
+    const vm = this._find(vmName);
+    await this._delay();
+    switch (action) {
+      case 'start':
+        vm.state = 'Running';
+        vm.uptimeMs = 0;
+        return { message: `VM '${vm.name}' dijalankan.` };
+      case 'shutdown':
+      case 'turnoff':
+        vm.state = 'Off';
+        vm.uptimeMs = 0;
+        return { message: `VM '${vm.name}' dimatikan.` };
+      case 'restart':
+      case 'reset':
+      case 'resume':
+        vm.state = 'Running';
+        return { message: `VM '${vm.name}' dijalankan kembali.` };
+      case 'pause':
+        vm.state = 'Paused';
+        return { message: `VM '${vm.name}' dijeda.` };
+      case 'save':
+        vm.state = 'Saved';
+        return { message: `State VM '${vm.name}' disimpan.` };
+      default:
+        throw error('INVALID_INPUT', `Aksi '${action}' tidak dikenal.`);
+    }
+  }
+
+  async gracefulRestart(vmName) {
+    const vm = this._find(vmName);
+    await this._delay();
+    vm.state = 'Running';
+    return { message: `VM '${vm.name}' di-restart.` };
+  }
+
+  async checkpoint(op, { vmName, name, id } = {}) {
+    const vm = this._find(vmName);
+    await this._delay();
+    if (op === 'create') {
+      const cp = {
+        id: `${this.hostId}-cp-${this.checkpointSeq++}`,
+        name: String(name || '').trim() || `Checkpoint ${new Date().toISOString()}`,
+        snapshotType: vm.checkpointType || 'Production',
+        creationTime: new Date().toISOString(),
+        parentId: vm.checkpoints.length ? vm.checkpoints[vm.checkpoints.length - 1].id : null,
+      };
+      vm.checkpoints.push(cp);
+      return { message: `Checkpoint '${cp.name}' dibuat.`, checkpointName: cp.name, checkpointId: cp.id };
+    }
+    const idx = vm.checkpoints.findIndex((cp) => String(cp.id) === String(id));
+    if (idx === -1) throw error('NOT_FOUND', `Checkpoint '${id}' tidak ditemukan.`);
+    if (op === 'apply') {
+      const cp = vm.checkpoints[idx];
+      return { message: `Checkpoint '${cp.name}' diterapkan.` };
+    }
+    if (op === 'delete') {
+      const [cp] = vm.checkpoints.splice(idx, 1);
+      return { message: `Checkpoint '${cp.name}' dihapus.` };
+    }
+    throw error('INVALID_INPUT', `Operasi checkpoint '${op}' tidak dikenal.`);
+  }
+
+  async createVm(spec) {
+    await this._delay();
+    const key = String(spec.name || '').toLowerCase();
+    if (this.vms.has(key)) throw error('CONFLICT', `VM dengan nama '${spec.name}' sudah ada.`);
+    const vm = {
+      name: spec.name,
+      generation: spec.generation,
+      state: spec.startAfterCreate ? 'Running' : 'Off',
+      cpuCount: spec.cpuCount,
+      memoryStartupMB: spec.memoryMB,
+      dynamic: Boolean(spec.dynamicMemory),
+      minMB: spec.dynamicMemory ? spec.memoryMinMB : spec.memoryMB,
+      maxMB: spec.dynamicMemory ? spec.memoryMaxMB : spec.memoryMB,
+      switchName: spec.switchName || '',
+      adapterName: 'Ethernet',
+      mac: `00155D${String(this.vms.size + 10).padStart(6, '0')}`,
+      ips: [],
+      notes: '',
+      diskGB: spec.diskGB,
+      isoPath: spec.isoPath || null,
+      automaticCheckpointsEnabled: true,
+      checkpointType: 'Production',
+      automaticStartAction: 'StartIfRunning',
+      automaticStopAction: 'Save',
+      secureBoot: spec.generation === 2 ? spec.secureBoot !== false : false,
+      secureBootTemplate: spec.secureBootTemplate || '',
+      bootOrder: spec.generation === 2 ? ['HardDrive', 'DvdDrive'] : [],
+      uptimeMs: 0,
+      checkpoints: [],
+      createdAt: new Date().toISOString(),
+    };
+    this.vms.set(key, vm);
+    return { vmName: vm.name, message: `VM '${vm.name}' berhasil dibuat.` };
+  }
+
+  async updateVmConfig(vmName, patch = {}) {
+    const vm = this._find(vmName);
+    await this._delay();
+    const oldKey = vm.name.toLowerCase();
+    let newName = vm.name;
+    if (patch.renameTo) {
+      const targetKey = String(patch.renameTo).toLowerCase();
+      if (targetKey !== oldKey && this.vms.has(targetKey)) {
+        throw error('CONFLICT', `VM dengan nama '${patch.renameTo}' sudah ada.`);
+      }
+      this.vms.delete(oldKey);
+      vm.name = patch.renameTo;
+      newName = vm.name;
+      this.vms.set(vm.name.toLowerCase(), vm);
+    }
+    if (patch.cpuCount !== undefined) vm.cpuCount = patch.cpuCount;
+    if (patch.memoryMB !== undefined) vm.memoryStartupMB = patch.memoryMB;
+    if (patch.dynamicMemory !== undefined) vm.dynamic = Boolean(patch.dynamicMemory);
+    if (patch.memoryMinMB !== undefined) vm.minMB = patch.memoryMinMB;
+    if (patch.memoryMaxMB !== undefined) vm.maxMB = patch.memoryMaxMB;
+    if (patch.notes !== undefined) vm.notes = patch.notes;
+    if (patch.automaticStartAction !== undefined) vm.automaticStartAction = patch.automaticStartAction;
+    if (patch.automaticStopAction !== undefined) vm.automaticStopAction = patch.automaticStopAction;
+    if (patch.automaticCheckpointsEnabled !== undefined) {
+      vm.automaticCheckpointsEnabled = Boolean(patch.automaticCheckpointsEnabled);
+    }
+    if (patch.checkpointType !== undefined) vm.checkpointType = patch.checkpointType;
+    if (patch.adapterName !== undefined) vm.adapterName = patch.adapterName;
+    if (patch.switchName !== undefined) vm.switchName = patch.switchName;
+    if (patch.isoPath !== undefined) vm.isoPath = patch.isoPath || null;
+    if (patch.secureBoot !== undefined) vm.secureBoot = Boolean(patch.secureBoot);
+    if (patch.secureBootTemplate !== undefined) vm.secureBootTemplate = patch.secureBootTemplate;
+    if (patch.bootOrder !== undefined) vm.bootOrder = [...patch.bootOrder];
+    return { message: `Konfigurasi VM '${newName}' diperbarui.`, vmName: newName };
+  }
+
+  async deleteVm(vmName, deleteVhds = false) {
+    const vm = this._find(vmName);
+    await this._delay();
+    this.vms.delete(vm.name.toLowerCase());
+    return {
+      message: `VM '${vm.name}' dihapus${deleteVhds ? ' beserta file disknya' : ''}.`,
+    };
+  }
+
+  dispose() {}
+}

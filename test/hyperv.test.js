@@ -162,3 +162,43 @@ test('Agent mem-parse JSON baris per baris, mengabaikan output non-protokol dan 
     agent.dispose();
   }
 });
+
+test('normalizeSnapshot menormalkan ringkasan storage host dengan fallback aman', () => {
+  const empty = normalizeSnapshot(null);
+  assert.deepEqual(empty.host.storage, []);
+
+  const snapshot = normalizeSnapshot({
+    host: {
+      storage: [
+        { name: 'C:', label: 'System', total: 256 * 1024 ** 3, free: 100 * 1024 ** 3 },
+        { name: 'D:', total: '1000', free: '250' },
+        { name: 'E:', total: 0, free: 0 },
+        { total: 500, free: 'bukan-angka' },
+      ],
+    },
+  });
+  assert.equal(snapshot.host.storage.length, 3, 'volume tanpa ukuran dibuang');
+  const [c, d, e] = snapshot.host.storage;
+  assert.equal(c.name, 'C:');
+  assert.equal(c.label, 'System');
+  assert.equal(c.used, 156 * 1024 ** 3);
+  assert.equal(d.total, 1000);
+  assert.equal(d.free, 250);
+  assert.equal(d.label, '');
+  assert.equal(e.free, 0);
+  assert.equal(e.used, 500);
+});
+
+test('normalizeSnapshot mengubah satu objek storage menjadi array', () => {
+  const snapshot = normalizeSnapshot({
+    host: { storage: { name: 'D:', total: 100, free: 40 } },
+  });
+  assert.equal(snapshot.host.storage.length, 1);
+  assert.deepEqual(snapshot.host.storage[0], {
+    name: 'D:',
+    label: '',
+    total: 100,
+    free: 40,
+    used: 60,
+  });
+});

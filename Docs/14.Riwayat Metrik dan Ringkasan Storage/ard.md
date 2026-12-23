@@ -1,6 +1,6 @@
 # ARD 14 - Riwayat Metrik dan Ringkasan Storage
 
-- **Status:** Draft
+- **Status:** Selesai (2026-12-22)
 - **Prioritas:** Rendah
 - **Estimasi:** 2-3 hari
 - **Dependensi:** milestone 6 (polling) dan 7 (performa frontend) disarankan selesai lebih dulu

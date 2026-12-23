@@ -3,10 +3,9 @@
   Menjalankan HyperV Web Manager di Windows dengan hak Administrator.
 
 .DESCRIPTION
-  - Mode normal (default): meminta elevasi UAC bila belum Administrator, membuka
-    firewall masuk (profil Private & Domain) untuk port yang dipakai, lalu
-    menjalankan server Node.js di jendela ini.
-  - Mode demo (-Demo): menjalankan data VM tiruan tanpa elevasi dan tanpa firewall.
+  - Meminta elevasi UAC bila belum Administrator, membuka firewall masuk
+    (profil Private & Domain) untuk port yang dipakai, lalu menjalankan
+    server Node.js di jendela ini.
 
 .PARAMETER Port
   Port HTTP yang dipakai. Default: nilai di config.json, atau 8787.
@@ -15,9 +14,6 @@
   Alamat bind server. Default: 0.0.0.0 (bisa diakses dari jaringan LAN).
   Gunakan 127.0.0.1 bila hanya ingin diakses dari komputer ini (mis. di belakang reverse proxy).
 
-.PARAMETER Demo
-  Jalankan mode demo (data VM palsu, tanpa Hyper-V, tanpa hak Administrator).
-
 .PARAMETER NoFirewall
   Jangan ubah aturan firewall Windows.
 
@@ -25,14 +21,11 @@
   .\start.ps1
 .EXAMPLE
   .\start.ps1 -Port 9000
-.EXAMPLE
-  .\start.ps1 -Demo
 #>
 [CmdletBinding()]
 param(
   [int]$Port = 0,
   [string]$BindAddress = '',
-  [switch]$Demo,
   [switch]$NoFirewall
 )
 
@@ -76,24 +69,21 @@ function Test-IsAdministrator {
   return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# --- Mode demo: tidak perlu elevasi -----------------------------------------
-if (-not $Demo) {
-  if (-not (Test-IsAdministrator)) {
-    Write-Host 'HyperV Web Manager membutuhkan hak Administrator untuk mengelola Hyper-V.' -ForegroundColor Yellow
-    Write-Host 'Meminta elevasi (UAC)... Setujui dialog yang muncul.' -ForegroundColor Yellow
-    $argList = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $MyInvocation.MyCommand.Path + '"'))
-    if ($Port -gt 0) { $argList += @('-Port', [string]$Port) }
-    if ($BindAddress) { $argList += @('-BindAddress', ('"' + $BindAddress + '"')) }
-    if ($NoFirewall) { $argList += '-NoFirewall' }
-    try {
-      Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ($argList -join ' ') | Out-Null
-    } catch {
-      Write-Host ''
-      Write-Host 'Elevasi dibatalkan atau gagal. Jalankan PowerShell sebagai Administrator lalu ulangi start.ps1.' -ForegroundColor Red
-      exit 1
-    }
-    exit 0
+if (-not (Test-IsAdministrator)) {
+  Write-Host 'HyperV Web Manager membutuhkan hak Administrator untuk mengelola Hyper-V.' -ForegroundColor Yellow
+  Write-Host 'Meminta elevasi (UAC)... Setujui dialog yang muncul.' -ForegroundColor Yellow
+  $argList = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $MyInvocation.MyCommand.Path + '"'))
+  if ($Port -gt 0) { $argList += @('-Port', [string]$Port) }
+  if ($BindAddress) { $argList += @('-BindAddress', ('"' + $BindAddress + '"')) }
+  if ($NoFirewall) { $argList += '-NoFirewall' }
+  try {
+    Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ($argList -join ' ') | Out-Null
+  } catch {
+    Write-Host ''
+    Write-Host 'Elevasi dibatalkan atau gagal. Jalankan PowerShell sebagai Administrator lalu ulangi start.ps1.' -ForegroundColor Red
+    exit 1
   }
+  exit 0
 }
 
 # --- Cari Node.js ------------------------------------------------------------
@@ -178,8 +168,8 @@ if (-not $effectivePort -or $effectivePort -le 0) {
   }
 }
 
-# --- Aturan firewall (hanya mode normal) -------------------------------------
-if (-not $Demo -and -not $NoFirewall) {
+# --- Aturan firewall ---------------------------------------------------------
+if (-not $NoFirewall) {
   $ruleName = "HyperV Web Manager (TCP $effectivePort)"
   try {
     Import-Module NetSecurity -ErrorAction Stop
@@ -195,7 +185,6 @@ if (-not $Demo -and -not $NoFirewall) {
 # --- Jalankan server ---------------------------------------------------------
 $serverArgs = @($serverJs, '--port', [string]$effectivePort)
 if ($BindAddress) { $serverArgs += @('--host', $BindAddress) }
-if ($Demo) { $serverArgs += '--demo' }
 
 Write-Host ''
 Write-Host "Menjalankan HyperV Web Manager (port $effectivePort)..." -ForegroundColor Cyan
@@ -211,7 +200,7 @@ try {
   $exitCode = 1
 }
 
-if ($exitCode -ne 0 -and -not $Demo) {
+if ($exitCode -ne 0) {
   Write-Host ''
   Write-Host "Server berhenti dengan kode keluar $exitCode." -ForegroundColor Yellow
   Read-Host 'Tekan Enter untuk menutup jendela ini'

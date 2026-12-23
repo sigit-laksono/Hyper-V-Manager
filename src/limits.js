@@ -11,7 +11,21 @@ export const DISK_MIN_GB = 1;
 export const DISK_MAX_GB = 65536;
 export const STORAGE_PATH_MAX_LENGTH = 500;
 export const SWITCH_NAME_MAX_LENGTH = 100;
+export const ADAPTER_NAME_MAX_LENGTH = 100;
 export const ISO_PATH_MAX_LENGTH = 500;
+export const NOTES_MAX_LENGTH = 1000;
+export const BOOT_ORDER_MAX_ITEMS = 4;
+
+export const SECURE_BOOT_TEMPLATES = Object.freeze([
+  'MicrosoftWindows',
+  'MicrosoftUEFICertificateAuthority',
+  'OpenSourceShieldedVM',
+]);
+export const BOOT_DEVICES = Object.freeze(['HardDrive', 'DvdDrive', 'Network']);
+export const AUTOMATIC_START_ACTIONS = Object.freeze(['None', 'StartIfRunning', 'Start']);
+export const AUTOMATIC_STOP_ACTIONS = Object.freeze(['TurnOff', 'Save', 'ShutDown']);
+export const CHECKPOINT_TYPES = Object.freeze(['Disabled', 'Production', 'ProductionOnly', 'Standard']);
+export const SWITCH_TYPES = Object.freeze(['External', 'Internal', 'Private']);
 
 export const LIMITS = Object.freeze({
   VM_NAME_MAX_LENGTH,
@@ -25,5 +39,14 @@ export const LIMITS = Object.freeze({
   DISK_MAX_GB,
   STORAGE_PATH_MAX_LENGTH,
   SWITCH_NAME_MAX_LENGTH,
+  ADAPTER_NAME_MAX_LENGTH,
   ISO_PATH_MAX_LENGTH,
+  NOTES_MAX_LENGTH,
+  BOOT_ORDER_MAX_ITEMS,
+  SECURE_BOOT_TEMPLATES,
+  BOOT_DEVICES,
+  AUTOMATIC_START_ACTIONS,
+  AUTOMATIC_STOP_ACTIONS,
+  CHECKPOINT_TYPES,
+  SWITCH_TYPES,
 });

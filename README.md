@@ -9,17 +9,21 @@ Frontend memakai **React 19 + Astryx design system (v0.7.26) + Vite** dan sudah 
 ## Fitur
 
 - **Dashboard real-time** — status seluruh VM, beban CPU/RAM host, serta metrik CPU, memori, dan uptime tiap VM (diperbarui otomatis lewat Server-Sent Events/SSE).
-- **Multi-pengguna berbarengan** — beberapa orang bisa membuka UI di waktu yang sama; perubahan status, kunci aksi, daftar pengguna online, dan feed aktivitas tersinkron ke semua layar.
+- **Tren metrik 15 menit & storage host** — grafik CPU/memori host dan tren CPU per VM dari riwayat in-memory (ring buffer, maksimal 1 jam, tanpa database), plus ringkasan pemakaian volume disk host.
+- **Multi-host Hyper-V** - kelola beberapa host (lokal atau remote via WinRM) dari satu panel; pemilih host di TopBar, state/lock/audit terisolasi per host, dan endpoint `/api/hosts/:hostId/...` dengan alias lama tetap kompatibel.
+- **Multi-pengguna berbarengan** - beberapa orang bisa membuka UI di waktu yang sama; perubahan status, kunci aksi, daftar pengguna online, dan feed aktivitas tersinkron ke semua layar.
 - **Kunci per-VM (concurrency lock)** — bila satu pengguna sedang menjalankan aksi pada sebuah VM, pengguna lain melihat indikator "sedang diproses oleh …" dan permintaan kedua ditolak dengan pesan jelas (HTTP 409), bukan saling menimpa.
 - **Kontrol VM lengkap** — Start, Shutdown (graceful), Turn Off (paksa), Restart (shutdown rapi lalu nyala lagi), Reset, Pause, Resume, Save.
 - **Checkpoint / snapshot** — buat (nama bebas atau otomatis), terapkan (restore), dan hapus checkpoint.
+- **Resize disk virtual** — perbesar VHDX/VHD milik VM (saat VM Off) dari panel detail; partisi/filesystem di dalam guest tetap perlu diperluas manual.
+- **Manajemen virtual switch** — halaman **Jaringan** untuk melihat, membuat (External/Internal/Private), mengubah (rename, adapter fisik, AllowManagementOS, catatan), dan menghapus virtual switch host, lengkap dengan pilihan network adapter fisik.
 - **Buat & hapus VM** — wizard pembuatan VM (generasi 1/2, CPU, memori statis/dinamis, ukuran disk, lokasi penyimpanan, virtual switch, ISO installer, langsung nyalakan atau tidak) serta hapus VM (opsional sekaligus file disk virtualnya).
-- **Panel detail VM** — info lengkap, daftar checkpoint, hard disk & drive DVD/ISO, adapter jaringan + alamat IP.
+- **Panel detail VM** — info lengkap, daftar checkpoint, hard disk & drive DVD/ISO, adapter jaringan + alamat IP (dari KVP guest, dengan cadangan tabel ARP host untuk switch eksternal).
 - **Peran pengguna** — `admin` (kendali penuh) dan `viewer` (hanya melihat; semua tombol kendali disembunyikan dan ditolak server dengan HTTP 403).
 - **Audit log & feed aktivitas** — setiap login, aksi VM, checkpoint, pembuatan/penghapusan VM, serta perubahan pengguna lewat CLI dicatat ke `data/audit.log` (JSON Lines, berotasi otomatis) dan tampil live di panel **Aktivitas**.
 - **Pencarian & filter** — cari nama VM, filter berdasarkan status (Berjalan / Dijeda / Tersimpan / Mati).
+- **Halaman terpisah dengan sidebar** — navigasi **Dashboard**, **Daftar VM**, **Jaringan**, dan **Pengguna** (khusus admin); sidebar dapat diciutkan dan otomatis menjadi menu geser di layar sempit.
 - **Tampilan responsif** — nyaman di desktop maupun ponsel/tablet.
-- **Mode demo** — data VM tiruan untuk mencoba UI tanpa hak Administrator dan tanpa menyentuh Hyper-V.
 
 ---
 
@@ -77,7 +81,6 @@ Tidak perlu `npm install` untuk menjalankan server — bundle frontend hasil bui
 | --- | --- |
 | `-Port <angka>` | Port HTTP (default: nilai `config.json`, atau `8787`). |
 | `-BindAddress <alamat>` | Alamat bind. Default `0.0.0.0` (bisa diakses dari LAN). Pakai `127.0.0.1` bila hanya untuk lokal / di belakang reverse proxy. |
-| `-Demo` | Jalankan mode demo: tanpa elevasi UAC, tanpa firewall, data VM palsu. |
 | `-NoFirewall` | Jangan membuat aturan firewall otomatis. |
 
 Contoh:
@@ -85,7 +88,6 @@ Contoh:
 ```powershell
 .\start.ps1 -Port 9000
 .\start.ps1 -BindAddress 127.0.0.1
-.\start.ps1 -Demo
 ```
 
 ### Menjalankan manual (sudah di PowerShell Administrator)
@@ -98,22 +100,8 @@ node server.js --help
 ```
 
 > Jika dijalankan tanpa hak Administrator, server tetap hidup dan UI bisa dibuka, tetapi akan menampilkan banner error **"Hyper-V tidak dapat diakses"** dengan pesan izin dari Hyper-V. Jalankan lewat `start.ps1` atau PowerShell "Run as administrator".
-
----
-
-## Mode Demo (tanpa Hyper-V / tanpa admin)
-
-Ingin mencoba tampilan dan alur UI dulu?
-
-```powershell
-node server.js --demo
-# atau
-npm run demo
-# atau
-.\start.ps1 -Demo
-```
-
-Mode demo membuat 7 VM tiruan lengkap dengan checkpoint, disk, jaringan, dan simulasi delay aksi. Tidak ada perintah Hyper-V yang dijalankan. Akun dan data tetap memakai folder `data/` yang sama.
+>
+> **Alternatif tanpa UAC setiap saat:** tambahkan akun Anda ke grup **Hyper-V Administrators** sekali saja (PowerShell Administrator: `Add-LocalGroupMember -Group 'Hyper-V Administrators' -Member "$env:COMPUTERNAME\$env:USERNAME"`), lalu login ulang Windows. Setelah itu `node server.js` bisa dijalankan dari PowerShell biasa; aturan firewall tetap cukup dibuat sekali oleh `start.ps1`.
 
 ---
 
@@ -124,7 +112,7 @@ Mode demo membuat 7 VM tiruan lengkap dengan checkpoint, disk, jaringan, dan sim
 | `admin` | Melihat semua data, menjalankan semua aksi VM, checkpoint, buat VM, hapus VM. |
 | `viewer` | Hanya melihat dashboard, detail VM, dan aktivitas. Semua aksi yang mengubah state ditolak server (403). |
 
-Akun disimpan di `data/users.json` dengan password di-hash **scrypt** (tidak pernah disimpan sebagai teks biasa). Kelola pengguna lewat CLI berikut (boleh dijalankan saat server hidup — perubahan pengguna & peran langsung berlaku di server tanpa restart; muat ulang halaman agar tampilan peran di browser ikut diperbarui):
+Akun disimpan di `data/users.json` dengan password di-hash **scrypt** (tidak pernah disimpan sebagai teks biasa). Admin dapat mengelola pengguna langsung dari halaman **Pengguna** di sidebar (daftar, tambah, ubah peran, reset password, hapus), dan setiap pengguna dapat mengganti password sendiri lewat menu **Ganti Password**. Pengguna juga tetap bisa dikelola lewat CLI berikut (boleh dijalankan saat server hidup — perubahan pengguna & peran langsung berlaku di server tanpa restart; muat ulang halaman agar tampilan peran di browser ikut diperbarui):
 
 ```powershell
 node cli.js user list
@@ -158,14 +146,16 @@ node cli.js user add acak --role viewer --generate
 
 ## Cara Pakai UI
 
-- **Login** — masukkan username & password. Percobaan gagal dibatasi 8 kali per 10 menit per IP dan 10 kali per 15 menit per username. Mengganti password memutus sesi aktif pengguna tersebut dan mengembalikan browser ke layar login.
-- **Topbar** — indikator koneksi **Live / Menyambung… / Terputus**, jumlah pengguna online (arahkan kursor untuk melihat daftar nama & peran), label **Mode Demo** bila aktif, nama & peran Anda, serta tombol keluar.
-- **Kartu ringkasan** — Total VM, VM Berjalan, Beban CPU Host, Memori Host Terpakai.
-- **Pencarian & filter** — ketik nama VM di kotak cari; klik chip status untuk memfilter.
-- **Kartu VM** — status, metrik CPU & memori, switch + IP, uptime, serta tombol aksi kontekstual sesuai status VM. Klik nama VM atau ikon panah untuk membuka panel detail.
-- **Panel detail (drawer)** — tombol aksi lengkap berlabel, informasi VM, checkpoint (terapkan/hapus/buat), disk & DVD, adapter jaringan + IP. Selalu tersinkron dengan perubahan dari pengguna lain.
-- **Aktivitas** — feed live semua aksi pengguna (termasuk yang gagal beserta alasannya).
-- **Buat VM** — tombol **Buat VM** membuka formulir. Catatan: untuk VM Generasi 2, ISO installer harus mendukung boot UEFI; untuk Generasi 1, ISO BIOS biasa.
+- **Login** — masukkan username & password. Percobaan gagal dibatasi 8 kali per 10 menit per IP dan 10 kali per 15 menit per username. Ganti password sendiri mempertahankan sesi saat ini dan memutus sesi lain; reset password oleh admin atau perubahan via CLI memutus semua sesi pengguna tersebut.
+- **Sidebar** — navigasi antarhalaman: **Dashboard**, **Daftar VM**, dan **Pengguna** (hanya admin). Sidebar dapat diciutkan lewat tombol di bagian bawah; di layar sempit menjadi menu geser yang dibuka lewat tombol menu di Topbar. Alamat halaman memakai hash (`#dashboard`, `#vms`, `#users`) sehingga bisa di-bookmark dan tombol Back browser bekerja.
+- **Topbar** — judul aplikasi + nama host, indikator koneksi **Live / Menyambung… / Terputus**, jumlah pengguna online (arahkan kursor untuk melihat daftar nama & peran), nama & peran Anda, serta menu pengguna (**Ganti Password** dan **Keluar**).
+- **Dashboard** — kartu ringkasan (Total VM, VM Berjalan, Beban CPU Host, Memori Host Terpakai), grafik tren CPU/memori host 15 menit, ringkasan pemakaian storage host (disembunyikan bila data volume tidak tersedia), dan feed **Aktivitas** live semua aksi pengguna (termasuk yang gagal beserta alasannya).
+- **Daftar VM** — pencarian nama/IP/switch/catatan, filter status, pengurutan, mode pilih untuk aksi massal (admin), tombol **Buat VM** (admin), dan kartu VM.
+- **Kartu VM** - status, pemakaian CPU, **Memori terpasang** (`memoryAssigned` dari Hyper-V, `-` bila belum terpasang), switch + IP, uptime, serta tombol aksi kontekstual sesuai status VM. Klik nama VM atau ikon panah untuk membuka panel detail.
+- **Panel detail (drawer)** — tombol aksi lengkap berlabel, informasi VM (memori startup, Dynamic Memory, memori terpasang, Secure Boot & boot pertama untuk Gen 2), grafik tren CPU VM 15 menit, checkpoint (terapkan/hapus/buat), disk & DVD, adapter jaringan + IP. Selalu tersinkron dengan perubahan dari pengguna lain.
+- **Edit Konfigurasi (admin)** - tombol **Edit Konfigurasi** di drawer membuka formulir untuk mengubah nama VM (rename), CPU, memori statis/dinamis, catatan, aksi start/stop otomatis, checkpoint otomatis, adapter/switch jaringan, attach/detach ISO, serta khusus VM Gen 2: Secure Boot, template sertifikat, dan perangkat boot pertama. Perubahan CPU, memori, nama, dan firmware/boot wajib VM **Off**; field lain bisa diubah saat VM berjalan.
+- **Pengguna (admin)** — halaman untuk menambah pengguna, mengubah peran admin/viewer, reset password, dan menghapus pengguna. Akun viewer tidak melihat menu ini dan diarahkan ke Dashboard bila membuka `#users`.
+- **Buat VM** — tombol **Buat VM** membuka formulir. Untuk VM Generasi 2 tersedia opsi **Secure Boot** dan template: `Microsoft Windows` (default), `Microsoft UEFI Certificate Authority` untuk Linux, atau matikan Secure Boot. ISO installer Gen 2 harus mendukung boot UEFI; Gen 1 memakai ISO BIOS biasa.
 - **Konfirmasi** — aksi berisiko (Shutdown, Turn Off, Restart, Reset, Hapus VM, Terapkan/Hapus Checkpoint) selalu meminta konfirmasi. `Reset` = hard reset (setara tombol reset fisik, `Restart-VM -Type Reset`); `Restart` = shutdown rapi melalui integration services lalu dinyalakan kembali; `Shutdown` = kirim perintah shutdown ke guest OS; `Turn Off` = matikan paksa.
 
 ### Aksi yang tersedia per status VM
@@ -200,9 +190,17 @@ Nilai batas berikut didefinisikan di `src/limits.js` dan dipakai juga oleh valid
 | Ukuran disk | bilangan bulat 1–65.536 GB |
 | Lokasi penyimpanan | maksimal 500 karakter |
 | Nama virtual switch | maksimal 100 karakter |
+| Nama adapter jaringan | maksimal 100 karakter |
 | Lokasi ISO | maksimal 500 karakter |
+| Catatan VM | maksimal 1.000 karakter |
+| Template Secure Boot | `MicrosoftWindows`, `MicrosoftUEFICertificateAuthority`, atau `OpenSourceShieldedVM` (Gen 2) |
+| Urutan boot | 1–4 perangkat unik dari `HardDrive`, `DvdDrive`, `Network` (Gen 2) |
 | Nama checkpoint | maksimal 100 karakter |
 | ID checkpoint | maksimal 80 karakter |
+| Nama virtual switch | 1–100 karakter; tanpa `\ / : * ? " < > |`, tidak diawali/diakhiri spasi |
+| Tipe virtual switch | `External`, `Internal`, atau `Private` |
+| Network adapter switch | nama adapter fisik host maksimal 100 karakter (wajib untuk `External`) |
+| Resize disk | angka bulat 1–65.536 GB dan harus lebih besar dari ukuran saat ini |
 
 ### Kode error terstruktur
 
@@ -265,14 +263,47 @@ File `config.json` dibuat otomatis saat pertama kali server dijalankan (contoh a
 | `host` | `"0.0.0.0"` | Alamat bind. `0.0.0.0` = semua antarmuka (bisa diakses LAN); `127.0.0.1` = lokal saja. |
 | `port` | `8787` | Port HTTP. |
 | `pollIntervalMs` | `3000` | Interval polling status Hyper-V (1000–60000 ms). |
+| `metricsIntervalMs` | `15000` | Jarak antar sampel riwayat metrik CPU/memori (5000–300000 ms). 240 sampel × 15 dtk = 1 jam riwayat. |
 | `sessionTtlHours` | `12` | Umur sesi login (jam). |
 | `cookieSecure` | `false` | Set `true` bila diakses lewat HTTPS. |
 | `trustProxy` | `false` | Percayai header `X-Forwarded-For` dari reverse proxy (untuk IP di audit log & rate limit). Hanya aktifkan di belakang proxy tepercaya. |
 | `trustedProxies` | `[]` | Daftar IP/CIDR IPv4 proxy tepercaya, mis. `["127.0.0.1", "10.0.0.0/24"]`. Bila diisi, `X-Forwarded-For` hanya dipakai bila koneksi berasal dari proxy dalam daftar. |
-| `auditMaxBytes` | `5242880` | Ukuran maksimum satu file audit log sebelum rotasi (5 MB; clamp 64 KB–100 MB). |
-| `auditMaxFiles` | `3` | Jumlah total file audit yang dipertahankan termasuk file aktif (`audit.log`, `.1`, `.2`; clamp 1–20). |
+| `auditMaxBytes` | `5242880` | Ukuran maksimum satu file audit log sebelum rotasi (5 MB; clamp 64 KB-100 MB). |
+| `auditMaxFiles` | `3` | Jumlah total file audit yang dipertahankan termasuk file aktif (`audit.log`, `.1`, `.2`; clamp 1-20). |
+| `hosts` | `[]` (fallback satu host `local`) | Daftar host Hyper-V. Setiap host berisi `id` (huruf/angka/`_`/`-`, maks. 32), `name`, `type` (`local` / `winrm`), dan opsi khusus tipe. |
+| `defaultHostId` | host pertama | Host default untuk alias endpoint lama (`/api/state`, `/api/vms/...`, dll.). |
 
 Argumen CLI `--port` / `--host` menimpa nilai di `config.json`.
+
+### Multi-Host
+
+Jika `config.json` lama tidak memiliki `hosts`, aplikasi otomatis membuat satu host `local` dan berperilaku sama seperti versi single-host. Untuk beberapa host:
+
+```json
+{
+  "hosts": [
+    { "id": "local", "name": "Hyper-V Lokal", "type": "local" },
+    {
+      "id": "hv-02",
+      "name": "HV-02",
+      "type": "winrm",
+      "computerName": "hv-02.corp.local",
+      "useSsl": true,
+      "port": 5986,
+      "username": "svc-hv",
+      "passwordEnv": "HV_WINRM_PASSWORD"
+    }
+  ],
+  "defaultHostId": "local"
+}
+```
+
+- **`local`** - agent PowerShell lokal (perilaku lama).
+- **`winrm`** - server menjalankan `Invoke-Command -ComputerName <computerName>` ke host target memakai modul Hyper-V di host tersebut (lihat `scripts/winrm.ps1`). `computerName` wajib; `useSsl`, `port`, `username`, `password` atau `passwordEnv`, dan `authentication` opsional. Kredensial tidak pernah dikirim ke frontend/API/audit/log; `/api/hosts` hanya mengembalikan metadata dan status kesehatan.
+
+Prasyarat WinRM di host target: aktifkan `Enable-PSRemoting -Force`, gunakan akun dengan hak **Hyper-V Administrators**/Administrator yang diizinkan lewat WinRM, atur listener SSL bila `useSsl: true`, dan untuk host non-domain atur `TrustedHosts` di server. Batasi izin baca `config.json` atau gunakan `passwordEnv` agar password tidak tersimpan di file. Detail keputusan desain dan trade-off ada di `Docs/15.Dukungan Multi-Host/keputusan.md`.
+
+API multi-host: `GET /api/hosts`, `GET /api/hosts/:hostId/state`, `/api/hosts/:hostId/vms/...`, `/api/hosts/:hostId/metrics`, `/api/hosts/:hostId/activity`, `/api/hosts/:hostId/events` (SSE terfilter), dan `GET /api/activity?host=<id>`. Endpoint lama tetap mengarah ke host default. Event SSE `/api/events` memuat envelope `hostId`; lock memakai key `hostId:vmName`; entri audit aksi VM mencatat field `host`.
 
 > Jika `host` diisi `0.0.0.0` atau `::` sementara `cookieSecure` masih `false`, server mencetak peringatan di konsol karena trafik HTTP tidak terenkripsi.
 
@@ -305,9 +336,11 @@ icacls data /inheritance:r /grant:r "$env:USERNAME:(OI)(CI)F" /grant:r "*S-1-5-1
 | **"Terlalu banyak percobaan login yang gagal"** (HTTP 429) | Batas 8 kegagalan/10 menit per IP atau 10 kegagalan/15 menit per username. Tunggu jendela waktu berakhir, atau restart server untuk mereset penghitung di memori (map juga dipangkas otomatis dan dibatasi 1000 entri). |
 | Semua pengguna logout sendiri setelah server di-restart | Normal: sesi disimpan di memori server. Login kembali. |
 | **Shutdown** tidak mematikan VM | Guest OS tidak merespons perintah shutdown (integration services belum aktif / OS belum siap). Gunakan **Turn Off** bila terpaksa, atau instal/aktifkan Integration Services di guest. |
+| Kartu/detail VM menampilkan **"Tidak ada IP"** padahal VM berjalan | Hyper-V hanya menerima IP dari guest lewat integration service **Key-Value Pair Exchange (KVP)**; aplikasi menambahkan cadangan dari tabel ARP/neighbor host untuk switch eksternal. Jika tetap kosong, pastikan KVP aktif dan berjalan di guest: Windows → service **Hyper-V Data Exchange Service** (`vmickvpexchange`); Linux → `hv_kvp_daemon` (paket `linux-tools-virtual` / `linux-cloud-tools-virtual`). Pada switch internal tanpa gateway/IP host, ARP juga tidak tersedia. |
 | **Restart** gagal / timeout | Guest tidak selesai shutdown dalam 120 detik. Periksa guest, atau gunakan Reset/Turn Off lalu Start. |
 | Aksi ditolak **409** padahal Anda merasa tidak ada yang menjalankan | Ada pengguna lain yang sedang memproses VM tersebut (lihat indikator di kartu/panel detail). Tunggu sampai selesai. |
-| Aplikasi terasa lambat memperbarui status | Status di-poll tiap 3 detik; ubah `pollIntervalMs` di `config.json` (minimal 1000). |
+| Host WinRM menampilkan **offline** / `PERMISSION` | Periksa `Enable-PSRemoting`, akun ada di **Hyper-V Administrators** dan diizinkan WinRM, `TrustedHosts` (non-domain) atau sertifikat/`useSsl`, dan `passwordEnv` sudah terisi di proses server. Pesan error per host tampil di banner saat host dipilih dan di `GET /api/hosts`. |
+| Aplikasi terasa lambat memperbarui status | Status di-poll tiap 3 detik; ubah `pollIntervalMs` di `config.json` (minimal 1000). Polling tiap host independen sehingga host lambat tidak menahan host lain. |
 
 ---
 
@@ -315,7 +348,7 @@ icacls data /inheritance:r /grant:r "$env:USERNAME:(OI)(CI)F" /grant:r "*S-1-5-1
 
 ```text
 hyperv-manager/
-├─ server.js            # Entry point HTTP server + CLI (--demo, --port, --host)
+├─ server.js            # Entry point HTTP server + CLI (--port, --host)
 ├─ cli.js               # Manajemen pengguna (add/list/passwd/role/remove)
 ├─ start.ps1            # Helper Windows: cek Node/build, elevasi UAC, firewall, jalankan server
 ├─ config.example.json  # Contoh konfigurasi
@@ -324,13 +357,15 @@ hyperv-manager/
 ├─ .github/workflows/ci.yml # CI: lint, test, build + cek sinkronisasi dist
 ├─ Docs/                # Roadmap milestone (ard.md + task.md) dan Docs/audit/
 ├─ scripts/
-│  ├─ agent.ps1         # Agent PowerShell persisten (JSON-line): snapshot, details, switches, aksi cepat
+│  ├─ agent.ps1         # Agent PowerShell persisten (JSON-line) + one-shot WinRM: snapshot, details, switches, aksi cepat
 │  └─ ops.ps1           # Operasi panjang/atomik: restart graceful, checkpoint, create/delete VM
+│  ├─ winrm.ps1         # Runner WinRM Invoke-Command untuk host remote
 ├─ src/
 │  ├─ app.js            # Routing HTTP, SSE, autentikasi/CSRF/CSP, static files
-│  ├─ manager.js        # Pola pikir state, lock per-VM, validasi, audit
-│  ├─ hyperv.js         # Jembatan Node ↔ PowerShell (agent + ops)
-│  ├─ demo.js           # Layanan tiruan untuk mode demo
+│  ├─ manager.js        # Pola pikir state, lock per-VM (hostId:vmName), validasi, audit
+│  ├─ hosts.js          # HostRegistry, factory createService, MultiHostManager
+│  ├─ metrics.js        # Ring buffer riwayat metrik host/VM + parser rentang
+│  ├─ hyperv.js         # Jembatan Node -> PowerShell (agent lokal + WinrmService)
 │  ├─ auth.js           # Hash scrypt, UserStore, SessionStore
 │  ├─ audit.js          # Audit log JSONL berotasi + ring buffer & antrean tulis async
 │  ├─ limits.js         # Batas validasi input yang dipakai Node & PowerShell
@@ -342,13 +377,16 @@ hyperv-manager/
 │  └─ src/
 │     ├─ main.jsx        # Entry: tema Astryx (netral, gelap) + CSS
 │     ├─ App.jsx         # Layar boot, login, atau aplikasi
-│     ├─ store.js        # State store: sesi, SSE, aksi VM, modal
+│     ├─ store.js        # State store: sesi, navigasi halaman, SSE, aksi VM, modal
+│     ├─ navigation.js   # Daftar halaman, parser hash, guard akses peran
 │     ├─ api.js          # fetch wrapper + header CSRF
 │     ├─ constants.js    # Metadata status, filter, label aksi
 │     ├─ format.js       # Format byte, waktu, uptime, persen
+│     ├─ metricChart.js    # Geometri grafik tren (path SVG, ringkasan)
 │     ├─ reconcile.js    # Rekonsiliasi daftar VM agar referensi stabil
 │     ├─ styles/app.css  # Penyesuaian layout di atas token tema Astryx
-│     └─ components/     # TopBar, StatsCards, VmGrid/VmCard, VmDrawer, Modals, ErrorBoundary, dll.
+│     └─ components/     # TopBar, SideBar, StatsCards, VmGrid/VmCard, VmDrawer, Modals, dll.
+│     └─ pages/          # DashboardPage, VmsPage, UsersPage
 ├─ dist/                 # Hasil build Vite (di-commit; disajikan server)
 ├─ vite.config.js        # Build ke ../dist, dev server + proxy /api
 └─ data/                 # Dibuat saat runtime: users.json, audit.log (jangan di-commit)
@@ -358,7 +396,7 @@ hyperv-manager/
 
 ## Pengujian
 
-Project memakai test runner bawaan Node (`node:test`) dan ESLint flat config, tanpa perlu Hyper-V atau PowerShell untuk test unit/integration (memakai `DemoService` dan direktori sementara `mkdtemp`, jadi folder `data/` tidak tersentuh).
+Project memakai test runner bawaan Node (`node:test`) dan ESLint flat config, tanpa perlu Hyper-V atau PowerShell untuk test unit/integration (test HTTP memakai layanan Hyper-V pengganti dan direktori sementara `mkdtemp`, jadi folder `data/` tidak tersentuh).
 
 ```powershell
 npm test            # jalankan semua test unit + integration HTTP
@@ -369,7 +407,7 @@ npm run build       # build ulang frontend ke dist/
 npm run build:check # build lalu gagal bila dist/ berbeda dari source
 ```
 
-Test mencakup autentikasi/sesi, konfigurasi, audit log + rotasi, manajemen VM (validasi, lock 409, audit), normalisasi/parsing agent, handler HTTP (login, CSRF, role, SSE, rate limit, header statis), dan aset statis. CI di `.github/workflows/ci.yml` menjalankan `npm ci`, `npm run lint`, `npm test`, dan `npm run build:check` pada Node 22 dan 24 untuk setiap push/PR.
+Test mencakup autentikasi/sesi, konfigurasi, audit log + rotasi, manajemen VM (validasi, lock 409, audit), normalisasi/parsing agent, ring buffer & endpoint riwayat metrik, geometri grafik tren, handler HTTP (login, CSRF, role, SSE, rate limit, header statis), aset statis, serta multi-host (HostRegistry, dua service uji in-memory, isolasi state/lock/error/audit, endpoint `/api/hosts/:hostId/...`, alias lama, dan SSE envelope `hostId`). CI di `.github/workflows/ci.yml` menjalankan `npm ci`, `npm run lint`, `npm test`, dan `npm run build:check` pada Node 22 dan 24 untuk setiap push/PR.
 
 Untuk mengarahkan data atau config ke lokasi lain (mis. saat pengujian manual), gunakan variabel lingkungan `HV_DATA_DIR` dan `HV_CONFIG_FILE`.
 
@@ -386,7 +424,7 @@ npm run build               # build produksi ke dist/
 npx astryx doctor --built dist
 ```
 
-- Jalankan backend terpisah saat development: `node server.js --demo` (port 8787), lalu buka `http://localhost:5173`.
+- Jalankan backend terpisah saat development: `node server.js` (port 8787), lalu buka `http://localhost:5173`.
 - Kebijakan `dist/`: folder ini **tetap di-commit** agar deployment tanpa npm tetap jalan. Setelah mengubah kode di `web/`, jalankan `npm run build` dan commit `dist/`. Untuk memastikan build tidak tertinggal, `npm run build:check` membangun ulang lalu gagal bila ada perbedaan di `dist/`; CI menjalankan langkah yang sama.
 - Arah desain dan alasan keputusan visual ada di `DESIGN.md`; laporan audit desain lama ada di `Docs/audit/`.
 - Ikuti panduan Astryx di `AGENTS.md` (komponen Astryx, token tema, tanpa `<div>` mentah / warna hex). Ikon memakai `lucide-react`.
@@ -396,9 +434,8 @@ npx astryx doctor --built dist
 ## Batasan Saat Ini
 
 - **Tidak ada konsol VM tertanam** (VMConnect/noVNC) — untuk melihat layar/console VM gunakan Hyper-V Manager/VMConnect, RDP, atau SSH ke guest.
-- Fokus pada siklus hidup VM, checkpoint, dan pembuatan VM dasar. Belum ada: ubah CPU/RAM/disk setelah VM dibuat, kelola virtual switch/hardware tambahan, live migration, export/import, rename VM, atau pengaturan checkpoint otomatis.
-- Mengelola Hyper-V di **satu host lokal** (tempat server berjalan); belum multi-host.
-- Manajemen pengguna (tambah, ubah peran, hapus, ganti password) hanya lewat CLI `node cli.js`; belum ada halaman admin pengguna di UI.
+- Konfigurasi VM umum sudah bisa diubah lewat UI (CPU, memori, notes, automation, checkpoint, NIC/switch, ISO, rename, serta Secure Boot/template/urutan boot Gen 2). Disk virtual bisa diperbesar saat VM Off, dan virtual switch host dikelola di halaman **Jaringan**. Belum ada: shrink disk, menambah/menghapus disk atau controller, mengubah tipe switch yang sudah ada, menambah/menghapus adapter jaringan VM, live migration, serta export/import VM.
+- Multi-host mendukung host lokal dan remote via WinRM. Belum ada live migration/export-import VM antar-host, RBAC per host, atau manajemen kredensial host di UI (atur lewat `config.json`). Tiap request host WinRM membuka koneksi baru sehingga lebih lambat dibanding host lokal; host yang lambat/error terisolasi dan tidak memblokir host lain.
 - Pembuatan VM: satu hard disk dinamis (VHDX), satu adapter jaringan pada virtual switch yang dipilih, ISO opsional. Untuk Generasi 2 gunakan ISO yang mendukung UEFI.
 - Semua operasi berjalan di bawah akun Windows yang menjalankan server (Administrator), bukan impersonasi per pengguna aplikasi.
 - Sesi login hilang saat server di-restart — sesi memang sengaja disimpan di memori untuk alat LAN ini. Mengganti password atau menghapus pengguna langsung memutus sesi pengguna tersebut tanpa restart.
@@ -410,9 +447,6 @@ npx astryx doctor --built dist
 ```powershell
 # Mode nyata (UAC + firewall otomatis)
 powershell -ExecutionPolicy Bypass -File .\start.ps1
-
-# Mode demo (tanpa admin)
-node server.js --demo
 
 # Frontend (hanya saat mengubah UI)
 npm run dev                 # dev server Vite + proxy /api

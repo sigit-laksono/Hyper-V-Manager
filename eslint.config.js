@@ -31,7 +31,7 @@ export default defineConfig([
     },
   },
   {
-    files: ['web/src/**/*.{js,jsx}'],
+    files: ['web/src/**/*.{js,jsx}', 'web/public/**/*.js'],
     languageOptions: {
       globals: { ...globals.browser },
     },

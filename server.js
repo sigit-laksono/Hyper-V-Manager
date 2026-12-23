@@ -6,9 +6,8 @@ import path from 'node:path';
 import { loadConfig, ensureDataDir, USERS_FILE, AUDIT_FILE, SCRIPTS_DIR, PUBLIC_DIR, VERSION } from './src/config.js';
 import { UserStore, SessionStore, generatePassword } from './src/auth.js';
 import { AuditLog } from './src/audit.js';
-import { HyperVService } from './src/hyperv.js';
-import { DemoService } from './src/demo.js';
-import { Manager, cleanError } from './src/manager.js';
+import { cleanError } from './src/manager.js';
+import { MultiHostManager } from './src/hosts.js';
 import { createRequestHandler } from './src/app.js';
 
 const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
@@ -19,11 +18,10 @@ if (!Number.isFinite(nodeMajor) || nodeMajor < 20) {
 }
 
 function parseArgs(argv) {
-  const opts = { demo: false, help: false, host: undefined, port: undefined };
+  const opts = { help: false, host: undefined, port: undefined };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--demo' || a === '-d') opts.demo = true;
-    else if (a === '--help' || a === '-h') opts.help = true;
+    if (a === '--help' || a === '-h') opts.help = true;
     else if (a.startsWith('--port=')) opts.port = a.slice('--port='.length);
     else if (a === '--port') opts.port = argv[++i];
     else if (a.startsWith('--host=')) opts.host = a.slice('--host='.length);
@@ -39,7 +37,6 @@ Pemakaian:
   node server.js [opsi]
 
 Opsi:
-  --demo             Jalankan dengan data VM tiruan (tanpa Hyper-V / hak admin)
   --port <angka>     Port HTTP (default: 8787, atau nilai di config.json)
   --host <alamat>    Alamat bind (default: 0.0.0.0 = bisa diakses dari jaringan)
   -h, --help         Tampilkan bantuan ini
@@ -106,7 +103,6 @@ async function main() {
   if (opts.host !== undefined) overrides.host = opts.host;
   if (opts.port !== undefined) overrides.port = Number.parseInt(opts.port, 10);
   const config = loadConfig(overrides);
-  const demo = opts.demo;
 
   if ((config.host === '0.0.0.0' || config.host === '::') && !config.cookieSecure) {
     console.warn('');
@@ -134,14 +130,19 @@ async function main() {
     maxBytes: config.auditMaxBytes,
     maxFiles: config.auditMaxFiles,
   });
-  const service = demo ? new DemoService() : new HyperVService(SCRIPTS_DIR);
-  const manager = new Manager({ service, audit, config, demo });
+  const manager = new MultiHostManager({ config, audit, scriptsDir: SCRIPTS_DIR });
 
   console.log('');
-  console.log(`  HyperV Web Manager v${VERSION}${demo ? '  [MODE DEMO]' : ''}`);
+  console.log(`  HyperV Web Manager v${VERSION}`);
   console.log('  ------------------------------------------------');
   printUrls(config.host, config.port);
   console.log(`  Data & log: ${AUDIT_FILE}`);
+  console.log(
+    `  Host (${manager.getHosts().length}): ${manager
+      .getHosts()
+      .map((h) => `${h.name} [${h.type}]${h.isDefault ? '*' : ''}`)
+      .join(', ')}`,
+  );
   console.log('');
 
   if (firstRun) {
@@ -157,27 +158,28 @@ async function main() {
     console.log('');
   }
 
-  if (demo) {
-    console.log('  Mode DEMO aktif: data VM adalah tiruan, tidak menyentuh Hyper-V.');
-  } else {
+  for (const hostConfig of manager.registry.list()) {
+    const context = manager.contextFor(hostConfig.id);
     try {
-      const info = await service.ping();
+      const info = await context.service.ping();
       if (!info.moduleLoaded) {
-        console.warn(`  [PERINGATAN] Modul Hyper-V gagal dimuat: ${info.moduleError || 'tidak diketahui'}`);
+        console.warn(
+          `  [PERINGATAN] [${hostConfig.name}] Modul Hyper-V gagal dimuat: ${info.moduleError || 'tidak diketahui'}`,
+        );
       } else if (!info.capabilities?.canManage) {
-        console.warn('  [PERINGATAN] Server berjalan TANPA hak Administrator / Hyper-V Administrators.');
+        console.warn(`  [PERINGATAN] [${hostConfig.name}] Server berjalan TANPA hak Administrator / Hyper-V Administrators.`);
         console.warn('                Kontrol VM akan gagal. Jalankan lewat start.ps1 atau "Run as administrator".');
       } else {
-        console.log('  Terhubung ke modul Hyper-V. Siap mengelola VM.');
+        console.log(`  [${hostConfig.name}] Terhubung ke modul Hyper-V. Siap mengelola VM.`);
       }
     } catch (err) {
-      console.warn(`  [PERINGATAN] Gagal memeriksa PowerShell/Hyper-V: ${cleanError(err)}`);
+      console.warn(`  [PERINGATAN] [${hostConfig.name}] Gagal memeriksa PowerShell/Hyper-V: ${cleanError(err)}`);
     }
   }
   console.log('  Tekan Ctrl+C untuk menghentikan server.');
   console.log('');
 
-  const { handler, close: closeApp } = createRequestHandler({ config, users, sessions, audit, manager, demo });
+  const { handler, close: closeApp } = createRequestHandler({ config, users, sessions, audit, manager });
   const server = http.createServer(handler);
   // Cukup panjang untuk operasi VM (restart/checkpoint), tetap terbatas.
   server.requestTimeout = 15 * 60 * 1000;

@@ -40,7 +40,6 @@ function setupStaticServer() {
     sessions: { get: () => null, destroy() {}, cleanup() {} },
     audit,
     manager,
-    demo: false,
     publicDir,
   });
 

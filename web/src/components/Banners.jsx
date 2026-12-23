@@ -4,39 +4,36 @@ import { VStack } from '@astryxdesign/core/Layout';
 import { Eye } from 'lucide-react';
 import { useStoreSelector } from './useStoreState.js';
 
-const selectDemo = (state) => Boolean(state.demo || state.state.demo);
 const selectAgentError = (state) => (!state.state.agentOk && state.state.agentError) || null;
 const selectRole = (state) => state.me?.role || '';
+const selectSelectedHostName = (state) => {
+  if (!state.hosts || state.hosts.length <= 1) return '';
+  const host = state.hosts.find((h) => h.id === state.selectedHostId);
+  return host?.name || '';
+};
 
 export default memo(function Banners() {
-  const demo = useStoreSelector(selectDemo);
   const agentError = useStoreSelector(selectAgentError);
   const role = useStoreSelector(selectRole);
+  const hostName = useStoreSelector(selectSelectedHostName);
   const showAgent = Boolean(agentError);
   const showViewer = role === 'viewer';
-  if (!showAgent && !demo && !showViewer) return null;
+  if (!showAgent && !showViewer) return null;
 
   return (
     <VStack gap={2}>
       {showAgent ? (
         <Banner
           status="error"
-          title="Hyper-V tidak dapat diakses."
+          title={hostName ? `Hyper-V tidak dapat diakses (${hostName})` : 'Hyper-V tidak dapat diakses'}
           description={agentError}
-        />
-      ) : null}
-      {demo ? (
-        <Banner
-          status="info"
-          title="Mode Demo."
-          description="Data VM di bawah adalah tiruan untuk mencoba tampilan, tidak ada VM sungguhan yang berubah. Jalankan tanpa --demo (dan sebagai Administrator) untuk mengelola Hyper-V asli."
         />
       ) : null}
       {showViewer ? (
         <Banner
           status="info"
-          icon={<Eye size={18} />}
-          title="Mode lihat saja."
+          icon={<Eye size={16} />}
+          title="Mode lihat saja"
           description="Akun Anda (viewer) hanya dapat memantau status VM dan aktivitas. Semua tombol kendali disembunyikan."
         />
       ) : null}

@@ -60,6 +60,19 @@ function normalizeVm(vm) {
   };
 }
 
+function normalizeStorageVolume(volume) {
+  const total = Math.max(0, Number(volume?.total) || 0);
+  const freeRaw = Number(volume?.free);
+  const free = total > 0 ? Math.min(total, Math.max(0, Number.isFinite(freeRaw) ? freeRaw : 0)) : 0;
+  return {
+    name: String(volume?.name ?? ''),
+    label: String(volume?.label ?? ''),
+    total,
+    free,
+    used: total > 0 ? total - free : 0,
+  };
+}
+
 export function normalizeSnapshot(data) {
   const hostRaw = data?.host || {};
   const host = {
@@ -72,6 +85,10 @@ export function normalizeSnapshot(data) {
     memoryFree: num(hostRaw.memoryFree),
     lastBootUpTime: hostRaw.lastBootUpTime ? String(hostRaw.lastBootUpTime) : null,
     vmmsStatus: String(hostRaw.vmmsStatus ?? ''),
+    // Fallback array kosong agar UI menyembunyikan ringkasan storage dengan sopan.
+    storage: toArray(hostRaw.storage)
+      .filter((volume) => volume && Number(volume.total) > 0)
+      .map(normalizeStorageVolume),
   };
   return { host, vms: toArray(data?.vms).map(normalizeVm) };
 }
@@ -84,6 +101,11 @@ export function normalizeDetails(data) {
     checkpointType: String(data?.checkpointType ?? ''),
     automaticStartAction: String(data?.automaticStartAction ?? ''),
     automaticStopAction: String(data?.automaticStopAction ?? ''),
+    secureBoot: Boolean(data?.secureBoot),
+    secureBootTemplate: String(data?.secureBootTemplate ?? ''),
+    bootOrder: toArray(data?.bootOrder)
+      .map((device) => String(device ?? '').trim())
+      .filter(Boolean),
     disks: toArray(data?.disks).map((d) => ({
       controllerType: String(d?.controllerType ?? ''),
       controllerNumber: num(d?.controllerNumber),
@@ -495,10 +517,134 @@ function runOpsScript(scriptPath, payload, timeoutMs) {
   });
 }
 
+/**
+ * Menjalankan script PowerShell lokal yang di dalamnya memanggil host remote
+ * lewat WinRM (Invoke-Command). Payload/connection dikirim base64 agar tidak
+ * ada masalah quoting; password host tidak pernah ditulis ke log/argumen shell
+ * selain sebagai bagian dari base64 sementara proses.
+ */
+function runWinrmScript(winrmScript, connection, scriptPath, payload, timeoutMs, { write = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const connB64 = Buffer.from(JSON.stringify(connection || {}), 'utf8').toString('base64');
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+    const child = spawn(
+      POWERSHELL,
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        winrmScript,
+        '-ScriptPath',
+        scriptPath,
+        '-PayloadBase64',
+        payloadB64,
+        '-ConnectionBase64',
+        connB64,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+    let stdout = '';
+    let stderr = '';
+    let finished = false;
+
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      try {
+        child.kill();
+      } catch {}
+      if (write) {
+        reject(
+          new AgentError(
+            'INDETERMINATE',
+            'Operasi remote timeout, proses PowerShell dihentikan. Status operasi tidak pasti; verifikasi status VM sebelum mencoba lagi.',
+            { indeterminate: true },
+          ),
+        );
+      } else {
+        reject(new AgentError('TIMEOUT', 'Timeout menunggu host remote melalui WinRM.'));
+      }
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      if (stdout.length > 2_000_000) stdout = stdout.slice(-1_000_000);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4000);
+    });
+    child.on('error', (err) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      reject(new AgentError('INTERNAL', `Gagal menjalankan PowerShell: ${err.message}`));
+    });
+    child.on('close', (code, signal) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      let parsed = null;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const obj = JSON.parse(lines[i]);
+          if (obj && typeof obj === 'object') {
+            parsed = obj;
+            break;
+          }
+        } catch {}
+      }
+      if (!parsed) {
+        const detail = stderr.trim() || stdout.trim().slice(-600) || `kode ${code ?? signal ?? '?'}`;
+        reject(new AgentError('INTERNAL', `Operasi remote gagal dijalankan: ${detail}`));
+        return;
+      }
+      if (parsed.ok) {
+        resolve(parsed.data ?? {});
+      } else {
+        reject(new AgentError(parsed.code || 'INTERNAL', parsed.error || 'Operasi remote gagal.'));
+      }
+    });
+  });
+}
+
+class WinrmAgent {
+  constructor(connection, winrmScript, agentScript) {
+    this.connection = connection;
+    this.winrmScript = winrmScript;
+    this.agentScript = agentScript;
+    this.disposed = false;
+  }
+
+  async request(cmd, args, timeoutMs = 15000, options = {}) {
+    if (this.disposed) throw new AgentError('AGENT_EXITED', 'Server dihentikan.', { command: cmd });
+    const write = options.write != null ? Boolean(options.write) : cmd === 'action';
+    const data = await runWinrmScript(
+      this.winrmScript,
+      this.connection,
+      this.agentScript,
+      { id: 1, cmd, args },
+      timeoutMs,
+      { write },
+    );
+    return data;
+  }
+
+  dispose() {
+    this.disposed = true;
+  }
+}
+
 export class HyperVService {
-  constructor(scriptsDir) {
-    this.agent = new Agent(path.join(scriptsDir, 'agent.ps1'));
+  constructor(scriptsDir, options = {}) {
+    this.scriptsDir = scriptsDir;
+    this.agent = options.agent || new Agent(path.join(scriptsDir, 'agent.ps1'), options.agentOptions);
     this.opsScript = path.join(scriptsDir, 'ops.ps1');
+    this.runOps =
+      options.runOps || ((payload, timeoutMs, opts) => runOpsScript(this.opsScript, payload, timeoutMs, opts));
   }
 
   async ping() {
@@ -522,7 +668,35 @@ export class HyperVService {
       switchType: String(s?.switchType ?? ''),
       netAdapter: String(s?.netAdapter ?? ''),
       allowManagementOS: Boolean(s?.allowManagementOS),
+      notes: String(s?.notes ?? ''),
     }));
+  }
+
+  async netAdapters() {
+    const data = await this.agent.request('netadapters', {}, 15000);
+    return toArray(data).map((a) => ({
+      name: String(a?.name ?? ''),
+      interfaceDescription: String(a?.interfaceDescription ?? ''),
+      status: String(a?.status ?? ''),
+      linkSpeed: String(a?.linkSpeed ?? ''),
+      macAddress: String(a?.macAddress ?? ''),
+    }));
+  }
+
+  async createSwitch(spec) {
+    return this.runOps({ op: 'switch-create', ...spec }, 120000, { write: true });
+  }
+
+  async updateSwitch(name, config) {
+    return this.runOps({ op: 'switch-update', name, config }, 120000, { write: true });
+  }
+
+  async deleteSwitch(name) {
+    return this.runOps({ op: 'switch-delete', name }, 120000, { write: true });
+  }
+
+  async resizeDisk(vmName, disk) {
+    return this.runOps({ op: 'resize-disk', vmName, ...disk }, 300000, { write: true });
   }
 
   async action(vmName, action) {
@@ -530,24 +704,57 @@ export class HyperVService {
   }
 
   async gracefulRestart(vmName) {
-    return runOpsScript(this.opsScript, { op: 'restart', vmName, timeoutSec: 120 }, 240000);
+    return this.runOps({ op: 'restart', vmName, timeoutSec: 120 }, 240000, { write: true });
   }
 
   async checkpoint(op, { vmName, name, id }) {
     const payload = { op: `checkpoint-${op}`, vmName, name, id };
     const timeout = op === 'create' ? 300000 : 300000;
-    return runOpsScript(this.opsScript, payload, timeout);
+    return this.runOps(payload, timeout, { write: true });
   }
 
   async createVm(spec) {
-    return runOpsScript(this.opsScript, { op: 'create-vm', spec }, 180000);
+    return this.runOps({ op: 'create-vm', spec }, 180000, { write: true });
+  }
+
+  async updateVmConfig(vmName, config) {
+    return this.runOps({ op: 'config-vm', vmName, config }, 240000, { write: true });
   }
 
   async deleteVm(vmName, deleteVhds = false) {
-    return runOpsScript(this.opsScript, { op: 'delete-vm', vmName, deleteVhds: Boolean(deleteVhds) }, 120000);
+    return this.runOps({ op: 'delete-vm', vmName, deleteVhds: Boolean(deleteVhds) }, 120000, { write: true });
   }
 
   dispose() {
     this.agent.dispose();
+  }
+}
+
+function winrmConnection(hostConfig = {}) {
+  return {
+    computerName: String(hostConfig.computerName || ''),
+    useSsl: Boolean(hostConfig.useSsl),
+    ...(hostConfig.port ? { port: Number(hostConfig.port) } : {}),
+    ...(hostConfig.username ? { username: String(hostConfig.username) } : {}),
+    ...(hostConfig.password != null ? { password: String(hostConfig.password) } : {}),
+    ...(hostConfig.passwordEnv ? { passwordEnv: String(hostConfig.passwordEnv) } : {}),
+    ...(hostConfig.authentication ? { authentication: String(hostConfig.authentication) } : {}),
+  };
+}
+
+export class WinrmService extends HyperVService {
+  constructor(hostConfig, scriptsDir) {
+    const connection = winrmConnection(hostConfig);
+    const winrmScript = path.join(scriptsDir, 'winrm.ps1');
+    const agentScript = path.join(scriptsDir, 'agent.ps1');
+    const opsScript = path.join(scriptsDir, 'ops.ps1');
+    super(scriptsDir, {
+      agent: new WinrmAgent(connection, winrmScript, agentScript),
+      runOps: (payload, timeoutMs, opts = {}) =>
+        runWinrmScript(winrmScript, connection, opsScript, payload, timeoutMs, {
+          write: opts.write !== false,
+        }),
+    });
+    this.hostConfig = hostConfig;
   }
 }

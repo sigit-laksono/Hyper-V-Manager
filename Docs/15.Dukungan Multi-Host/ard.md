@@ -8,7 +8,7 @@
 ## Latar Belakang
 
 Project saat ini dikelola untuk **satu host lokal**:
-- `server.js` membuat satu `HyperVService` (atau `DemoService`) dan satu `Manager`.
+- `server.js` membuat satu `HyperVService` dan satu `Manager`.
 - Agent PowerShell memanggil modul Hyper-V lokal (`Import-Module Hyper-V`, `Get-VM`, dll).
 - Lock per-VM memakai nama VM lowercase; audit hanya mencatat target nama VM tanpa host.
 - Frontend menampilkan satu host (`/api/state` mengembalikan `host` dan `vms` datar), tanpa pemilih host.
@@ -21,7 +21,6 @@ Organisasi dengan beberapa server Hyper-V tidak bisa memantau/mengelola semuanya
 - Semua operasi (state, aksi, checkpoint, create/delete, details) sadar host.
 - Lock, audit, SSE, dan UI terisolasi/terlabel per host.
 - Konfigurasi single-host tetap kompatibel (tanpa konfigurasi tambahan, berperilaku seperti sekarang).
-- Demo mode bisa mensimulasikan lebih dari satu host untuk pengujian.
 
 ## Non-Tujuan
 
@@ -45,7 +44,7 @@ Organisasi dengan beberapa server Hyper-V tidak bisa memantau/mengelola semuanya
   - Pemilih host di TopBar/sidebar; tampilan ringkasan gabungan (opsional) dan daftar VM per host.
   - Drawer/modal/aksi mengirim hostId; URL menyertakan host (koordinasi milestone 11).
   - Indikator kesehatan tiap host (agentOk/agentError per host).
-- Test: dua host demo, isolasi lock, audit host, error satu host tidak mematikan host lain.
+- Test: dua service uji in-memory, isolasi lock, audit host, error satu host tidak mematikan host lain.
 
 **Tidak termasuk:**
 - Live migration/export/import antar host.
@@ -70,7 +69,7 @@ Contoh `config.json`:
 - Putuskan pendekatan koneksi remote secara eksplisit di awal implementasi (spike/POC).
 
 ### 2. Abstraksi service & manager
-- `createService(hostConfig)` mengembalikan `HyperVService` (baik lokal maupun remote) atau `DemoService` untuk mode demo multi-host.
+- `createService(hostConfig)` mengembalikan `HyperVService` (lokal) atau `WinrmService` (remote).
 - `HostContext` berisi `{ config, service, manager, audit }` atau audit tetap satu dengan field `host`.
 - `MultiHostManager`:
   - `start()` menjalankan manager tiap host independen (satu host lambat/error tidak memblokir host lain).
@@ -96,11 +95,10 @@ Contoh `config.json`:
 - TopBar menampilkan pemilih host (bila >1 host) + status koneksi host terpilih; indikator error per host di daftar.
 - Semua komponen yang memakai `state.state` diambil dari host terpilih; operasi mengirim `hostId`.
 - URL (milestone 11) menyertakan `?host=hv-02&vm=...`.
-- Mode demo: sediakan minimal 2 host tiruan untuk menguji pemilih dan isolasi.
 
 ### 6. Tahapan implementasi
 1. Spike koneksi remote (WinRM) + POC 1 command snapshot dari host kedua.
-2. Refactor backend ke `HostContext`/`MultiHostManager` + endpoint host + test dengan 2 DemoService.
+2. Refactor backend ke `HostContext`/`MultiHostManager` + endpoint host + test dengan 2 service uji in-memory.
 3. Frontend: pemilih host, state per host, aksi/URL.
 4. Hardening: isolasi error, pengujian beban, dokumentasi konfigurasi & keamanan WinRM.
 
@@ -111,14 +109,14 @@ Contoh `config.json`:
 | WinRM/kredensial rumit dan bervariasi | POC dulu, dokumentasikan prasyarat; pertimbangkan agent terpisah bila WinRM tidak andal |
 | Latensi remote memperlambat polling/aksi | Polling per host independen + timeout per host + interval dapat dikonfigurasi |
 | Satu host error memengaruhi host lain | Proses/manager per host, error terisolasi, UI menampilkan status per host |
-| Refactor besar merusak perilaku single-host | Pertahankan alias/config default; test integrasi single-host dan multi-host demo |
+| Refactor besar merusak perilaku single-host | Pertahankan alias/config default; test integrasi single-host dan multi-host |
 | Lock/audit tertukar antar host | Key lock menyertakan hostId; audit mencatat host; test isolasi |
 | Keamanan kredensial remote | Simpan di config dengan catatan izin akses, jangan pernah ditampilkan di API/UI/audit |
 
 ## Kriteria Penerimaan
 
 - Konfigurasi single-host lama tetap berjalan tanpa perubahan perilaku.
-- Dua host (minimal via dua `DemoService` atau satu lokal + satu remote) tampil di UI, masing-masing dengan state VM sendiri.
+- Dua host (lokal + remote atau dua host nyata) tampil di UI, masing-masing dengan state VM sendiri.
 - Aksi pada VM di host A hanya mengunci VM tersebut dan tidak memengaruhi VM bernama sama di host B.
 - Audit mencatat host untuk setiap aksi.
 - Kegagalan satu host tidak menghentikan polling/operasi host lain.

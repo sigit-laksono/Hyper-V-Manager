@@ -45,7 +45,7 @@ export default class ErrorBoundary extends Component {
               label="Muat Ulang"
               variant="primary"
               size="lg"
-              icon={<RefreshCw size={17} />}
+              icon={<RefreshCw size={16} />}
               onClick={() => window.location.reload()}
             />
           </VStack>
@@ -54,3 +54,4 @@ export default class ErrorBoundary extends Component {
     );
   }
 }
+

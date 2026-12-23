@@ -190,7 +190,6 @@ async function callApi({ service, method, url, body }) {
     },
     audit,
     manager,
-    demo: false,
   });
   return new Promise((resolve, reject) => {
     const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))];

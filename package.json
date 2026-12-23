@@ -7,7 +7,6 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "demo": "node server.js --demo",
     "user": "node cli.js user",
     "dev": "vite",
     "build": "vite build",
@@ -25,6 +24,8 @@
   "dependencies": {
     "@astryxdesign/core": "0.7.26",
     "@astryxdesign/theme-neutral": "0.7.26",
+    "@fontsource/ibm-plex-mono": "5.3.2",
+    "@fontsource/ibm-plex-sans": "5.3.1",
     "@stylexjs/stylex": "0.19.2",
     "lucide-react": "1.93.0",
     "react": "19.3.1",
