@@ -1,6 +1,10 @@
 import { EventEmitter } from 'node:events';
 import { VERSION } from './config.js';
 import {
+  createCloudInitConfig,
+  deriveCloudInitHostname,
+} from './cloud-init.js';
+import {
   METRICS_INTERVAL_MS,
   MetricsStore,
   parseRangeParam,
@@ -176,6 +180,15 @@ function indeterminateMessage(err, message) {
   return `${message} The outcome is unknown; check the VM state before trying again.`;
 }
 
+function toCloudInitUserError(err) {
+  if (err instanceof UserError) return err;
+  return new UserError(
+    err?.message || 'Invalid cloud-init settings.',
+    Number.isInteger(err?.status) ? err.status : 400,
+    { code: err?.code || 'INVALID_INPUT' },
+  );
+}
+
 export function validateCreateSpec(input) {
   if (!input || typeof input !== 'object') throw new UserError('Invalid VM data.', 400);
   const name = String(input.name ?? '').trim();
@@ -231,6 +244,30 @@ export function validateCreateSpec(input) {
     throw new UserError(`Image ID must be at most ${IMAGE_ID_MAX_LENGTH} characters.`, 400);
   }
   if (hasControlCharacter(imageId)) throw new UserError('Image ID contains characters that aren\'t allowed.', 400);
+
+  let cloudInit;
+  if (imageId) {
+    if (input.cloudInit === undefined || input.cloudInit === null) {
+      try {
+        cloudInit = createCloudInitConfig(
+          { hostname: deriveCloudInitHostname(name) },
+          name,
+          { requireAccess: false },
+        );
+      } catch (err) {
+        throw toCloudInitUserError(err);
+      }
+    } else {
+      try {
+        cloudInit = createCloudInitConfig(input.cloudInit, name);
+      } catch (err) {
+        throw toCloudInitUserError(err);
+      }
+    }
+  } else if (input.cloudInit !== undefined && input.cloudInit !== null) {
+    throw new UserError('Cloud-init settings are only available when deploying from an image.', 400);
+  }
+
   const switchName = String(input.switchName ?? '').trim();
   if (switchName.length > SWITCH_NAME_MAX_LENGTH) throw new UserError('Switch name is too long.', 400);
   const isoPath = String(input.isoPath ?? '').trim();
@@ -280,6 +317,7 @@ export function validateCreateSpec(input) {
     startAfterCreate: optionalBooleanField(input, 'startAfterCreate', 'Start after creation'),
   };
   if (imageId) spec.imageId = imageId;
+  if (cloudInit) spec.cloudInit = cloudInit;
   if (secureBoot !== undefined) spec.secureBoot = secureBoot;
   if (secureBootTemplate) spec.secureBootTemplate = secureBootTemplate;
   return spec;

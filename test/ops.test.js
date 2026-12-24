@@ -19,6 +19,7 @@ $global:HvMockState = @{
   Vms = @{}
   Snapshots = @{}
   Disks = @{}
+  DvdDrives = @{}
   Files = @{}
   VmHost = @{ VirtualHardDiskPath = 'D:\VMs'; VirtualMachinePath = 'D:\VMs' }
   StorageDrive = @{ DriveType = 3; VolumeName = 'VMs'; Size = 500GB; FreeSpace = 320GB }
@@ -87,6 +88,13 @@ function Get-VMHardDiskDrive {
   }
   $key = if ($VMSnapshot) { "snap:$($VMSnapshot.Id)" } else { "vm:$($VM.Name)" }
   $items = $global:HvMockState.Disks[$key]
+  if ($null -eq $items) { return @() }
+  return @($items | ForEach-Object { [pscustomobject]@{ Path = $_ } })
+}
+function Get-VMDvdDrive {
+  [CmdletBinding()] param($VM)
+  if ($null -eq $VM) { return @() }
+  $items = $global:HvMockState.DvdDrives[$VM.Name]
   if ($null -eq $items) { return @() }
   return @($items | ForEach-Object { [pscustomobject]@{ Path = $_ } })
 }
@@ -344,6 +352,25 @@ test('ops.ps1: delete-vm membatalkan penghapusan disk bersama sebelum Remove-VM'
   assert.deepEqual(calls.RemoveItem, []);
   assert.ok(calls.Vms.includes('VM-Target'));
   assert.equal(calls.Files['D:\\VMs\\Shared.vhdx'], true);
+});
+
+test('ops.ps1: delete-vm memakai DVD seed untuk membersihkan seed setelah rename', { skip }, () => {
+  const setup = `
+$global:HvMockState.VmHost.VirtualMachinePath = 'D:\\Hyper-V\\VMs'
+$global:HvMockState.VmHost.VirtualHardDiskPath = 'D:\\Hyper-V\\Virtual Hard Disks'
+Add-MockVm ([pscustomobject]@{ Name = 'VM-Renamed'; State = 'Off' })
+$global:HvMockState.Disks['vm:VM-Renamed'] = @()
+$global:HvMockState.DvdDrives['VM-Renamed'] = @('D:\\Hyper-V\\CloudInit\\VM-Old\\seed.iso')
+$global:HvMockState.Files['D:\\Hyper-V\\CloudInit\\VM-Old\\seed.iso'] = $true
+$global:HvMockState.Files['D:\\Hyper-V\\CloudInit\\VM-Old'] = $true
+$global:HvMockState.Files['D:\\Hyper-V\\CloudInit\\VM-Renamed'] = $false
+`;
+  const { result, calls } = runOps(setup, { op: 'delete-vm', vmName: 'VM-Renamed', deleteVhds: false });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(calls.RemoveItem, [
+    'D:\\Hyper-V\\CloudInit\\VM-Old\\seed.iso',
+    'D:\\Hyper-V\\CloudInit\\VM-Old',
+  ]);
 });
 
 test('ops.ps1: delete-vm tanpa deleteVhds tetap menghapus VM walau disk dipakai bersama', { skip }, () => {

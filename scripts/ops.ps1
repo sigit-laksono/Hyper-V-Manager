@@ -419,6 +419,202 @@ function Resolve-ImageById([string]$Id) {
   return $match[0]
 }
 
+function Get-ManagedCloudInitRoot {
+  $vmHost = Get-VMHost -ErrorAction Stop
+  $root = Get-ManagedStorageRoot -VmPath ([string]$vmHost.VirtualMachinePath) -VhdPath ([string]$vmHost.VirtualHardDiskPath)
+  if ([string]::IsNullOrWhiteSpace($root)) { return '' }
+  return (Join-Path -Path $root -ChildPath 'CloudInit')
+}
+
+function Initialize-CloudInitIsoWriter {
+  if ('HyperVWebManager.CloudInitIsoWriter' -as [type]) { return }
+  $source = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+namespace HyperVWebManager {
+  [ComImport, Guid("0000000c-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  public interface ICloudInitStream {
+    void Read(IntPtr pv, int cb, IntPtr pcbRead);
+    void Write(IntPtr pv, int cb, IntPtr pcbWritten);
+    void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition);
+    void SetSize(long libNewSize);
+    void CopyTo(ICloudInitStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten);
+    void Commit(int grfCommitFlags);
+    void Revert();
+    void LockRegion(long libOffset, long cb, int dwLockType);
+    void UnlockRegion(long libOffset, long cb, int dwLockType);
+    void Stat(IntPtr pstatstg, int grfStatFlag);
+    void Clone(out ICloudInitStream ppstm);
+  }
+
+  public static class CloudInitIsoWriter {
+    public static void Save(object comStream, string path) {
+      IntPtr unk = Marshal.GetIUnknownForObject(comStream);
+      try {
+        ICloudInitStream stream = (ICloudInitStream)Marshal.GetTypedObjectForIUnknown(unk, typeof(ICloudInitStream));
+        using (FileStream output = File.Create(path)) {
+          const int size = 65536;
+          IntPtr buffer = Marshal.AllocHGlobal(size);
+          IntPtr p = Marshal.AllocHGlobal(4);
+          try {
+            byte[] managed = new byte[size];
+            while (true) {
+              stream.Read(buffer, size, p);
+              int read = Marshal.ReadInt32(p);
+              if (read <= 0) break;
+              Marshal.Copy(buffer, managed, 0, read);
+              output.Write(managed, 0, read);
+            }
+          } finally {
+            Marshal.FreeHGlobal(p);
+            Marshal.FreeHGlobal(buffer);
+          }
+        }
+      } finally {
+        Marshal.Release(unk);
+      }
+    }
+  }
+}
+'@
+  try {
+    Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
+  } catch {
+    throw (New-OpsError -Code 'INTERNAL' -Message "Komponen pembuat ISO cloud-init tidak dapat dimuat: $($_.Exception.Message)")
+  }
+}
+
+function Remove-CloudInitSeedArtifacts([string]$Directory, [string]$IsoPath) {
+  if (-not [string]::IsNullOrWhiteSpace($IsoPath) -and (Test-Path -LiteralPath $IsoPath -PathType Leaf)) {
+    try { Remove-Item -LiteralPath $IsoPath -Force -ErrorAction Stop } catch {}
+  }
+  if (-not [string]::IsNullOrWhiteSpace($Directory) -and (Test-Path -LiteralPath $Directory -PathType Container)) {
+    try { Remove-Item -LiteralPath $Directory -Force -ErrorAction Stop } catch {}
+  }
+}
+
+function New-CloudInitSeedIso([string]$CloudInitRoot, [string]$VmName, $Seed) {
+  if ([string]::IsNullOrWhiteSpace($CloudInitRoot)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Root penyimpanan terkelola wajib diisi untuk membuat seed cloud-init.')
+  }
+  if ($null -eq $Seed) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Data seed cloud-init wajib diisi.')
+  }
+  foreach ($field in @('metaData', 'userData', 'networkConfig')) {
+    if (-not (Test-HasField $Seed $field)) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message "Seed cloud-init tidak memiliki field '$field'.")
+    }
+  }
+  $metaData = [string]$Seed.metaData
+  $userData = [string]$Seed.userData
+  $networkConfig = [string]$Seed.networkConfig
+  if ([string]::IsNullOrWhiteSpace($userData) -or -not $userData.StartsWith('#cloud-config')) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'User-data cloud-init tidak valid.')
+  }
+  if ($metaData.Length -gt 8192 -or $networkConfig.Length -gt 8192 -or $userData.Length -gt 65536) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Data seed cloud-init terlalu besar.')
+  }
+
+  $rootFull = [System.IO.Path]::GetFullPath($CloudInitRoot).TrimEnd('\')
+  $seedDir = [System.IO.Path]::GetFullPath((Join-Path -Path $rootFull -ChildPath $VmName))
+  if (-not $seedDir.StartsWith($rootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Lokasi seed cloud-init tidak valid.')
+  }
+  if ($seedDir.Length -gt $Limits.StoragePathMax) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Lokasi seed cloud-init terlalu panjang (maksimal $($Limits.StoragePathMax) karakter).")
+  }
+  $seedFile = Join-Path -Path $seedDir -ChildPath 'seed.iso'
+  $sourceDir = Join-Path -Path $seedDir -ChildPath ('.cidata-' + [guid]::NewGuid().ToString('N'))
+  $tempIso = Join-Path -Path $seedDir -ChildPath ('.seed-' + [guid]::NewGuid().ToString('N') + '.iso')
+  $seedExistedBefore = Test-Path -LiteralPath $seedFile -PathType Leaf
+
+  Resolve-StorageDirectory -Path $rootFull
+  Resolve-StorageDirectory -Path $seedDir
+  try {
+    New-Item -ItemType Directory -Path $sourceDir -Force -ErrorAction Stop | Out-Null
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText((Join-Path -Path $sourceDir -ChildPath 'meta-data'), $metaData, $utf8)
+    [System.IO.File]::WriteAllText((Join-Path -Path $sourceDir -ChildPath 'user-data'), $userData, $utf8)
+    [System.IO.File]::WriteAllText((Join-Path -Path $sourceDir -ChildPath 'network-config'), $networkConfig, $utf8)
+
+    Initialize-CloudInitIsoWriter
+    $fsi = $null
+    try {
+      $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+      $fsi.FileSystemsToCreate = 3
+      $fsi.VolumeName = 'cidata'
+      $fsi.Root.AddTree($sourceDir, $false)
+      $resultImage = $fsi.CreateResultImage()
+      [HyperVWebManager.CloudInitIsoWriter]::Save($resultImage.ImageStream, $tempIso)
+    } catch {
+      throw (New-OpsError -Code 'INTERNAL' -Message "Seed ISO cloud-init tidak dapat dibuat: $($_.Exception.Message)")
+    } finally {
+      if ($null -ne $fsi) {
+        try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($fsi) | Out-Null } catch {}
+      }
+    }
+    if (-not (Test-Path -LiteralPath $tempIso -PathType Leaf)) {
+      throw (New-OpsError -Code 'INTERNAL' -Message 'Seed ISO cloud-init tidak terbentuk.')
+    }
+    Move-Item -LiteralPath $tempIso -Destination $seedFile -Force -ErrorAction Stop
+  } catch {
+    if ($_.Exception.Data['OpsCode']) { throw }
+    throw (New-OpsError -Code 'INTERNAL' -Message "Seed cloud-init tidak dapat disiapkan: $($_.Exception.Message)")
+  } finally {
+    if (Test-Path -LiteralPath $sourceDir -PathType Container) {
+      try { Remove-Item -LiteralPath $sourceDir -Recurse -Force -ErrorAction Stop } catch {}
+    }
+    if (Test-Path -LiteralPath $tempIso -PathType Leaf) {
+      try { Remove-Item -LiteralPath $tempIso -Force -ErrorAction Stop } catch {}
+    }
+  }
+
+  return [ordered]@{
+    directory     = $seedDir
+    isoPath       = $seedFile
+    existedBefore = [bool]$seedExistedBefore
+  }
+}
+
+function Get-CloudInitSeedLocations($Vm, [string]$VmName) {
+  $cloudInitRoot = ''
+  try { $cloudInitRoot = Get-ManagedCloudInitRoot } catch { return @() }
+  if ([string]::IsNullOrWhiteSpace($cloudInitRoot)) { return @() }
+  $rootFull = [System.IO.Path]::GetFullPath($cloudInitRoot).TrimEnd('\')
+  $directories = [System.Collections.Generic.List[string]]::new()
+
+  if ($null -ne $Vm) {
+    try {
+      foreach ($dvd in @(Get-VMDvdDrive -VM $Vm -ErrorAction Stop)) {
+        if (-not $dvd.Path) { continue }
+        $dvdPath = [string]$dvd.Path
+        if ([System.IO.Path]::GetFileName($dvdPath) -ine 'seed.iso') { continue }
+        $candidate = [System.IO.Path]::GetFullPath((Split-Path -Path $dvdPath -Parent))
+        if ($candidate.StartsWith($rootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+          $directories.Add($candidate)
+        }
+      }
+    } catch {}
+  }
+
+  $namedDir = [System.IO.Path]::GetFullPath((Join-Path -Path $rootFull -ChildPath $VmName))
+  if ($namedDir.StartsWith($rootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $directories.Add($namedDir)
+  }
+
+  $seen = @{}
+  $result = @()
+  foreach ($directory in $directories) {
+    $key = $directory.ToLowerInvariant()
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+    $result += $directory
+  }
+  return @($result)
+}
+
 $result = $null
 try {
   try {
@@ -644,6 +840,28 @@ try {
         $createSecureBootTemplate = 'MicrosoftUEFICertificateAuthority'
       }
 
+      $cloudSeed = $null
+      if (Test-HasField $spec 'cloudInit') {
+        if (-not $image) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Cloud-init hanya dapat digunakan untuk deployment dari image.')
+        }
+        if ($null -eq $spec.cloudInit) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Konfigurasi cloud-init tidak valid.')
+        }
+        $cloudSeed = $spec.cloudInit.seed
+        if ($null -eq $cloudSeed) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Seed cloud-init tidak valid.')
+        }
+        foreach ($seedField in @('metaData', 'userData', 'networkConfig')) {
+          if (-not (Test-HasField $cloudSeed $seedField)) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Seed cloud-init tidak memiliki field '$seedField'.")
+          }
+        }
+        if (([string]$cloudSeed.metaData).Length -gt 8192 -or ([string]$cloudSeed.networkConfig).Length -gt 8192 -or ([string]$cloudSeed.userData).Length -gt 65536) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Data seed cloud-init terlalu besar.')
+        }
+      }
+
       $vmHost = Get-VMHost -ErrorAction Stop
       $dir = ([string]$spec.storagePath).Trim()
       if ($dir.Length -gt $Limits.StoragePathMax) {
@@ -677,7 +895,13 @@ try {
 
       $vm = $null
       $vhdCreatedByOperation = $false
+      $seedInfo = $null
       try {
+        if ($cloudSeed) {
+          $cloudInitRoot = Get-ManagedCloudInitRoot
+          $seedInfo = New-CloudInitSeedIso -CloudInitRoot $cloudInitRoot -VmName $name -Seed $cloudSeed
+        }
+
         if ($image) {
           $vhdCreatedByOperation = $true
           Copy-Item -LiteralPath ([string]$image.path) -Destination $vhdFile -ErrorAction Stop
@@ -717,6 +941,10 @@ try {
           if ($gen -eq 2 -and $dvd) {
             try { Set-VMFirmware -VM $vm -FirstBootDevice $dvd -ErrorAction Stop } catch {}
           }
+        }
+
+        if ($seedInfo) {
+          Add-VMDvdDrive -VM $vm -Path ([string]$seedInfo.isoPath) -ErrorAction Stop
         }
 
         if ($startAfterCreate) {
@@ -762,6 +990,9 @@ try {
           } catch {
             $cleanupNote = ' File VHD tidak dapat dihapus; periksa dan hapus secara manual.'
           }
+        }
+        if ($seedInfo -and -not [bool]$seedInfo.existedBefore) {
+          Remove-CloudInitSeedArtifacts -Directory ([string]$seedInfo.directory) -IsoPath ([string]$seedInfo.isoPath)
         }
         throw (New-OpsError -Code $failureCode -Message "Gagal membuat VM: $original$cleanupNote")
       }
@@ -1155,7 +1386,11 @@ try {
           foreach ($path in @(Get-VmAndSnapshotDiskPaths $vm $false)) { $files.Add($path) }
         } catch {}
       }
+      $seedLocations = @(Get-CloudInitSeedLocations -Vm $vm -VmName $vmName)
       Remove-VM -VM $vm -Force -Confirm:$false -ErrorAction Stop
+      foreach ($seedDir in @($seedLocations)) {
+        Remove-CloudInitSeedArtifacts -Directory $seedDir -IsoPath (Join-Path -Path $seedDir -ChildPath 'seed.iso')
+      }
 
       $deletedFiles = 0
       $failedFiles = @()

@@ -17,6 +17,10 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { Camera, Plus, Trash2 } from 'lucide-react';
 import { store } from '../store.js';
 import {
+  deriveCloudInitHostname,
+  validateCloudInitForm,
+} from '../cloudInit.js';
+import {
   AUTOMATIC_START_OPTIONS,
   AUTOMATIC_STOP_OPTIONS,
   BOOT_DEVICE_OPTIONS,
@@ -138,6 +142,10 @@ function CreateVmDialog({ state }) {
   const [vmName, setVmName] = useState('');
   const [imageId, setImageId] = useState(modal.imageId || '');
   const [imageTouched, setImageTouched] = useState(Boolean(modal.imageId));
+  const [hostname, setHostname] = useState('');
+  const [hostnameTouched, setHostnameTouched] = useState(false);
+  const [username, setUsername] = useState('ubuntu');
+  const [sshKeyText, setSshKeyText] = useState('');
   const [generation, setGeneration] = useState('2');
   const [cpuCount, setCpuCount] = useState(defaultCpu);
   const [memoryMB, setMemoryMB] = useState(4096);
@@ -194,6 +202,11 @@ function CreateVmDialog({ state }) {
     setDiskGB((prev) => Math.max(Number(prev) || 0, image.diskSizeGB || 60));
     setIsoPath('');
   }, [imageId, images.list]);
+
+  useEffect(() => {
+    if (hostnameTouched) return;
+    setHostname(vmName.trim() ? deriveCloudInitHostname(vmName) : '');
+  }, [vmName, hostnameTouched]);
 
   function handleImageChange(value) {
     setImageTouched(true);
@@ -272,6 +285,21 @@ function CreateVmDialog({ state }) {
       store.setModalError(dynamicMessage);
       return;
     }
+    let cloudInit = null;
+    if (selectedImage) {
+      const cloudInitResult = validateCloudInitForm({
+        vmName: name,
+        hostname,
+        username,
+        sshKeyText,
+      });
+      if (cloudInitResult.error) {
+        store.setModalError(cloudInitResult.error);
+        return;
+      }
+      cloudInit = cloudInitResult.values;
+      setHostname(cloudInit.hostname);
+    }
     const payload = {
       name,
       generation: selectedImage ? 2 : Number(generation),
@@ -284,6 +312,7 @@ function CreateVmDialog({ state }) {
       isoPath: selectedImage ? '' : isoPath.trim(),
       startAfterCreate: Boolean(startAfterCreate),
     };
+    if (cloudInit) payload.cloudInit = cloudInit;
     if (dynamicMemory) {
       payload.memoryMinMB = Number(memoryMinMB);
       payload.memoryMaxMB = Number(memoryMaxMB);
@@ -302,6 +331,7 @@ function CreateVmDialog({ state }) {
   }
 
   const advancedSummary = [
+    selectedImage ? 'Cloud-init' : null,
     dynamicMemory ? 'Dynamic memory' : null,
     generation === '2' ? (secureBoot ? 'Secure Boot on' : 'Secure Boot off') : null,
   ]
@@ -314,7 +344,7 @@ function CreateVmDialog({ state }) {
       onOpenChange={(open) => {
         if (!open) close();
       }}
-      width={600}
+      width={680}
       purpose="form"
     >
       <Layout
@@ -329,51 +359,112 @@ function CreateVmDialog({ state }) {
         content={
           <LayoutContent>
             <form id="create-form" onSubmit={handleSubmit} noValidate>
-              <VStack gap={4}>
+              <VStack gap={5}>
                 {modal.error ? <Banner status="error" title={modal.error} /> : null}
 
-                <Selector
-                  label="Image"
-                  value={imageId}
-                  onChange={handleImageChange}
-                  options={imageOptions}
-                  isLoading={images.loading && !images.loaded}
-                  description="Start from a prepared disk image, or choose a blank disk."
-                />
-                {images.error ? (
-                  <Banner
-                    status="error"
-                    title="Couldn't load images"
-                    endContent={
-                      <Button
-                        label="Retry"
-                        variant="ghost"
-                        size="sm"
-                        isLoading={images.loading}
-                        onClick={() => store.loadImages()}
-                      />
-                    }
+                <FormSection title="Source">
+                  <Selector
+                    label="Image"
+                    value={imageId}
+                    onChange={handleImageChange}
+                    options={imageOptions}
+                    isLoading={images.loading && !images.loaded}
+                    description="Start from a prepared disk image, or choose a blank disk."
                   />
-                ) : null}
+                  {images.error ? (
+                    <Banner
+                      status="error"
+                      title="Couldn't load images"
+                      description={images.error}
+                      endContent={
+                        <Button
+                          label="Retry"
+                          variant="ghost"
+                          size="sm"
+                          isLoading={images.loading}
+                          onClick={() => store.loadImages()}
+                        />
+                      }
+                    />
+                  ) : null}
+                  {selectedImage ? (
+                    <Text type="supporting">
+                      {`A new disk will be copied from ${selectedImage.name}. The master image is not changed.`}
+                    </Text>
+                  ) : null}
+                </FormSection>
+
+                <FormSection title="Identity">
+
+                  <TextInput
+                    ref={nameRef}
+                    label="Name"
+                    value={vmName}
+                    onChange={setVmName}
+                    placeholder="Web-Server-02"
+                    maxLength={100}
+                    autoComplete="off"
+                    hasSpellCheck={false}
+                    isRequired
+                    width="100%"
+                  />
+
+                  {selectedImage ? (
+                    <TextInput
+                      label="Hostname"
+                      value={hostname}
+                      onChange={(value) => {
+                        setHostnameTouched(true);
+                        setHostname(value);
+                      }}
+                      placeholder="web-server-02"
+                      maxLength={63}
+                      autoComplete="off"
+                      hasSpellCheck={false}
+                      isRequired
+                      description="Lowercase letters, digits, and hyphens. This becomes the guest hostname."
+                      width="100%"
+                    />
+                  ) : null}
+                </FormSection>
+
                 {selectedImage ? (
-                  <Text type="supporting">
-                    {`A new disk will be copied from ${selectedImage.name}.`}
-                  </Text>
+                  <FormSection title="Linux access">
+                    <Banner
+                      status="info"
+                      title="Cloud-init configures the first boot"
+                      description="A sudo user is created with your SSH public key. SSH password login is disabled."
+                    />
+                    <TextInput
+                      label="Username"
+                      value={username}
+                      onChange={setUsername}
+                      placeholder="ubuntu"
+                      maxLength={32}
+                      autoComplete="off"
+                      hasSpellCheck={false}
+                      isRequired
+                      description="The Linux account used to sign in over SSH."
+                      width="100%"
+                    />
+                    <TextArea
+                      label="SSH public key"
+                      value={sshKeyText}
+                      onChange={setSshKeyText}
+                      placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... you@example.com"
+                      rows={4}
+                      maxLength={20000}
+                      hasSpellCheck={false}
+                      autoComplete="off"
+                      isRequired
+                      description="Paste the contents of your .pub file. Multiple keys can be placed on separate lines."
+                      width="100%"
+                    />
+                  </FormSection>
                 ) : null}
 
-                <TextInput
-                  ref={nameRef}
-                  label="Name"
-                  value={vmName}
-                  onChange={setVmName}
-                  placeholder="Web-Server-02"
-                  maxLength={100}
-                  autoComplete="off"
-                  hasSpellCheck={false}
-                  width="100%"
-                />
-
-                <Grid columns={{ minWidth: 150, max: 2 }} gap={3}>
+                <FormSection title="Resources">
+                  <Grid columns={{ minWidth: 150, max: 2 }} gap={3}>
                   <Selector
                     label="Generation"
                     value={generation}
@@ -409,30 +500,39 @@ function CreateVmDialog({ state }) {
                     max={65536}
                     step={1}
                   />
-                </Grid>
+                  </Grid>
+                </FormSection>
 
-                <Selector
-                  label="Network"
-                  value={switchName}
-                  onChange={setSwitchName}
-                  options={switchOptions}
-                  isLoading={sw.loading && !sw.loaded}
-                />
-                {sw.error ? (
-                  <Banner
-                    status="error"
-                    title="Couldn't load virtual switches"
-                    endContent={
-                      <Button
-                        label="Retry"
-                        variant="ghost"
-                        size="sm"
-                        isLoading={sw.loading}
-                        onClick={() => store.loadSwitches()}
-                      />
+                <FormSection title="Network">
+                  <Selector
+                    label="Virtual switch"
+                    value={switchName}
+                    onChange={setSwitchName}
+                    options={switchOptions}
+                    isLoading={sw.loading && !sw.loaded}
+                    description={
+                      selectedImage
+                        ? 'The guest requests an IPv4 address with DHCP.'
+                        : 'Choose a switch, or leave the VM disconnected.'
                     }
                   />
-                ) : null}
+                  {sw.error ? (
+                    <Banner
+                      status="error"
+                      title="Couldn't load virtual switches"
+                      description={sw.error}
+                      endContent={
+                        <Button
+                          label="Retry"
+                          variant="ghost"
+                          size="sm"
+                          isLoading={sw.loading}
+                          onClick={() => store.loadSwitches()}
+                        />
+                      }
+                    />
+                  ) : null}
+                </FormSection>
 
                 {!selectedImage ? (
                   <TextInput
@@ -448,7 +548,7 @@ function CreateVmDialog({ state }) {
 
                 <Text type="supporting">
                   {selectedImage
-                    ? 'The image is copied to a new virtual disk. Existing image files are not changed.'
+                    ? 'The VM receives a per-VM cloud-init seed ISO. It is stored beside Images and removed with the VM.'
                     : 'VM configuration and virtual disk use the host default storage.'}
                 </Text>
 
@@ -529,7 +629,7 @@ function CreateVmDialog({ state }) {
           <LayoutFooter>
             <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
               <CheckboxInput
-                label="Start after creation"
+                label={selectedImage ? 'Start and provision after creation' : 'Start after creation'}
                 value={startAfterCreate}
                 onChange={setStartAfterCreate}
               />
@@ -538,7 +638,7 @@ function CreateVmDialog({ state }) {
                 <Button
                   type="submit"
                   form="create-form"
-                  label="Create VM"
+                  label={selectedImage ? 'Deploy VM' : 'Create VM'}
                   variant="primary"
                   icon={<Plus size={16} />}
                   isLoading={busy}
