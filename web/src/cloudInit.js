@@ -1,5 +1,7 @@
 export const CLOUD_INIT_HOSTNAME_MAX_LENGTH = 63;
 export const CLOUD_INIT_USERNAME_MAX_LENGTH = 32;
+export const CLOUD_INIT_PASSWORD_MIN_LENGTH = 8;
+export const CLOUD_INIT_PASSWORD_MAX_LENGTH = 200;
 export const CLOUD_INIT_SSH_KEY_MAX_LENGTH = 2000;
 export const CLOUD_INIT_SSH_KEY_MAX_COUNT = 10;
 
@@ -51,6 +53,30 @@ export function isValidCloudInitUsername(value) {
   );
 }
 
+export function generateCloudInitPassword(length = 16) {
+  const size = Math.max(CLOUD_INIT_PASSWORD_MIN_LENGTH, Math.floor(Number(length) || 16));
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const digits = '23456789';
+  const all = `${lower}${upper}${digits}`;
+  if (!globalThis.crypto?.getRandomValues) {
+    throw new Error('Secure password generation is not available in this browser.');
+  }
+  const bytes = new Uint8Array(size * 3);
+  globalThis.crypto.getRandomValues(bytes);
+  const chars = [
+    lower[bytes[0] % lower.length],
+    upper[bytes[1] % upper.length],
+    digits[bytes[2] % digits.length],
+  ];
+  for (let i = chars.length; i < size; i += 1) chars.push(all[bytes[i] % all.length]);
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = bytes[size + i] % (i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
 export function parseSshAuthorizedKeys(value) {
   const rawLines = Array.isArray(value) ? value : [value];
   const lines = [];
@@ -88,7 +114,15 @@ export function parseSshAuthorizedKeys(value) {
   return keys;
 }
 
-export function validateCloudInitForm({ vmName, hostname, username, sshKeyText }) {
+export function validateCloudInitForm({
+  vmName,
+  hostname,
+  username,
+  authMethod = 'password',
+  password = '',
+  passwordConfirm,
+  sshKeyText = '',
+}) {
   const host = normalizeCloudInitHostname(hostname) || deriveCloudInitHostname(vmName);
   if (!isValidCloudInitHostname(host)) {
     return {
@@ -103,20 +137,54 @@ export function validateCloudInitForm({ vmName, hostname, username, sshKeyText }
       values: null,
     };
   }
-  let sshAuthorizedKeys;
-  try {
-    sshAuthorizedKeys = parseSshAuthorizedKeys(sshKeyText);
-  } catch (err) {
-    return { error: err.message, values: null };
-  }
-  if (sshAuthorizedKeys.length === 0) {
+
+  const method = String(authMethod || 'password').toLowerCase();
+  if (method === 'ssh') {
+    let sshAuthorizedKeys;
+    try {
+      sshAuthorizedKeys = parseSshAuthorizedKeys(sshKeyText);
+    } catch (err) {
+      return { error: err.message, values: null };
+    }
+    if (sshAuthorizedKeys.length === 0) {
+      return {
+        error: 'Paste at least one SSH public key so you can sign in to the VM.',
+        values: null,
+      };
+    }
     return {
-      error: 'Paste at least one SSH public key so you can sign in to the VM.',
+      error: '',
+      values: { hostname: host, username: user, authMethod: 'ssh', sshAuthorizedKeys },
+    };
+  }
+  if (method !== 'password') {
+    return { error: 'Choose password or SSH public key authentication.', values: null };
+  }
+
+  if (typeof password !== 'string' || password.length < CLOUD_INIT_PASSWORD_MIN_LENGTH) {
+    return {
+      error: `Password must be at least ${CLOUD_INIT_PASSWORD_MIN_LENGTH} characters.`,
       values: null,
     };
   }
+  if (password.length > CLOUD_INIT_PASSWORD_MAX_LENGTH) {
+    return {
+      error: `Password must be at most ${CLOUD_INIT_PASSWORD_MAX_LENGTH} characters.`,
+      values: null,
+    };
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(password)) {
+    return { error: 'Password contains control characters.', values: null };
+  }
+  if (password.toLowerCase() === user.toLowerCase()) {
+    return { error: "Password can't be the same as the username.", values: null };
+  }
+  if (passwordConfirm !== undefined && password !== passwordConfirm) {
+    return { error: 'Password confirmation does not match.', values: null };
+  }
   return {
     error: '',
-    values: { hostname: host, username: user, sshAuthorizedKeys },
+    values: { hostname: host, username: user, authMethod: 'password', password },
   };
 }

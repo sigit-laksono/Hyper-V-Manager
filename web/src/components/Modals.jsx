@@ -17,7 +17,9 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { Camera, Plus, Trash2 } from 'lucide-react';
 import { store } from '../store.js';
 import {
+  CLOUD_INIT_PASSWORD_MIN_LENGTH,
   deriveCloudInitHostname,
+  generateCloudInitPassword,
   validateCloudInitForm,
 } from '../cloudInit.js';
 import {
@@ -146,6 +148,10 @@ function CreateVmDialog({ state }) {
   const [hostnameTouched, setHostnameTouched] = useState(false);
   const [username, setUsername] = useState('ubuntu');
   const [sshKeyText, setSshKeyText] = useState('');
+  const [useSshKey, setUseSshKey] = useState(false);
+  const [password, setPassword] = useState('');
+  const [passwordConfirm, setPasswordConfirm] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [generation, setGeneration] = useState('2');
   const [cpuCount, setCpuCount] = useState(defaultCpu);
   const [memoryMB, setMemoryMB] = useState(4096);
@@ -160,6 +166,17 @@ function CreateVmDialog({ state }) {
   const [startAfterCreate, setStartAfterCreate] = useState(true);
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
   const nameRef = useRef(null);
+
+  function handleGeneratePassword() {
+    try {
+      const next = generateCloudInitPassword(16);
+      setPassword(next);
+      setPasswordConfirm(next);
+      setShowPassword(true);
+    } catch (err) {
+      store.setModalError(err.message || "Couldn't generate a password.");
+    }
+  }
 
   const sw = state.switches;
   const images = state.images;
@@ -291,6 +308,9 @@ function CreateVmDialog({ state }) {
         vmName: name,
         hostname,
         username,
+        authMethod: useSshKey ? 'ssh' : 'password',
+        password,
+        passwordConfirm,
         sshKeyText,
       });
       if (cloudInitResult.error) {
@@ -433,7 +453,11 @@ function CreateVmDialog({ state }) {
                     <Banner
                       status="info"
                       title="Cloud-init configures the first boot"
-                      description="A sudo user is created with your SSH public key. SSH password login is disabled."
+                      description={
+                        useSshKey
+                          ? 'A sudo user is created with your SSH public key. SSH password login is disabled.'
+                          : 'A sudo user is created with the password you set. SSH password login is enabled.'
+                      }
                     />
                     <TextInput
                       label="Username"
@@ -447,19 +471,63 @@ function CreateVmDialog({ state }) {
                       description="The Linux account used to sign in over SSH."
                       width="100%"
                     />
-                    <TextArea
-                      label="SSH public key"
-                      value={sshKeyText}
-                      onChange={setSshKeyText}
-                      placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... you@example.com"
-                      rows={4}
-                      maxLength={20000}
-                      hasSpellCheck={false}
-                      autoComplete="off"
-                      isRequired
-                      description="Paste the contents of your .pub file. Multiple keys can be placed on separate lines."
-                      width="100%"
+                    <CheckboxInput
+                      label="Use SSH public key instead of password"
+                      value={useSshKey}
+                      onChange={setUseSshKey}
                     />
+                    {useSshKey ? (
+                      <TextArea
+                        label="SSH public key"
+                        value={sshKeyText}
+                        onChange={setSshKeyText}
+                        placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... you@example.com"
+                        rows={4}
+                        maxLength={20000}
+                        hasSpellCheck={false}
+                        autoComplete="off"
+                        isRequired
+                        description="Paste the contents of your .pub file. Multiple keys can be placed on separate lines."
+                        width="100%"
+                      />
+                    ) : (
+                      <VStack gap={3}>
+                        <TextInput
+                          label="Password"
+                          type={showPassword ? 'text' : 'password'}
+                          value={password}
+                          onChange={setPassword}
+                          autoComplete="new-password"
+                          hasSpellCheck={false}
+                          isRequired
+                          description={`Use this password for SSH and sudo. Minimum ${CLOUD_INIT_PASSWORD_MIN_LENGTH} characters.`}
+                          width="100%"
+                        />
+                        <TextInput
+                          label="Confirm password"
+                          type={showPassword ? 'text' : 'password'}
+                          value={passwordConfirm}
+                          onChange={setPasswordConfirm}
+                          autoComplete="new-password"
+                          hasSpellCheck={false}
+                          isRequired
+                          width="100%"
+                        />
+                        <HStack gap={3} vAlign="center" wrap="wrap">
+                          <Button
+                            label={password ? 'Regenerate password' : 'Generate password'}
+                            variant="secondary"
+                            size="sm"
+                            onClick={handleGeneratePassword}
+                          />
+                          <CheckboxInput
+                            label="Show password"
+                            value={showPassword}
+                            onChange={setShowPassword}
+                          />
+                        </HStack>
+                      </VStack>
+                    )}
                   </FormSection>
                 ) : null}
 

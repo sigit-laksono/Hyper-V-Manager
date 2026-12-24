@@ -30,7 +30,8 @@
     "@stylexjs/stylex": "0.19.2",
     "lucide-react": "1.93.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "sha512-crypt-ts": "^0.1.27"
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.26",

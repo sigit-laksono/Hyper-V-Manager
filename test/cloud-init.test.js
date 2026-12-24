@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   deriveCloudInitHostname,
+  hashCloudInitPassword,
   normalizeCloudInitHostname,
   normalizeCloudInitUsername,
   normalizeSshAuthorizedKeys,
@@ -48,6 +49,24 @@ test('cloud-init membentuk seed NoCloud dengan hostname, user, dan SSH key', () 
   assert.match(seed.networkConfig, /dhcp4: true/);
 });
 
+test('cloud-init membuat hash SHA-512 crypt untuk password tanpa menyimpan teks aslinya', () => {
+  const password = 'S3cure-Password!';
+  const passwordHash = hashCloudInitPassword(password);
+  assert.match(passwordHash, /^\$6\$[./0-9A-Za-z]{16}\$[./0-9A-Za-z]+$/);
+  assert.equal(passwordHash.includes(password), false);
+
+  const seed = renderCloudInitSeed({
+    hostname: 'web-server-02',
+    username: 'ubuntu',
+    passwordHash,
+  });
+  assert.match(seed.userData, /lock_passwd: false/);
+  assert.match(seed.userData, /chpasswd:/);
+  assert.match(seed.userData, /type: hash/);
+  assert.match(seed.userData, /ssh_pwauth: true/);
+  assert.equal(seed.userData.includes(password), false);
+});
+
 test('cloud-init menolak hostname, username, dan SSH key yang tidak valid', () => {
   assert.throws(() => normalizeCloudInitHostname('-bad'), /Hostname/);
   assert.throws(() => normalizeCloudInitUsername('1root'), /username/i);
@@ -69,6 +88,41 @@ test('validateCreateSpec melampirkan seed cloud-init untuk image', () => {
   assert.equal(spec.cloudInit.username, 'ubuntu');
   assert.deepEqual(spec.cloudInit.sshAuthorizedKeys, [key]);
   assert.match(spec.cloudInit.seed.userData, /ssh-ed25519/);
+});
+
+test('validateCreateSpec memakai password secara default dan tidak menyimpannya di spec', () => {
+  const password = 'S3cure-Password!';
+  const spec = validateCreateSpec({
+    ...validSpec(),
+    imageId: 'ubuntu-server-24.04-lts/disk.vhdx',
+    cloudInit: {
+      authMethod: 'password',
+      hostname: 'Web-Server-02',
+      username: 'ubuntu',
+      password,
+    },
+  });
+  assert.equal(spec.cloudInit.authMethod, 'password');
+  assert.deepEqual(spec.cloudInit.sshAuthorizedKeys, []);
+  assert.match(spec.cloudInit.seed.userData, /chpasswd:/);
+  assert.match(spec.cloudInit.seed.userData, /type: hash/);
+  assert.equal(JSON.stringify(spec).includes(password), false);
+});
+
+test('validateCreateSpec menolak password lemah', () => {
+  assert.throws(
+    () => validateCreateSpec({
+      ...validSpec(),
+      imageId: 'ubuntu-server-24.04-lts/disk.vhdx',
+      cloudInit: {
+        authMethod: 'password',
+        hostname: 'web-02',
+        username: 'ubuntu',
+        password: 'short',
+      },
+    }),
+    (err) => err.status === 400 && /at least 8/.test(err.message),
+  );
 });
 
 test('validateCreateSpec tetap mendukung image lama tanpa akses cloud-init', () => {
@@ -97,12 +151,14 @@ test('form Create VM memvalidasi hostname, username, dan SSH key', () => {
     vmName: 'Web-Server-02',
     hostname: 'web-server-02',
     username: 'ubuntu',
+    authMethod: 'ssh',
     sshKeyText: key,
   });
   assert.equal(result.error, '');
   assert.deepEqual(result.values, {
     hostname: 'web-server-02',
     username: 'ubuntu',
+    authMethod: 'ssh',
     sshAuthorizedKeys: [key],
   });
 
@@ -110,6 +166,7 @@ test('form Create VM memvalidasi hostname, username, dan SSH key', () => {
     vmName: 'Web-Server-02',
     hostname: 'web-server-02',
     username: 'ubuntu',
+    authMethod: 'ssh',
     sshKeyText: '',
   });
   assert.match(missingKey.error, /SSH public key/);
@@ -118,9 +175,46 @@ test('form Create VM memvalidasi hostname, username, dan SSH key', () => {
     vmName: 'Web-Server-02',
     hostname: '-bad',
     username: 'ubuntu',
+    authMethod: 'ssh',
     sshKeyText: key,
   });
   assert.match(badHost.error, /Hostname/);
+});
+
+test('form Create VM memvalidasi password dan confirmation', () => {
+  const password = 'S3cure-Password!';
+  const result = validateCloudInitForm({
+    vmName: 'Web-Server-02',
+    hostname: 'web-server-02',
+    username: 'ubuntu',
+    password,
+    passwordConfirm: password,
+  });
+  assert.equal(result.error, '');
+  assert.deepEqual(result.values, {
+    hostname: 'web-server-02',
+    username: 'ubuntu',
+    authMethod: 'password',
+    password,
+  });
+
+  const mismatch = validateCloudInitForm({
+    vmName: 'Web-Server-02',
+    hostname: 'web-server-02',
+    username: 'ubuntu',
+    password,
+    passwordConfirm: 'different',
+  });
+  assert.match(mismatch.error, /does not match/);
+
+  const weak = validateCloudInitForm({
+    vmName: 'Web-Server-02',
+    hostname: 'web-server-02',
+    username: 'ubuntu',
+    password: 'short',
+    passwordConfirm: 'short',
+  });
+  assert.match(weak.error, /at least 8/);
 });
 
 test('HyperVService meneruskan seed cloud-init ke operasi create-vm', async () => {

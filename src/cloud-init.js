@@ -1,5 +1,9 @@
+import { randomBytes } from 'node:crypto';
+import { sha512 } from 'sha512-crypt-ts';
 import {
   CLOUD_INIT_HOSTNAME_MAX_LENGTH,
+  CLOUD_INIT_PASSWORD_MAX_LENGTH,
+  CLOUD_INIT_PASSWORD_MIN_LENGTH,
   CLOUD_INIT_SSH_KEY_MAX_COUNT,
   CLOUD_INIT_SSH_KEY_MAX_LENGTH,
   CLOUD_INIT_USERNAME_MAX_LENGTH,
@@ -15,6 +19,9 @@ const SSH_KEY_TYPES = new Set([
   'sk-ssh-ed25519@openssh.com',
   'sk-ecdsa-sha2-nistp256@openssh.com',
 ]);
+const CRYPT_SALT_ALPHABET = './0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const CRYPT_SALT_LENGTH = 16;
+const SHA512_CRYPT_RE = /^\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]+$/;
 
 function invalid(message) {
   const err = new Error(message);
@@ -66,6 +73,33 @@ export function normalizeCloudInitUsername(value) {
     );
   }
   return username;
+}
+
+export function validateCloudInitPassword(value, username = '') {
+  if (typeof value !== 'string') throw invalid('Password must be text.');
+  const password = value;
+  if (password.length < CLOUD_INIT_PASSWORD_MIN_LENGTH) {
+    throw invalid(`Password must be at least ${CLOUD_INIT_PASSWORD_MIN_LENGTH} characters.`);
+  }
+  if (password.length > CLOUD_INIT_PASSWORD_MAX_LENGTH) {
+    throw invalid(`Password must be at most ${CLOUD_INIT_PASSWORD_MAX_LENGTH} characters.`);
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(password)) {
+    throw invalid('Password contains control characters.');
+  }
+  if (username && password.toLowerCase() === String(username).toLowerCase()) {
+    throw invalid("Password can't be the same as the username.");
+  }
+  return password;
+}
+
+export function hashCloudInitPassword(password) {
+  const value = validateCloudInitPassword(password);
+  const bytes = randomBytes(CRYPT_SALT_LENGTH);
+  let salt = '';
+  for (const byte of bytes) salt += CRYPT_SALT_ALPHABET[byte % CRYPT_SALT_ALPHABET.length];
+  return sha512.crypt(value, salt);
 }
 
 function parseSshPublicKey(line) {
@@ -123,12 +157,21 @@ export function renderCloudInitSeed({
   hostname,
   username = '',
   sshAuthorizedKeys = [],
+  passwordHash = '',
 } = {}) {
   const host = normalizeCloudInitHostname(hostname);
   const keys = normalizeSshAuthorizedKeys(sshAuthorizedKeys);
   const user = username ? normalizeCloudInitUsername(username) : '';
-  if (user && keys.length === 0) {
-    throw invalid('At least one SSH public key is required when creating a Linux user.');
+  const hash = String(passwordHash ?? '');
+  if (!user && hash) throw invalid('A Linux username is required when setting a password.');
+  if (user && keys.length === 0 && !hash) {
+    throw invalid('Choose a password or at least one SSH public key for the Linux user.');
+  }
+  if (keys.length > 0 && hash) {
+    throw invalid('Use either a password or an SSH public key, not both.');
+  }
+  if (hash && !SHA512_CRYPT_RE.test(hash)) {
+    throw invalid('Password hash must use SHA-512 crypt format.');
   }
 
   const userDataLines = [
@@ -147,15 +190,26 @@ export function renderCloudInitSeed({
       '    groups: [adm, sudo]',
       '    shell: /bin/bash',
       `    sudo: ${yamlString('ALL=(ALL) NOPASSWD:ALL')}`,
-      '    lock_passwd: true',
-      '    ssh_authorized_keys:',
+      `    lock_passwd: ${hash ? 'false' : 'true'}`,
     );
-    for (const key of keys) userDataLines.push(`      - ${yamlString(key)}`);
-    userDataLines.push(
-      'ssh_pwauth: false',
-      'runcmd:',
-      '  - [ systemctl, enable, --now, ssh ]',
-    );
+    if (keys.length > 0) {
+      userDataLines.push('    ssh_authorized_keys:');
+      for (const key of keys) userDataLines.push(`      - ${yamlString(key)}`);
+    }
+    if (hash) {
+      userDataLines.push(
+        'chpasswd:',
+        '  expire: false',
+        '  users:',
+        `    - name: ${yamlString(user)}`,
+        `      password: ${yamlString(hash)}`,
+        '      type: hash',
+        'ssh_pwauth: true',
+      );
+    } else {
+      userDataLines.push('ssh_pwauth: false');
+    }
+    userDataLines.push('runcmd:', '  - [ systemctl, enable, --now, ssh ]');
   }
   userDataLines.push('');
 
@@ -180,6 +234,21 @@ export function renderCloudInitSeed({
   };
 }
 
+function normalizeAuthMethod(value, input) {
+  if (value !== undefined && value !== null && String(value).trim() !== '') {
+    const method = String(value).trim().toLowerCase();
+    if (method === 'password') return 'password';
+    if (method === 'ssh' || method === 'sshkey' || method === 'ssh-key') return 'ssh';
+    throw invalid('Authentication method must be password or SSH public key.');
+  }
+  if (input.password !== undefined && input.password !== null && String(input.password) !== '') {
+    return 'password';
+  }
+  const keys = input.sshAuthorizedKeys ?? input.sshPublicKey;
+  if (Array.isArray(keys) ? keys.length > 0 : String(keys ?? '').trim() !== '') return 'ssh';
+  return 'password';
+}
+
 export function createCloudInitConfig(input, vmName, { requireAccess = true } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw invalid('Cloud-init settings must be an object.');
@@ -195,12 +264,30 @@ export function createCloudInitConfig(input, vmName, { requireAccess = true } = 
   }
 
   const username = normalizeCloudInitUsername(input.username);
+  const authMethod = normalizeAuthMethod(
+    input.authMethod ?? input.authMode,
+    input,
+  );
+
+  if (authMethod === 'password') {
+    const password = validateCloudInitPassword(input.password, username);
+    const passwordHash = hashCloudInitPassword(password);
+    const seed = renderCloudInitSeed({ hostname, username, passwordHash });
+    return {
+      hostname,
+      username,
+      authMethod,
+      sshAuthorizedKeys: [],
+      seed,
+    };
+  }
+
   const sshAuthorizedKeys = normalizeSshAuthorizedKeys(
     input.sshAuthorizedKeys ?? input.sshPublicKey ?? '',
   );
   if (sshAuthorizedKeys.length === 0) {
-    throw invalid('At least one SSH public key is required for image deployment.');
+    throw invalid('At least one SSH public key is required for SSH key authentication.');
   }
   const seed = renderCloudInitSeed({ hostname, username, sshAuthorizedKeys });
-  return { hostname, username, sshAuthorizedKeys, seed };
+  return { hostname, username, authMethod: 'ssh', sshAuthorizedKeys, seed };
 }
