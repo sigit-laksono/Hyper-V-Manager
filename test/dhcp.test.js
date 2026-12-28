@@ -108,6 +108,11 @@ class FakeSocket {
     setImmediate(() => callback?.());
   }
   setBroadcast(value) {
+    if (!this.bound) {
+      const err = new Error('setBroadcast EBADF');
+      err.code = 'EBADF';
+      throw err;
+    }
     this.broadcast = Boolean(value);
   }
   send(buf, offset, length, port, address, callback) {
@@ -247,6 +252,40 @@ function parseDhcpReply(buf) {
     options: parseReplyOptions(buf),
   };
 }
+
+test('DhcpServer: sender socket mengaktifkan broadcast setelah bind tanpa error', async () => {
+  const errors = [];
+  const sockets = [];
+  const server = new DhcpServer({
+    createSocket: (options) => {
+      const socket = new FakeSocket(options);
+      sockets.push(socket);
+      return socket;
+    },
+    logger: { error: (message) => errors.push(String(message)) },
+    resolveSwitchForMac: async () => 'Lab-Net',
+  });
+  await server.setPool({
+    switchName: 'Lab-Net',
+    ipAddress: '192.168.50.254',
+    prefixLength: 24,
+    rangeStart: '192.168.50.100',
+    rangeEnd: '192.168.50.110',
+    gateway: null,
+    dnsServers: [],
+    leaseSeconds: 3600,
+  });
+  await server.start();
+  const receiver = sockets[0];
+  receiver.emitMessage(buildClientPacket({ messageType: DHCP_MESSAGE.DISCOVER }));
+  await flush();
+  const sender = sockets.find((s) => s !== receiver);
+  assert.ok(sender);
+  assert.equal(sender.broadcast, true);
+  assert.equal(sender.sent.length, 1);
+  assert.deepEqual(errors, []);
+  server.stop();
+});
 
 test('DhcpServer: DISCOVER -> OFFER -> REQUEST -> ACK, lease tersimpan dan RELEASE menghapus', async () => {
   const { server, sockets } = makeServer();
@@ -478,6 +517,55 @@ test('DhcpServer: MAC tidak dikenal dan giaddr tidak nol tidak dijawab', async (
   await flush();
   assert.equal(server.getError(), null);
   assert.equal(receiver.sent.length, 0);
+  server.stop();
+});
+
+test('DhcpServer: renew unicast lewat sender socket diproses dan broadcast ganda tidak diduplikasi', async () => {
+  const { server, sockets } = makeServer();
+  await server.setPool({
+    switchName: 'Lab-Net',
+    ipAddress: '192.168.50.254',
+    prefixLength: 24,
+    rangeStart: '192.168.50.100',
+    rangeEnd: '192.168.50.110',
+    gateway: null,
+    dnsServers: [],
+    leaseSeconds: 600,
+  });
+  await server.start();
+  const receiver = sockets[0];
+  const discover = buildClientPacket({ messageType: DHCP_MESSAGE.DISCOVER });
+  receiver.emitMessage(discover);
+  await flush();
+  const sender = sockets.find((s) => s !== receiver);
+  assert.ok(sender);
+  assert.equal(sender.sent.length, 1);
+
+  // Paket broadcast yang sama tiba di kedua socket: hanya diproses sekali.
+  const secondDiscover = buildClientPacket({
+    messageType: DHCP_MESSAGE.DISCOVER,
+    xid: 0x22222222,
+  });
+  receiver.emitMessage(secondDiscover);
+  sender.emitMessage(secondDiscover);
+  await flush();
+  assert.equal(sender.sent.length, 2, 'broadcast ganda harus diabaikan');
+
+  // Renew dikirim unicast ke IP host sehingga hanya tiba di sender socket.
+  sender.emitMessage(
+    buildClientPacket({
+      messageType: DHCP_MESSAGE.REQUEST,
+      mac: MAC_A,
+      ciaddr: '192.168.50.100',
+      serverId: '192.168.50.254',
+      flags: 0,
+    }),
+  );
+  await flush();
+  assert.equal(sender.sent.length, 3);
+  const ack = parseDhcpReply(sender.sent[2].buf);
+  assert.equal(ack.options.get(53)[0], DHCP_MESSAGE.ACK);
+  assert.equal(sender.sent[2].address, '192.168.50.100');
   server.stop();
 });
 

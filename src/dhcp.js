@@ -256,6 +256,8 @@ export class DhcpServer {
     this.resolveSwitchForMac = resolveSwitchForMac;
     this.pools = new Map();
     this.senders = new Map();
+    this._receiverSeen = new Map();
+    this._senderSeen = new Map();
     this.receiver = null;
     this.receiverReady = false;
     this.receiverPromise = null;
@@ -307,6 +309,10 @@ export class DhcpServer {
     }
 
     this.pools.set(key, pool);
+    if (existing && existing.ipAddress !== pool.ipAddress) {
+      const stillUsed = [...this.pools.values()].some((item) => item.ipAddress === existing.ipAddress);
+      if (!stillUsed) this._closeSender(existing.ipAddress);
+    }
     if (this.started) await this._ensureReceiver();
     return pool;
   }
@@ -454,9 +460,7 @@ export class DhcpServer {
         finish();
       });
       socket.on('message', (msg) => {
-        this._handleMessage(msg).catch((err) => {
-          this.logger?.error?.(`[dhcp] Failed to handle packet: ${err?.message || err}`);
-        });
+        this._handleSocketPacket(msg, 'receiver');
       });
       try {
         socket.bind({ address: '0.0.0.0', port: DHCP_SERVER_PORT, exclusive: false }, () => {
@@ -511,12 +515,18 @@ export class DhcpServer {
         this.logger?.error?.(`[dhcp] Sender socket error (${ip}): ${err?.message || err}`);
         finish();
       });
+      socket.on('message', (msg) => {
+        this._handleSocketPacket(msg, 'sender');
+      });
       try {
-        socket.setBroadcast(true);
         socket.bind({ address: ip, port: DHCP_SERVER_PORT, exclusive: false }, () => {
           try {
             socket.setBroadcast(true);
-          } catch {}
+          } catch (err) {
+            this.logger?.error?.(
+              `[dhcp] Failed to enable broadcast on sender socket (${ip}): ${err?.message || err}`,
+            );
+          }
           finish();
         });
       } catch (err) {
@@ -527,6 +537,29 @@ export class DhcpServer {
     });
     await entry.ready;
     return entry.socket || this.receiver;
+  }
+
+  _handleSocketPacket(raw, source) {
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    const key = buf.toString('base64');
+    const now = Date.now();
+    const own = source === 'sender' ? this._senderSeen : this._receiverSeen;
+    const other = source === 'sender' ? this._receiverSeen : this._senderSeen;
+    for (const map of [own, other]) {
+      for (const [seenKey, seenAt] of map) {
+        if (now - seenAt > 1000) map.delete(seenKey);
+      }
+    }
+    // Broadcast DHCP packets arrive on both the 0.0.0.0 receiver and the
+    // per-address sender sockets on Windows; process each packet once.
+    if (other.has(key)) {
+      other.delete(key);
+      return;
+    }
+    own.set(key, now);
+    this._handleMessage(buf).catch((err) => {
+      this.logger?.error?.(`[dhcp] Failed to handle packet: ${err?.message || err}`);
+    });
   }
 
   async _handleMessage(raw) {
