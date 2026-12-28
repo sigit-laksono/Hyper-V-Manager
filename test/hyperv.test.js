@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Agent, AgentError, normalizeSnapshot, normalizeDetails } from '../src/hyperv.js';
+import { Agent, AgentError, HyperVService, normalizeSnapshot, normalizeDetails } from '../src/hyperv.js';
 import { createFakeChild } from './helpers.js';
 
 test('normalizeSnapshot mengisi default dan menormalkan host, VM, serta adapter', () => {
@@ -207,4 +207,108 @@ test('normalizeSnapshot mengubah satu objek storage menjadi array', () => {
     free: 40,
     used: 60,
   });
+});
+
+test('HyperVService menormalkan daftar switch dengan hostAdapter dan menjalankan konfigurasi host network', async () => {
+  const requests = [];
+  const opsCalls = [];
+  const service = new HyperVService('scripts', {
+    agent: {
+      request: async (cmd, args, timeoutMs) => {
+        requests.push({ cmd, args, timeoutMs });
+        if (cmd === 'switches') {
+          return [
+            {
+              name: 'Lab-Net',
+              switchType: 'Internal',
+              netAdapter: '',
+              allowManagementOS: true,
+              notes: 'lab',
+              hostAdapter: {
+                name: 'vEthernet (Lab-Net)',
+                interfaceIndex: '12',
+                status: 'Up',
+                macAddress: '00-15-5D-00-00-12',
+                ipAddress: '192.168.50.1',
+                prefixLength: '24',
+                isApipa: false,
+                addresses: [{ address: '192.168.50.1', prefixLength: '24', origin: 'Manual' }],
+                gateway: '',
+                dnsServers: ['1.1.1.1', 2],
+                dhcpEnabled: 0,
+                udp67Listeners: [{ address: '0.0.0.0', pid: '99' }],
+              },
+            },
+            { name: 'No-Adapter', switchType: 'Internal', hostAdapter: null },
+          ];
+        }
+        if (cmd === 'adaptermap') {
+          return [
+            {
+              vmName: 'VM-A',
+              name: 'Network Adapter',
+              macAddress: '00155D0A7008',
+              switchName: 'Lab-Net',
+            },
+          ];
+        }
+        return [];
+      },
+      dispose() {},
+    },
+    runOps: async (payload, timeoutMs, options) => {
+      opsCalls.push({ payload, timeoutMs, options });
+      return { message: 'ok', switchName: payload.name };
+    },
+  });
+
+  const switches = await service.switches();
+  assert.equal(requests[0].cmd, 'switches');
+  assert.equal(switches.length, 2);
+  assert.deepEqual(switches[0].hostAdapter, {
+    name: 'vEthernet (Lab-Net)',
+    interfaceIndex: 12,
+    status: 'Up',
+    macAddress: '00-15-5D-00-00-12',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    isApipa: false,
+    addresses: [{ address: '192.168.50.1', prefixLength: 24, origin: 'Manual' }],
+    gateway: '',
+    dnsServers: ['1.1.1.1', '2'],
+    dhcpEnabled: false,
+    udp67Listeners: [{ address: '0.0.0.0', pid: 99 }],
+  });
+  assert.equal(switches[1].hostAdapter, null);
+
+  const map = await service.adapterMap();
+  assert.equal(requests[1].cmd, 'adaptermap');
+  assert.deepEqual(map, [
+    {
+      vmName: 'VM-A',
+      name: 'Network Adapter',
+      macAddress: '00155D0A7008',
+      switchName: 'Lab-Net',
+    },
+  ]);
+
+  const result = await service.configureHostNetwork('Lab-Net', {
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: true,
+  });
+  assert.equal(result.switchName, 'Lab-Net');
+  assert.deepEqual(opsCalls, [
+    {
+      payload: {
+        op: 'switch-host-network',
+        name: 'Lab-Net',
+        ipAddress: '192.168.50.1',
+        prefixLength: 24,
+        dhcpEnabled: true,
+      },
+      timeoutMs: 120000,
+      options: { write: true },
+    },
+  ]);
 });

@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { loadConfig, ensureDataDir, USERS_FILE, AUDIT_FILE, SCRIPTS_DIR, PUBLIC_DIR, VERSION } from './src/config.js';
+import {
+  loadConfig,
+  ensureDataDir,
+  DATA_DIR,
+  USERS_FILE,
+  AUDIT_FILE,
+  SCRIPTS_DIR,
+  PUBLIC_DIR,
+  VERSION,
+} from './src/config.js';
 import { UserStore, SessionStore, generatePassword } from './src/auth.js';
 import { AuditLog } from './src/audit.js';
 import { cleanError } from './src/manager.js';
@@ -133,7 +142,13 @@ async function main() {
     maxBytes: config.auditMaxBytes,
     maxFiles: config.auditMaxFiles,
   });
-  const manager = new MultiHostManager({ config, audit, scriptsDir: SCRIPTS_DIR });
+  const switchNetworkPath = path.join(DATA_DIR, 'switch-network.json');
+  const manager = new MultiHostManager({
+    config,
+    audit,
+    scriptsDir: SCRIPTS_DIR,
+    switchNetworkPath,
+  });
 
   console.log('');
   console.log(`  HyperV Web Manager v${VERSION}`);

@@ -1,7 +1,9 @@
 import { EventEmitter } from 'node:events';
+import path from 'node:path';
 import { SCRIPTS_DIR, VERSION, normalizeHostConfigs, DEFAULT_HOST } from './config.js';
 import { Manager, UserError } from './manager.js';
 import { HyperVService, WinrmService } from './hyperv.js';
+import { SwitchNetworkService } from './switch-network.js';
 
 /**
  * Registry daftar host dari konfigurasi. Bila config lama tidak punya `hosts`,
@@ -69,13 +71,26 @@ function pickInjectedService(services, hostId) {
  * masing-masing punya Manager dan service sendiri.
  */
 export class MultiHostManager extends EventEmitter {
-  constructor({ config = {}, audit, registry = null, services = null, serviceFactory = null, scriptsDir } = {}) {
+  constructor({
+    config = {},
+    audit,
+    registry = null,
+    services = null,
+    serviceFactory = null,
+    scriptsDir,
+    switchNetwork = null,
+    switchNetworkPath = null,
+    logger = console,
+  } = {}) {
     super();
     this.config = config;
     this.audit = audit;
     this.registry = registry || new HostRegistry(config);
     this.defaultHostId = this.registry.defaultHostId;
     this.contexts = new Map();
+    this.switchNetwork = null;
+    this.switchNetworkLogger = logger;
+    let localContext = null;
 
     for (const hostConfig of this.registry.list()) {
       let service = pickInjectedService(services, hostConfig.id);
@@ -96,7 +111,27 @@ export class MultiHostManager extends EventEmitter {
       manager.on('vmChanged', (vmName) =>
         this.emit('vmChanged', { hostId: hostConfig.id, vmName }),
       );
-      this.contexts.set(hostConfig.id, { config: hostConfig, service, manager });
+      const context = { config: hostConfig, service, manager };
+      this.contexts.set(hostConfig.id, context);
+      if (!localContext && String(hostConfig.type || 'local').toLowerCase() === 'local') {
+        localContext = context;
+      }
+    }
+
+    if (switchNetwork) {
+      this.switchNetwork = switchNetwork;
+    } else if (switchNetworkPath) {
+      this.switchNetwork = new SwitchNetworkService({
+        filePath: path.resolve(switchNetworkPath),
+        localService: localContext?.service || null,
+        logger,
+      });
+    }
+    if (this.switchNetwork) {
+      for (const context of this.contexts.values()) {
+        if (context === localContext) context.manager.setSwitchNetwork(this.switchNetwork);
+        else context.manager.setSwitchNetwork(null);
+      }
     }
   }
 
@@ -161,10 +196,24 @@ export class MultiHostManager extends EventEmitter {
 
   start() {
     for (const { manager } of this.contexts.values()) manager.start();
+    if (this.switchNetwork && !this.switchNetwork.started) {
+      this.switchNetwork
+        .start()
+        .catch((err) =>
+          this.switchNetworkLogger?.error?.(
+            `[dhcp] Failed to start the built-in DHCP server: ${err?.message || err}`,
+          ),
+        );
+    }
   }
 
   stop() {
     for (const { manager } of this.contexts.values()) manager.stop();
+    if (this.switchNetwork) {
+      try {
+        this.switchNetwork.stop();
+      } catch {}
+    }
   }
 
   setDemand(count) {

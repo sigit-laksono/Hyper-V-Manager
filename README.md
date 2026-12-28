@@ -16,7 +16,8 @@ Frontend memakai **React 19 + Astryx design system (v0.7.26) + Vite** dan sudah 
 - **Kontrol VM lengkap** — Start, Shutdown (graceful), Turn Off (paksa), Restart (shutdown rapi lalu nyala lagi), Reset, Pause, Resume, Save.
 - **Checkpoint / snapshot** — buat (nama bebas atau otomatis), terapkan (restore), dan hapus checkpoint.
 - **Resize disk virtual** — perbesar VHDX/VHD milik VM (saat VM Off) dari panel detail; partisi/filesystem di dalam guest tetap perlu diperluas manual.
-- **Manajemen virtual switch** — halaman **Jaringan** untuk melihat, membuat (External/Internal/Private), mengubah (rename, adapter fisik, AllowManagementOS, catatan), dan menghapus virtual switch host, lengkap dengan pilihan network adapter fisik. Daftar switch menampilkan tipe, adapter fisik (plus status host sharing untuk External), dan jumlah VM yang terhubung ke tiap switch; konfirmasi hapus menyebut VM yang masih terhubung.
+- **Manajemen virtual switch** — halaman **Jaringan** untuk melihat, membuat (External/Internal/Private), mengubah (rename, adapter fisik, AllowManagementOS, catatan), dan menghapus virtual switch host, lengkap dengan pilihan network adapter fisik. Daftar switch menampilkan tipe, adapter fisik (plus status host sharing untuk External), alamat **Host IP** adapter `vEthernet (<switch>)`, status **DHCP** bawaan, dan jumlah VM yang terhubung ke tiap switch; konfirmasi hapus menyebut VM yang masih terhubung.
+- **Jaringan Internal ala VMware Workstation (Host IP + DHCP bawaan)** — untuk switch **Internal** (kecuali switch sistem `Default Switch` dan `WSL (Hyper-V firewall)`), menu **Host network** mengatur IP/prefix adapter host `vEthernet (<switch>)` tanpa mengubah gateway/DNS host, lalu menjalankan server DHCPv4 bawaan di proses Node (tanpa dependensi tambahan) agar VM mendapat IP otomatis. Pool dapat diatur (range, gateway untuk VM, DNS untuk VM, lease time) dan daftar lease aktif tampil di dialog. Konfigurasi dan lease disimpan di `data/switch-network.json`; DHCP ikut start/stop bersama server. DHCP bawaan hanya untuk host lokal; host WinRM tidak mendukungnya. NAT + DNS forwarder belum termasuk.
 - **Buat & hapus VM** — wizard pembuatan VM (generasi 1/2, CPU, memori statis/dinamis, ukuran disk, hingga 8 adapter jaringan dengan virtual switch masing-masing, ISO installer, langsung nyalakan atau tidak) serta hapus VM (opsional sekaligus file disk virtualnya). Lokasi VM/VHDX mengikuti default Hyper-V yang diatur admin, tanpa input path di wizard.
 - **Image library (admin)** — halaman **Images** membaca file `.vhdx` di subfolder `Images`. Pilih image saat membuat VM; aplikasi menyalinnya menjadi disk baru sehingga image master tetap utuh.
 - **Pengaturan storage (admin)** — halaman **Settings** untuk menetapkan satu folder root; aplikasi membuat subfolder `VMs`, `Virtual Hard Disks`, dan `Images`, lalu menerapkan dua folder pertama sebagai default host Hyper-V. VM existing tidak dipindahkan.
@@ -207,6 +208,11 @@ Nilai batas berikut didefinisikan di `src/limits.js` dan dipakai juga oleh valid
 | Nama virtual switch | 1–100 karakter; tanpa `\ / : * ? " < > |`, tidak diawali/diakhiri spasi |
 | Tipe virtual switch | `External`, `Internal`, atau `Private` |
 | Network adapter switch | nama adapter fisik host maksimal 100 karakter (wajib untuk `External`) |
+| Host IP switch Internal | IPv4 valid dan bukan alamat network/broadcast untuk prefix-nya |
+| Prefix length host | bilangan bulat 8–30 |
+| Range DHCP | wajib berada di subnet host, hanya alamat usable, start ≤ end, tidak memuat IP host, maksimal 1024 alamat |
+| Lease time DHCP | bilangan bulat 300–2.592.000 detik (default 86.400) |
+| DNS server untuk VM | maksimal 3 alamat IPv4 |
 | Resize disk | angka bulat 1–65.536 GB dan harus lebih besar dari ukuran saat ini |
 
 ### Kode error terstruktur
@@ -238,7 +244,7 @@ Respons error dari PowerShell (`scripts/agent.ps1` dan `scripts/ops.ps1`) menyer
 - Password di-hash **scrypt** dengan salt acak; verifikasi memakai perbandingan timing-safe. Kebijakan password baru minimal 8 karakter, maksimal 200, dan tidak boleh sama dengan username; hash lama tetap diterima saat login.
 - Sesi memakai token acak 256-bit di cookie **HttpOnly, SameSite=Lax** (opsional `Secure` untuk HTTPS). Sesi disimpan di memori (keputusan sadar untuk alat LAN): TTL absolut dari `sessionTtlHours` (default 12 jam), hilang saat restart.
 - Invalidasi sesi: sesi menyimpan stamp kredensial; di setiap request dan heartbeat SSE, stamp dibandingkan dengan `passwordHash`/`passwordChangedAt` pengguna terbaru. Ganti password lewat CLI, perubahan manual `users.json`, atau penghapusan pengguna langsung memutus sesi tersebut dan mengirim event `expired` (HTTP 401 pada request berikutnya). Peran tetap dibaca fresh dari `users.json`.
-- Semua request pengubah data (`POST`/`DELETE`) wajib menyertakan header `X-Requested-With: hyperv-web` dan dicek Origin-nya (mitigasi CSRF).
+- Semua request pengubah data (`POST`/`PATCH`/`PUT`/`DELETE`) wajib menyertakan header `X-Requested-With: hyperv-web` dan dicek Origin-nya (mitigasi CSRF).
 - Header keamanan: CSP ketat (`script-src 'self'`), `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. Semua data dinamis di-escape sebelum masuk HTML.
 - Rate limit login: 8 kegagalan per 10 menit per IP **dan** 10 kegagalan per 15 menit per username valid (tanpa membedakan huruf besar/kecil), dengan pesan 429 generik. Username yang tidak memenuhi format 2–32 karakter tetap dihitung pada limiter IP tetapi tidak membuat key pada Map username. Map penghitung dibersihkan berkala di heartbeat dan dibatasi maksimum 1000 entri per jenis agar banyak IP/username palsu tidak menumbuhkan memori tanpa batas.
 - `trustProxy`: hanya aktifkan di belakang reverse proxy tepercaya. Bila `trustedProxies` diisi (daftar IP atau CIDR IPv4, mis. `["127.0.0.1", "10.0.0.0/24"]`), `X-Forwarded-For` hanya dipercaya bila koneksi datang dari proxy tersebut dan rantai dibaca dari kanan melewati hop tepercaya. Jika `trustProxy: true` tanpa `trustedProxies`, seluruh header `X-Forwarded-For` dipercaya — jangan pakai konfigurasi itu di luar proxy tepercaya.
@@ -312,6 +318,8 @@ Prasyarat WinRM di host target: aktifkan `Enable-PSRemoting -Force`, gunakan aku
 
 API multi-host: `GET /api/hosts`, `GET /api/hosts/:hostId/state`, `/api/hosts/:hostId/vms/...`, `/api/hosts/:hostId/metrics`, `/api/hosts/:hostId/activity`, `/api/hosts/:hostId/events` (SSE terfilter), dan `GET /api/activity?host=<id>`. Endpoint lama tetap mengarah ke host default. Event SSE `/api/events` memuat envelope `hostId`; lock memakai key `hostId:vmName`; entri audit aksi VM mencatat field `host`.
 
+API virtual switch: `GET /api/switches` (alias `/api/hosts/:hostId/switches`) mengembalikan `{ switches, hostNetworkSuggestion? }`; tiap switch tetap memuat field lama dan ditambah `hostAdapter` serta `dhcp` (status, alasan, konfigurasi, lease aktif). `POST /api/switches` menerima field opsional `hostNetwork` `{ ipAddress, prefixLength, dhcp }` untuk switch Internal, dan `PUT /api/switches/:name/host-network` mengatur ulang IP adapter host + pool DHCP. Endpoint switch hanya untuk admin pada request pengubah data.
+
 > Jika `host` diisi `0.0.0.0` atau `::` sementara `cookieSecure` masih `false`, server mencetak peringatan di konsol karena trafik HTTP tidak terenkripsi.
 
 Folder `data/` berisi:
@@ -344,6 +352,8 @@ icacls data /inheritance:r /grant:r "$env:USERNAME:(OI)(CI)F" /grant:r "*S-1-5-1
 | Semua pengguna logout sendiri setelah server di-restart | Normal: sesi disimpan di memori server. Login kembali. |
 | **Shutdown** tidak mematikan VM | Guest OS tidak merespons perintah shutdown (integration services belum aktif / OS belum siap). Gunakan **Turn Off** bila terpaksa, atau instal/aktifkan Integration Services di guest. |
 | Kartu/detail VM menampilkan **"Tidak ada IP"** padahal VM berjalan | Hyper-V hanya menerima IP dari guest lewat integration service **Key-Value Pair Exchange (KVP)**; aplikasi menambahkan cadangan dari tabel ARP/neighbor host untuk switch eksternal. Jika tetap kosong, pastikan KVP aktif dan berjalan di guest: Windows → service **Hyper-V Data Exchange Service** (`vmickvpexchange`); Linux → `hv_kvp_daemon` (paket `linux-tools-virtual` / `linux-cloud-tools-virtual`). Pada switch internal tanpa gateway/IP host, ARP juga tidak tersedia. |
+| VM di switch Internal tidak mendapat IP dari DHCP bawaan | (1) Pastikan server berjalan sebagai Administrator agar bisa mengatur IP adapter host dan aturan firewall UDP 67; (2) cek kolom **DHCP** di halaman Jaringan: status harus **Running** (bila **Blocked**, hentikan DHCP server lain yang memakai alamat host tersebut; bila **Error**, baca pesan alasannya); (3) pastikan adapter VM terhubung ke switch yang benar dan guest memakai DHCP; (4) firewall Windows harus mengizinkan UDP 67 (dibuat otomatis oleh `start.ps1` / saat menyimpan host network ber-DHCP); (5) host WinRM tidak mendukung DHCP bawaan. |
+| Konfigurasi host network/lease tidak tersimpan setelah restart | Konfigurasi host network dan lease disimpan di `data/switch-network.json` (atau folder `HV_DATA_DIR`). Pastikan folder dapat ditulis oleh akun yang menjalankan server. |
 | **Restart** gagal / timeout | Guest tidak selesai shutdown dalam 120 detik. Periksa guest, atau gunakan Reset/Turn Off lalu Start. |
 | Aksi ditolak **409** padahal Anda merasa tidak ada yang menjalankan | Ada pengguna lain yang sedang memproses VM tersebut (lihat indikator di kartu/panel detail). Tunggu sampai selesai. |
 | Host WinRM menampilkan **offline** / `PERMISSION` | Periksa `Enable-PSRemoting`, akun ada di **Hyper-V Administrators** dan diizinkan WinRM, `TrustedHosts` (non-domain) atau sertifikat/`useSsl`, dan `passwordEnv` sudah terisi di proses server. Pesan error per host tampil di banner saat host dipilih dan di `GET /api/hosts`. |
@@ -364,13 +374,15 @@ hyperv-manager/
 ├─ .github/workflows/ci.yml # CI: lint, test, build + cek sinkronisasi dist
 ├─ Docs/                # Roadmap milestone (ard.md + task.md) dan Docs/audit/
 ├─ scripts/
-│  ├─ agent.ps1         # Agent PowerShell persisten (JSON-line) + one-shot WinRM: snapshot, details, switches, aksi cepat
-│  └─ ops.ps1           # Operasi panjang/atomik: restart graceful, checkpoint, create/delete VM, storage settings
+│  ├─ agent.ps1         # Agent PowerShell persisten (JSON-line) + one-shot WinRM: snapshot, details, switches (+hostAdapter), adaptermap, aksi cepat
+│  ├─ ops.ps1           # Operasi panjang/atomik: restart graceful, checkpoint, create/delete VM, storage settings, switch host network
 │  ├─ winrm.ps1         # Runner WinRM Invoke-Command untuk host remote
 ├─ src/
 │  ├─ app.js            # Routing HTTP, SSE, autentikasi/CSRF/CSP, static files
 │  ├─ manager.js        # Pola pikir state, lock per-VM (hostId:vmName), validasi, audit
 │  ├─ hosts.js          # HostRegistry, factory createService, MultiHostManager
+│  ├─ dhcp.js           # Parser/pembentuk paket DHCPv4 + DhcpServer bawaan
+│  ├─ switch-network.js # Penyimpanan konfigurasi IP host/DHCP per switch, lease, dan status
 │  ├─ metrics.js        # Ring buffer riwayat metrik host/VM + parser rentang
 │  ├─ hyperv.js         # Jembatan Node -> PowerShell (agent lokal + WinrmService)
 │  ├─ auth.js           # Hash scrypt, UserStore, SessionStore
@@ -447,6 +459,7 @@ npx astryx doctor --built dist
 - **Tidak ada konsol VM tertanam** (VMConnect/noVNC) — untuk melihat layar/console VM gunakan Hyper-V Manager/VMConnect, RDP, atau SSH ke guest.
 - Konfigurasi VM umum sudah bisa diubah lewat UI (CPU, memori, notes, automation, checkpoint, NIC/switch termasuk tambah/hapus adapter jaringan hingga 8 adapter, ISO, rename, serta Secure Boot/template/urutan boot Gen 2). Disk virtual bisa diperbesar saat VM Off, dan virtual switch host dikelola di halaman **Jaringan**. Menambah/menghapus adapter jaringan wajib VM Off; memindahkan switch adapter existing bisa saat VM berjalan. Belum ada: shrink disk, menambah/menghapus disk atau controller, mengubah tipe switch yang sudah ada, live migration, serta export/import VM.
 - Multi-host mendukung host lokal dan remote via WinRM. Belum ada live migration/export-import VM antar-host, RBAC per host, atau manajemen kredensial host di UI (atur lewat `config.json`). Tiap request host WinRM membuka koneksi baru sehingga lebih lambat dibanding host lokal; host yang lambat/error terisolasi dan tidak memblokir host lain.
+- Built-in DHCP server hanya berjalan untuk host lokal dan hanya mengelola pool miliknya; **NAT + DNS forwarder** untuk switch Internal belum tersedia (gateway/DNS untuk VM bisa diisi di konfigurasi DHCP, tetapi host belum melakukan NAT). Host adapter hanya diatur IP/prefix-nya; gateway/DNS host sendiri tidak pernah diubah. Switch sistem `Default Switch` dan `WSL (Hyper-V firewall)` tidak dapat dikonfigurasi dari aplikasi.
 - Pembuatan VM: satu hard disk dinamis (VHDX), 1–8 adapter jaringan (masing-masing bisa dihubungkan ke virtual switch berbeda atau dibiarkan tidak terhubung), ISO opsional. Untuk Generasi 2 gunakan ISO yang mendukung UEFI.
 - Semua operasi berjalan di bawah akun Windows yang menjalankan server (Administrator), bukan impersonasi per pengguna aplikasi.
 - Sesi login hilang saat server di-restart — sesi memang sengaja disimpan di memori untuk alat LAN ini. Mengganti password atau menghapus pengguna langsung memutus sesi pengguna tersebut tanpa restart.

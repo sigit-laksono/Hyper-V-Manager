@@ -26,6 +26,10 @@ $global:HvMockState = @{
   Switches = @()
   NetAdapters = @()
   VmAdapters = @()
+  MgmtAdapters = @()
+  NetIPAddresses = @()
+  UdpEndpoints = @()
+  FirewallRules = @()
   RemoveSucceeds = $true
   FailAt = ''
   FailDiskVm = ''
@@ -44,12 +48,25 @@ $global:HvMockState = @{
     RemoveVmNetworkAdapter = @()
     ConnectVmAdapter = @()
     DisconnectVmAdapter = @()
+    SetNetIPInterface = @()
+    RemoveNetIPAddress = @()
+    NewNetIPAddress = @()
+    NewFirewallRule = @()
   }
 }
 function Add-MockVm($vm) { $global:HvMockState.Vms[$vm.Name] = $vm }
 function Add-MockSwitch($switch) { $global:HvMockState.Switches = @($global:HvMockState.Switches) + $switch }
 function Add-MockNetAdapter($adapter) { $global:HvMockState.NetAdapters = @($global:HvMockState.NetAdapters) + $adapter }
 function Add-MockVmAdapter($adapter) { $global:HvMockState.VmAdapters = @($global:HvMockState.VmAdapters) + $adapter }
+function Add-MockMgmtAdapter($adapter) { $global:HvMockState.MgmtAdapters = @($global:HvMockState.MgmtAdapters) + $adapter }
+function Add-MockIpAddress($ifIndex, $address, $prefix) {
+  $global:HvMockState.NetIPAddresses = @($global:HvMockState.NetIPAddresses) + [pscustomobject]@{
+    InterfaceIndex = [int]$ifIndex
+    IPAddress = [string]$address
+    PrefixLength = [int]$prefix
+    PrefixOrigin = 'Manual'
+  }
+}
 function Import-Module { [CmdletBinding()] param([string]$Name) }
 function Get-VM {
   [CmdletBinding()] param()
@@ -182,10 +199,11 @@ function Get-NetAdapter {
 }
 function Get-VMNetworkAdapter {
   [CmdletBinding()] param($VM, $VMName, $VMSnapshot, $Name, [switch]$All, [string]$SwitchName, [switch]$ManagementOS)
+  if ($ManagementOS) { return @($global:HvMockState.MgmtAdapters) }
   if ($SwitchName) {
     return @($global:HvMockState.VmAdapters | Where-Object { $_.SwitchName -like $SwitchName })
   }
-  if ($All -or $ManagementOS) { return @($global:HvMockState.VmAdapters) }
+  if ($All) { return @($global:HvMockState.VmAdapters) }
   if ($VM) {
     return @($global:HvMockState.VmAdapters | Where-Object { $_.VMName -ieq $VM.Name })
   }
@@ -286,6 +304,58 @@ function Stop-VM {
   [CmdletBinding()] param($VM, [switch]$TurnOff, [switch]$Force)
   $VM.State = 'Off'
 }
+function Get-NetIPAddress {
+  [CmdletBinding()] param([int]$InterfaceIndex, $AddressFamily)
+  $items = @($global:HvMockState.NetIPAddresses)
+  if ($PSBoundParameters.ContainsKey('InterfaceIndex')) {
+    $items = @($items | Where-Object { [int]$_.InterfaceIndex -eq $InterfaceIndex })
+  }
+  return $items
+}
+function Set-NetIPInterface {
+  [CmdletBinding()] param([int]$InterfaceIndex, $AddressFamily, $Dhcp)
+  if ($global:HvMockState.FailAt -eq 'setipinterface') { throw 'Access is denied' }
+  $global:HvMockState.Calls.SetNetIPInterface += [pscustomobject]@{
+    InterfaceIndex = [int]$InterfaceIndex
+    Dhcp = [string]$Dhcp
+  }
+}
+function Remove-NetIPAddress {
+  [CmdletBinding(SupportsShouldProcess = $true)]
+  param([Parameter(ValueFromPipeline = $true)]$InputObject, [string]$IPAddress, [int]$InterfaceIndex, $AddressFamily)
+  process {
+    $targetIp = if ($null -ne $InputObject) { [string]$InputObject.IPAddress } else { [string]$IPAddress }
+    $targetIdx = if ($null -ne $InputObject) { [int]$InputObject.InterfaceIndex } else { [int]$InterfaceIndex }
+    $targetPrefix = if ($null -ne $InputObject) { [int]$InputObject.PrefixLength } else { 0 }
+    $global:HvMockState.Calls.RemoveNetIPAddress += ('{0}:{1}/{2}' -f $targetIdx, $targetIp, $targetPrefix)
+    $global:HvMockState.NetIPAddresses = @($global:HvMockState.NetIPAddresses | Where-Object {
+      -not ([int]$_.InterfaceIndex -eq $targetIdx -and [string]$_.IPAddress -eq $targetIp)
+    })
+  }
+}
+function New-NetIPAddress {
+  [CmdletBinding()] param([int]$InterfaceIndex, [string]$IPAddress, [int]$PrefixLength)
+  if ($global:HvMockState.FailAt -eq 'newipaddress') { throw 'Access is denied' }
+  Add-MockIpAddress $InterfaceIndex $IPAddress $PrefixLength
+  $global:HvMockState.Calls.NewNetIPAddress += ('{0}:{1}/{2}' -f $InterfaceIndex, $IPAddress, $PrefixLength)
+}
+function Get-NetUDPEndpoint {
+  [CmdletBinding()] param([int]$LocalPort)
+  return @($global:HvMockState.UdpEndpoints | Where-Object { -not $LocalPort -or [int]$_.LocalPort -eq $LocalPort })
+}
+function Get-NetFirewallRule {
+  [CmdletBinding()] param([string]$DisplayName)
+  return @($global:HvMockState.FirewallRules | Where-Object { $_.DisplayName -like [string]$DisplayName })
+}
+function New-NetFirewallRule {
+  [CmdletBinding()] param([string]$DisplayName, $Direction, $Action, $Protocol, $LocalPort, $Profile, $Description)
+  if ($global:HvMockState.FailAt -eq 'firewall') { throw 'Access is denied' }
+  $global:HvMockState.FirewallRules = @($global:HvMockState.FirewallRules) + [pscustomobject]@{
+    DisplayName = [string]$DisplayName
+    LocalPort = [string]$LocalPort
+  }
+  $global:HvMockState.Calls.NewFirewallRule += [string]$DisplayName
+}
 __SETUP__
 $payload = __PAYLOAD__
 & $script:OpsPath -PayloadBase64 $payload
@@ -306,6 +376,10 @@ Write-Output ('__CALLS__' + (ConvertTo-Json @{
   RemoveVmNetworkAdapter = @($global:HvMockState.Calls.RemoveVmNetworkAdapter)
   ConnectVmAdapter = @($global:HvMockState.Calls.ConnectVmAdapter)
   DisconnectVmAdapter = @($global:HvMockState.Calls.DisconnectVmAdapter)
+  SetNetIPInterface = @($global:HvMockState.Calls.SetNetIPInterface)
+  RemoveNetIPAddress = @($global:HvMockState.Calls.RemoveNetIPAddress)
+  NewNetIPAddress = @($global:HvMockState.Calls.NewNetIPAddress)
+  NewFirewallRule = @($global:HvMockState.Calls.NewFirewallRule)
   VmAdapters = @($global:HvMockState.VmAdapters | ForEach-Object {
     [pscustomobject]@{
       VMName = [string]$_.VMName
@@ -868,4 +942,209 @@ test('ops.ps1: config-vm menolak adapter tidak dikenal, duplikat, dan kombinasi 
   assert.equal(mixed.result.ok, false);
   assert.equal(mixed.result.code, 'INVALID_INPUT');
   assert.match(mixed.result.error, /tidak dapat digabung/i);
+});
+const hostNetworkSetup = `
+Add-MockSwitch ([pscustomobject]@{ Name = 'Lab-Net'; SwitchType = 'Internal'; Notes = ''; NetAdapterName = ''; NetAdapterInterfaceDescription = ''; AllowManagementOS = $true })
+Add-MockSwitch ([pscustomobject]@{ Name = 'External-LAN'; SwitchType = 'External'; Notes = ''; NetAdapterName = 'Ethernet0'; NetAdapterInterfaceDescription = 'NIC'; AllowManagementOS = $true })
+Add-MockSwitch ([pscustomobject]@{ Name = 'Default Switch'; SwitchType = 'Internal'; Notes = ''; NetAdapterName = ''; NetAdapterInterfaceDescription = ''; AllowManagementOS = $true })
+Add-MockNetAdapter ([pscustomobject]@{ Name = 'vEthernet (Lab-Net)'; ifIndex = 12; MacAddress = '00-15-5D-00-00-12'; Status = 'Up'; InterfaceDescription = 'Hyper-V Virtual Ethernet Adapter' })
+Add-MockNetAdapter ([pscustomobject]@{ Name = 'vEthernet (Default Switch)'; ifIndex = 13; MacAddress = '00-15-5D-00-00-13'; Status = 'Up'; InterfaceDescription = 'Hyper-V Virtual Ethernet Adapter' })
+Add-MockMgmtAdapter ([pscustomobject]@{ VMName = ''; Name = 'Lab-Net'; SwitchName = 'Lab-Net'; MacAddress = '00155D000012' })
+`;
+
+test('ops.ps1: switch-host-network mengganti IP adapter host (APIPA) dan membuat aturan firewall DHCP', { skip }, () => {
+  const setup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '169.254.10.20' 16
+Add-MockIpAddress 12 '10.1.1.5' 24
+`;
+  const { result, calls } = runOps(setup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: true,
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.data.switchName, 'Lab-Net');
+  assert.equal(result.data.adapterName, 'vEthernet (Lab-Net)');
+  assert.equal(result.data.ipAddress, '192.168.50.1');
+  assert.equal(result.data.prefixLength, 24);
+  assert.equal(result.data.changed, true);
+  assert.deepEqual(calls.SetNetIPInterface, [{ InterfaceIndex: 12, Dhcp: 'Disabled' }]);
+  assert.deepEqual(calls.RemoveNetIPAddress, ['12:169.254.10.20/16', '12:10.1.1.5/24']);
+  assert.deepEqual(calls.NewNetIPAddress, ['12:192.168.50.1/24']);
+  assert.deepEqual(calls.NewFirewallRule, ['HyperV Web Manager DHCP']);
+  assert.deepEqual(calls.NewVmSwitch, []);
+  assert.deepEqual(calls.Switches.map((s) => s.Name).sort(), ['Default Switch', 'External-LAN', 'Lab-Net']);
+});
+
+test('ops.ps1: switch-host-network idempoten dan tidak menggandakan aturan firewall', { skip }, () => {
+  const setup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '192.168.50.1' 24
+$global:HvMockState.FirewallRules = @([pscustomobject]@{ DisplayName = 'HyperV Web Manager DHCP'; LocalPort = '67' })
+`;
+  const { result, calls } = runOps(setup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: true,
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.data.changed, false);
+  assert.deepEqual(calls.SetNetIPInterface, []);
+  assert.deepEqual(calls.RemoveNetIPAddress, []);
+  assert.deepEqual(calls.NewNetIPAddress, []);
+  assert.deepEqual(calls.NewFirewallRule, []);
+});
+
+test('ops.ps1: switch-host-network menolak switch bukan Internal, switch reserved, dan input tidak valid', { skip }, () => {
+  const external = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'External-LAN',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+  });
+  assert.equal(external.result.ok, false);
+  assert.equal(external.result.code, 'INVALID_INPUT');
+  assert.match(external.result.error, /hanya tersedia untuk switch Internal/i);
+  assert.deepEqual(external.calls.NewNetIPAddress, []);
+
+  const reserved = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'Default Switch',
+    ipAddress: '172.26.32.9',
+    prefixLength: 20,
+    dhcpEnabled: false,
+  });
+  assert.equal(reserved.result.ok, false);
+  assert.equal(reserved.result.code, 'CONFLICT');
+  assert.match(reserved.result.error, /dikelola oleh Windows/i);
+
+  const missingIp = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    prefixLength: 24,
+    dhcpEnabled: false,
+  });
+  assert.equal(missingIp.result.ok, false);
+  assert.equal(missingIp.result.code, 'INVALID_INPUT');
+  assert.match(missingIp.result.error, /IP host wajib/i);
+
+  const badPrefix = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 31,
+    dhcpEnabled: false,
+  });
+  assert.equal(badPrefix.result.ok, false);
+  assert.equal(badPrefix.result.code, 'INVALID_INPUT');
+  assert.match(badPrefix.result.error, /Prefix length/i);
+
+  const badBool = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: 'yes',
+  });
+  assert.equal(badBool.result.ok, false);
+  assert.equal(badBool.result.code, 'INVALID_INPUT');
+
+  const unknownField = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+    extra: 1,
+  });
+  assert.equal(unknownField.result.ok, false);
+  assert.equal(unknownField.result.code, 'INVALID_INPUT');
+
+  const unknownSwitch = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'Missing-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+  });
+  assert.equal(unknownSwitch.result.ok, false);
+  assert.equal(unknownSwitch.result.code, 'NOT_FOUND');
+});
+
+test('ops.ps1: switch-create mendukung hostNetwork Internal dan rollback bila konfigurasi adapter gagal', { skip }, () => {
+  const setup = `
+Add-MockNetAdapter ([pscustomobject]@{ Name = 'vEthernet (New-Net)'; ifIndex = 20; MacAddress = '00-15-5D-00-00-20'; Status = 'Up'; InterfaceDescription = 'Hyper-V Virtual Ethernet Adapter' })
+`;
+  const created = runOps(setup, {
+    op: 'switch-create',
+    name: 'New-Net',
+    switchType: 'Internal',
+    hostNetwork: { ipAddress: '192.168.50.1', prefixLength: 24, dhcpEnabled: true },
+  });
+  assert.equal(created.result.ok, true, created.result.error);
+  assert.equal(created.result.data.switchName, 'New-Net');
+  assert.deepEqual(created.calls.NewVmSwitch.map((s) => s.Name), ['New-Net']);
+  assert.deepEqual(created.calls.NewNetIPAddress, ['20:192.168.50.1/24']);
+  assert.deepEqual(created.calls.NewFirewallRule, ['HyperV Web Manager DHCP']);
+  assert.deepEqual(created.calls.RemoveVmSwitch, []);
+
+  const rollback = runOps('', {
+    op: 'switch-create',
+    name: 'Rollback-Net',
+    switchType: 'Internal',
+    hostNetwork: { ipAddress: '192.168.60.1', prefixLength: 24, dhcpEnabled: false },
+  });
+  assert.equal(rollback.result.ok, false);
+  assert.equal(rollback.result.code, 'NOT_FOUND');
+  assert.equal(rollback.calls.NewVmSwitch.length, 1);
+  assert.deepEqual(rollback.calls.NewVmSwitch.map((s) => s.Name), ['Rollback-Net']);
+  assert.deepEqual(rollback.calls.RemoveVmSwitch, ['Rollback-Net']);
+  assert.deepEqual(rollback.calls.Switches, []);
+  assert.deepEqual(rollback.calls.NewNetIPAddress, []);
+
+  const externalHostNetwork = runOps(hostNetworkSetup, {
+    op: 'switch-create',
+    name: 'New-Ext',
+    switchType: 'External',
+    netAdapterName: 'vEthernet (Lab-Net)',
+    hostNetwork: { ipAddress: '192.168.70.1', prefixLength: 24, dhcpEnabled: false },
+  });
+  assert.equal(externalHostNetwork.result.ok, false);
+  assert.equal(externalHostNetwork.result.code, 'INVALID_INPUT');
+  assert.deepEqual(externalHostNetwork.calls.NewVmSwitch, []);
+});
+
+test('ops.ps1: kegagalan akses saat mengatur jaringan host dipetakan ke PERMISSION dan IP lama dipulihkan', { skip }, () => {
+  const setup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '169.254.10.20' 16
+$global:HvMockState.FailAt = 'setipinterface'
+`;
+  const { result, calls } = runOps(setup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'PERMISSION');
+  assert.match(result.error, /Administrator/i);
+  // IP lama dihapus lalu dipulihkan saat rollback.
+  assert.deepEqual(calls.RemoveNetIPAddress, ['12:169.254.10.20/16']);
+  assert.deepEqual(calls.NewNetIPAddress, ['12:169.254.10.20/16']);
+});
+
+test('ops.ps1: switch-update masih menolak field hostNetwork', { skip }, () => {
+  const { result } = runOps(hostNetworkSetup, {
+    op: 'switch-update',
+    name: 'Lab-Net',
+    config: { hostNetwork: { ipAddress: '192.168.50.1', prefixLength: 24 } },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'INVALID_INPUT');
+  assert.match(result.error, /tidak dikenal/i);
 });

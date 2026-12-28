@@ -632,17 +632,148 @@ function Invoke-VmAction([string]$Name, [string]$Action) {
   }
 }
 
+function Get-SwitchHostAdapters {
+  $map = @{}
+  try {
+    foreach ($item in @(Get-VMNetworkAdapter -ManagementOS -ErrorAction Stop)) {
+      $key = ([string]$item.SwitchName).Trim().ToLowerInvariant()
+      if (-not $key) { continue }
+      if (-not $map.ContainsKey($key)) {
+        $map[$key] = @{
+          macAddress = [string]$item.MacAddress
+          name = [string]$item.Name
+        }
+      }
+    }
+  } catch {}
+  return $map
+}
+
 function Get-SwitchList {
-  $switches = @(Get-VMSwitch -ErrorAction Stop | Sort-Object Name | ForEach-Object {
+  $rawSwitches = @(Get-VMSwitch -ErrorAction Stop | Sort-Object Name)
+  $netAdapters = @()
+  try { $netAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue) } catch { $netAdapters = @() }
+  $mgmtMap = Get-SwitchHostAdapters
+
+  $ipByIndex = @{}
+  try {
+    foreach ($ip in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+      $idx = [int]$ip.InterfaceIndex
+      if (-not $ipByIndex.ContainsKey($idx)) { $ipByIndex[$idx] = New-Object System.Collections.Generic.List[object] }
+      [void]$ipByIndex[$idx].Add([ordered]@{
+        address = [string]$ip.IPAddress
+        prefixLength = [int]$ip.PrefixLength
+        origin = [string]$ip.PrefixOrigin
+      })
+    }
+  } catch {}
+
+  $gatewayByIndex = @{}
+  try {
+    foreach ($route in @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) {
+      $idx = [int]$route.InterfaceIndex
+      $metric = 0
+      try { $metric = [int]$route.RouteMetric } catch {}
+      if (-not $gatewayByIndex.ContainsKey($idx) -or $metric -lt [int]$gatewayByIndex[$idx].metric) {
+        $gatewayByIndex[$idx] = @{ nextHop = [string]$route.NextHop; metric = $metric }
+      }
+    }
+  } catch {}
+
+  $dnsByIndex = @{}
+  try {
+    foreach ($entry in @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+      $idx = [int]$entry.InterfaceIndex
+      $dnsByIndex[$idx] = @($entry.ServerAddresses | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    }
+  } catch {}
+
+  $dhcpByIndex = @{}
+  try {
+    foreach ($entry in @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+      $dhcpByIndex[[int]$entry.InterfaceIndex] = [string]$entry.Dhcp
+    }
+  } catch {}
+
+  $udp67 = @()
+  try {
+    foreach ($ep in @(Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue)) {
+      $udp67 += [ordered]@{ address = [string]$ep.LocalAddress; pid = [int]$ep.OwningProcess }
+    }
+  } catch {}
+
+  $switches = @($rawSwitches | ForEach-Object {
+    $swName = [string]$_.Name
+    $swType = $_.SwitchType.ToString()
+    $hostAdapter = $null
+    if ($swType -ne 'Private') {
+      $adapter = $null
+      $key = $swName.ToLowerInvariant()
+      if ($mgmtMap.ContainsKey($key) -and [string]$mgmtMap[$key].macAddress) {
+        $mac = ([string]$mgmtMap[$key].macAddress).Replace(':', '').Replace('-', '').ToUpperInvariant()
+        $adapter = $netAdapters | Where-Object { ([string]$_.MacAddress).Replace(':', '').Replace('-', '').ToUpperInvariant() -eq $mac } | Select-Object -First 1
+      }
+      if (-not $adapter) {
+        $vEthernetName = "vEthernet ($swName)"
+        $adapter = $netAdapters | Where-Object { [string]$_.Name -eq $vEthernetName } | Select-Object -First 1
+        if (-not $adapter) {
+          $adapter = $netAdapters | Where-Object { [string]$_.Name -ieq $vEthernetName } | Select-Object -First 1
+        }
+      }
+      if ($adapter) {
+        $idx = [int]$adapter.ifIndex
+        $addresses = @()
+        if ($ipByIndex.ContainsKey($idx)) { $addresses = @($ipByIndex[$idx].ToArray()) }
+        $primary = $addresses | Where-Object { -not ([string]$_.address).StartsWith('169.254.') } | Select-Object -First 1
+        if (-not $primary) { $primary = $addresses | Select-Object -First 1 }
+        $ipAddr = ''
+        $prefixLen = 0
+        if ($primary) {
+          $ipAddr = [string]$primary.address
+          $prefixLen = [int]$primary.prefixLength
+        }
+        $gw = ''
+        if ($gatewayByIndex.ContainsKey($idx)) { $gw = [string]$gatewayByIndex[$idx].nextHop }
+        $dns = @()
+        if ($dnsByIndex.ContainsKey($idx)) { $dns = @($dnsByIndex[$idx]) }
+        $hostAdapter = [ordered]@{
+          name = [string]$adapter.Name
+          interfaceIndex = $idx
+          status = [string]$adapter.Status
+          macAddress = [string]$adapter.MacAddress
+          ipAddress = $ipAddr
+          prefixLength = $prefixLen
+          isApipa = ([bool]($ipAddr -like '169.254.*'))
+          addresses = $addresses
+          gateway = $gw
+          dnsServers = $dns
+          dhcpEnabled = ([string]$dhcpByIndex[$idx] -ieq 'Enabled')
+          udp67Listeners = $udp67
+        }
+      }
+    }
     [ordered]@{
-      name        = [string]$_.Name
-      switchType  = $_.SwitchType.ToString()
+      name        = $swName
+      switchType  = $swType
       netAdapter  = [string]$_.NetAdapterInterfaceDescription
       allowManagementOS = [bool]$_.AllowManagementOS
       notes       = [string]$_.Notes
+      hostAdapter = $hostAdapter
     }
   })
   return @($switches)
+}
+
+function Get-VmAdapterMap {
+  $items = @(Get-VMNetworkAdapter -VMName '*' -ErrorAction Stop | ForEach-Object {
+    [ordered]@{
+      vmName = [string]$_.VMName
+      name = [string]$_.Name
+      macAddress = [string]$_.MacAddress
+      switchName = [string]$_.SwitchName
+    }
+  })
+  return @($items)
 }
 
 function Get-NetAdapterList {
@@ -687,6 +818,10 @@ function Invoke-AgentRequest($req) {
       'switches' {
         Assert-Module
         $data = Get-SwitchList
+      }
+      'adaptermap' {
+        Assert-Module
+        $data = Get-VmAdapterMap
       }
       'netadapters' {
         Assert-Module

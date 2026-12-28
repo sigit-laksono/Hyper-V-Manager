@@ -33,6 +33,9 @@ $Limits = @{
   SwitchNameMax    = 100
   AdapterNameMax   = 100
   MaxNetworkAdapters = 8
+  DhcpPrefixMin    = 8
+  DhcpPrefixMax    = 30
+  ReservedSwitchNames = @('default switch', 'wsl (hyper-v firewall)')
   IsoPathMax       = 500
   NotesMax         = 1000
   BootOrderMax     = 4
@@ -71,6 +74,134 @@ function Find-NetAdapterByName([string]$Name) {
 
 function ConvertTo-WildcardLiteral([string]$Value) {
   return [System.Management.Automation.WildcardPattern]::Escape($Value)
+}
+
+function ConvertTo-HostNetworkRequest($Obj, [string[]]$Ignored = @()) {
+  if ($null -eq $Obj -or $Obj -is [string] -or $Obj -is [ValueType]) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Konfigurasi jaringan host tidak valid.')
+  }
+  $allowed = @('ipAddress', 'prefixLength', 'dhcpEnabled')
+  foreach ($prop in @($Obj.PSObject.Properties)) {
+    if ($Ignored -contains [string]$prop.Name) { continue }
+    if ($allowed -notcontains [string]$prop.Name) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message "Field konfigurasi jaringan host tidak dikenal: $($prop.Name).")
+    }
+  }
+  $ipAddress = ([string]$Obj.ipAddress).Trim()
+  if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Alamat IP host wajib diisi.')
+  }
+  $prefix = 0
+  if (-not [int]::TryParse([string]$Obj.prefixLength, [ref]$prefix)) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Prefix length host harus berupa angka.')
+  }
+  if ($prefix -lt $Limits.DhcpPrefixMin -or $prefix -gt $Limits.DhcpPrefixMax) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Prefix length host harus antara $($Limits.DhcpPrefixMin) dan $($Limits.DhcpPrefixMax).")
+  }
+  $dhcpEnabled = $false
+  if (Test-HasField $Obj 'dhcpEnabled') {
+    $dhcpEnabled = Get-StrictBool $Obj 'dhcpEnabled'
+  }
+  return [ordered]@{
+    ipAddress = $ipAddress
+    prefixLength = $prefix
+    dhcpEnabled = $dhcpEnabled
+  }
+}
+
+function Resolve-SwitchHostAdapter([string]$SwitchName) {
+  $mac = ''
+  try {
+    $mgmt = @(Get-VMNetworkAdapter -ManagementOS -ErrorAction SilentlyContinue | Where-Object { [string]$_.SwitchName -ieq $SwitchName } | Select-Object -First 1)
+    if ($mgmt.Count -gt 0) { $mac = [string]$mgmt[0].MacAddress }
+  } catch {}
+  $all = @(Get-NetAdapter -ErrorAction Stop)
+  $adapter = $null
+  if ($mac) {
+    $normMac = $mac.Replace(':', '').Replace('-', '').ToUpperInvariant()
+    $adapter = $all | Where-Object { ([string]$_.MacAddress).Replace(':', '').Replace('-', '').ToUpperInvariant() -eq $normMac } | Select-Object -First 1
+  }
+  if (-not $adapter) {
+    $vName = "vEthernet ($SwitchName)"
+    $adapter = $all | Where-Object { [string]$_.Name -eq $vName } | Select-Object -First 1
+    if (-not $adapter) {
+      $adapter = $all | Where-Object { [string]$_.Name -ieq $vName } | Select-Object -First 1
+    }
+  }
+  if (-not $adapter) {
+    throw (New-OpsError -Code 'NOT_FOUND' -Message "Adapter host (vEthernet) untuk switch '$SwitchName' tidak ditemukan.")
+  }
+  return $adapter
+}
+
+function Ensure-DhcpFirewallRule {
+  try {
+    $existing = @(Get-NetFirewallRule -DisplayName 'HyperV Web Manager DHCP' -ErrorAction SilentlyContinue)
+    if ($existing.Count -eq 0) {
+      New-NetFirewallRule -DisplayName 'HyperV Web Manager DHCP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 67 -Profile Any -Description 'Izin DHCP server bawaan HyperV Web Manager untuk VM pada switch Internal.' -ErrorAction Stop | Out-Null
+    }
+  } catch {
+    $message = $_.Exception.Message
+    if ($message -match '(?i)access is denied|required permission|0x80070005|permission denied') {
+      throw (New-OpsError -Code 'PERMISSION' -Message 'Membuat aturan firewall DHCP memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
+    }
+    throw (New-OpsError -Code 'INTERNAL' -Message "Gagal membuat aturan firewall DHCP: $message")
+  }
+}
+
+function Set-HostSwitchIpAddress([string]$SwitchName, [string]$IpAddress, [int]$PrefixLength, [bool]$EnsureDhcpFirewall) {
+  $sw = Find-VMSwitchByName -Name $SwitchName
+  $canonicalName = [string]$sw.Name
+  $switchType = $sw.SwitchType.ToString()
+  if ($switchType -ne 'Internal') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Konfigurasi IP adapter host hanya tersedia untuk switch Internal.')
+  }
+  $key = $canonicalName.ToLowerInvariant()
+  if ($Limits.ReservedSwitchNames -contains $key) {
+    throw (New-OpsError -Code 'CONFLICT' -Message "Switch '$canonicalName' dikelola oleh Windows dan tidak dapat diatur dari sini.")
+  }
+  $adapter = Resolve-SwitchHostAdapter -SwitchName $canonicalName
+  $ifIndex = [int]$adapter.ifIndex
+  $current = @(Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+  $alreadySet = $false
+  if ($current.Count -eq 1 -and [string]$current[0].IPAddress -eq $IpAddress -and [int]$current[0].PrefixLength -eq $PrefixLength) {
+    $alreadySet = $true
+  }
+  if (-not $alreadySet) {
+    $old = @($current | ForEach-Object { [pscustomobject]@{ IPAddress = [string]$_.IPAddress; PrefixLength = [int]$_.PrefixLength } })
+    try {
+      Set-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -Dhcp Disabled -ErrorAction Stop
+      if ($current.Count -gt 0) {
+        $current | Remove-NetIPAddress -Confirm:$false -ErrorAction Stop
+      }
+      New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress $IpAddress -PrefixLength $PrefixLength -ErrorAction Stop | Out-Null
+    } catch {
+      $message = $_.Exception.Message
+      try {
+        $now = @(Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+        if ($now.Count -gt 0) { $now | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue }
+        foreach ($item in $old) {
+          if ($item.IPAddress -and $item.PrefixLength -gt 0) {
+            New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress $item.IPAddress -PrefixLength $item.PrefixLength -ErrorAction SilentlyContinue | Out-Null
+          }
+        }
+      } catch {}
+      if ($message -match '(?i)access is denied|required permission|0x80070005|permission denied') {
+        throw (New-OpsError -Code 'PERMISSION' -Message 'Konfigurasi IP adapter host memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
+      }
+      throw (New-OpsError -Code 'INTERNAL' -Message "Gagal mengatur IP adapter host: $message")
+    }
+  }
+  if ($EnsureDhcpFirewall) {
+    Ensure-DhcpFirewallRule
+  }
+  return [ordered]@{
+    adapterName = [string]$adapter.Name
+    switchName = $canonicalName
+    ipAddress = $IpAddress
+    prefixLength = $PrefixLength
+    changed = (-not $alreadySet)
+  }
 }
 
 function Test-HasField($obj, [string]$Name) {
@@ -1646,6 +1777,13 @@ try {
       }
       $allowMgmt = $true
       if (Test-HasField $p 'allowManagementOS') { $allowMgmt = [bool]$p.allowManagementOS }
+      $hostNetwork = $null
+      if (Test-HasField $p 'hostNetwork') {
+        if ($switchType -ne 'Internal') {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Konfigurasi IP adapter host hanya tersedia untuk switch Internal.')
+        }
+        $hostNetwork = ConvertTo-HostNetworkRequest $p.hostNetwork
+      }
       $existing = @(Get-VMSwitch -ErrorAction Stop | Where-Object { $_.Name -ieq $switchName })
       if ($existing.Count -gt 0) { throw (New-OpsError -Code 'CONFLICT' -Message "Virtual switch dengan nama '$switchName' sudah ada.") }
 
@@ -1671,7 +1809,28 @@ try {
       if ($notes) {
         try { Set-VMSwitch -VMSwitch $sw -Notes $notes -ErrorAction Stop } catch {}
       }
+      if ($null -ne $hostNetwork) {
+        try {
+          Set-HostSwitchIpAddress -SwitchName $switchName -IpAddress $hostNetwork.ipAddress -PrefixLength $hostNetwork.prefixLength -EnsureDhcpFirewall $hostNetwork.dhcpEnabled | Out-Null
+        } catch {
+          try { Remove-VMSwitch -VMSwitch $sw -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+          throw
+        }
+      }
       $data = [ordered]@{ message = "Virtual switch '$switchName' ($switchType) berhasil dibuat."; switchName = $switchName }
+    }
+
+    'switch-host-network' {
+      $request = ConvertTo-HostNetworkRequest $p -Ignored @('op', 'name')
+      $result = Set-HostSwitchIpAddress -SwitchName ([string]$p.name) -IpAddress $request.ipAddress -PrefixLength $request.prefixLength -EnsureDhcpFirewall $request.dhcpEnabled
+      $data = [ordered]@{
+        message = "Konfigurasi jaringan host untuk switch '$($result.switchName)' diatur ke $($result.ipAddress)/$($result.prefixLength)."
+        switchName = $result.switchName
+        adapterName = $result.adapterName
+        ipAddress = $result.ipAddress
+        prefixLength = $result.prefixLength
+        changed = $result.changed
+      }
     }
 
     'switch-update' {

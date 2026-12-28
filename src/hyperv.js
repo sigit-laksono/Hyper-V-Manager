@@ -38,6 +38,31 @@ function normalizeAdapter(adapter) {
   };
 }
 
+function normalizeHostAdapter(adapter) {
+  if (!adapter || typeof adapter !== 'object') return null;
+  return {
+    name: String(adapter?.name ?? ''),
+    interfaceIndex: num(adapter?.interfaceIndex),
+    status: String(adapter?.status ?? ''),
+    macAddress: String(adapter?.macAddress ?? ''),
+    ipAddress: String(adapter?.ipAddress ?? ''),
+    prefixLength: num(adapter?.prefixLength),
+    isApipa: Boolean(adapter?.isApipa),
+    addresses: toArray(adapter?.addresses).map((item) => ({
+      address: String(item?.address ?? ''),
+      prefixLength: num(item?.prefixLength),
+      origin: String(item?.origin ?? ''),
+    })),
+    gateway: String(adapter?.gateway ?? ''),
+    dnsServers: toArray(adapter?.dnsServers).map(String),
+    dhcpEnabled: Boolean(adapter?.dhcpEnabled),
+    udp67Listeners: toArray(adapter?.udp67Listeners).map((item) => ({
+      address: String(item?.address ?? ''),
+      pid: num(item?.pid),
+    })),
+  };
+}
+
 function normalizeVm(vm) {
   return {
     id: String(vm?.id ?? ''),
@@ -700,7 +725,32 @@ export class HyperVService {
       netAdapter: String(s?.netAdapter ?? ''),
       allowManagementOS: Boolean(s?.allowManagementOS),
       notes: String(s?.notes ?? ''),
+      hostAdapter: normalizeHostAdapter(s?.hostAdapter),
     }));
+  }
+
+  async adapterMap() {
+    const data = await this.agent.request('adaptermap', {}, 15000);
+    return toArray(data).map((item) => ({
+      vmName: String(item?.vmName ?? ''),
+      name: String(item?.name ?? ''),
+      macAddress: String(item?.macAddress ?? ''),
+      switchName: String(item?.switchName ?? ''),
+    }));
+  }
+
+  async configureHostNetwork(name, { ipAddress, prefixLength, dhcpEnabled = false }) {
+    return this.runOps(
+      {
+        op: 'switch-host-network',
+        name,
+        ipAddress,
+        prefixLength,
+        dhcpEnabled: Boolean(dhcpEnabled),
+      },
+      120000,
+      { write: true },
+    );
   }
 
   async netAdapters() {

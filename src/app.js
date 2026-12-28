@@ -1188,7 +1188,14 @@ export function createRequestHandler({
       if (pathname === '/api/switches' && method === 'GET') {
         requireAuth(req);
         const switches = await mgr.getSwitches();
-        sendJson(res, 200, { switches });
+        const hostNetworkSuggestion =
+          typeof mgr.getHostNetworkSuggestion === 'function'
+            ? mgr.getHostNetworkSuggestion()
+            : null;
+        sendJson(res, 200, {
+          switches,
+          ...(hostNetworkSuggestion ? { hostNetworkSuggestion } : {}),
+        });
         return;
       }
 
@@ -1204,6 +1211,21 @@ export function createRequestHandler({
         const body = await readJsonBody(req);
         const result = await mgr.createSwitch(body, session, getClientIp(req));
         sendJson(res, 201, result);
+        return;
+      }
+
+      const hostNetworkMatch = pathname.match(/^\/api\/switches\/([^/]+)\/host-network$/);
+      if (hostNetworkMatch && method === 'PUT') {
+        const session = requireAdmin(req);
+        const switchName = decodeParam(hostNetworkMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await mgr.updateSwitchHostNetwork(
+          switchName,
+          body,
+          session,
+          getClientIp(req),
+        );
+        sendJson(res, 200, result);
         return;
       }
 

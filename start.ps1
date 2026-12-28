@@ -183,6 +183,8 @@ if (-not $NoFirewall) {
     Get-NetFirewallRule -DisplayName 'HyperV Web Manager*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
     New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $effectivePort -Profile Private,Domain -Description 'Izin akses web UI HyperV Web Manager dari jaringan lokal (Private/Domain).' | Out-Null
     Write-Host "Firewall: aturan masuk dibuat untuk TCP $effectivePort (profil Private, Domain)." -ForegroundColor DarkGray
+    New-NetFirewallRule -DisplayName 'HyperV Web Manager DHCP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 67 -Profile Any -Description 'Izin DHCP server bawaan HyperV Web Manager untuk VM pada switch Internal.' | Out-Null
+    Write-Host 'Firewall: aturan masuk dibuat untuk UDP 67 (DHCP server bawaan).' -ForegroundColor DarkGray
   } catch {
     Write-Host "Peringatan: gagal membuat aturan firewall: $($_.Exception.Message)" -ForegroundColor Yellow
     Write-Host 'Jika komputer lain tidak bisa membuka UI, buat aturan inbound TCP manual atau jalankan ulang sebagai Administrator.' -ForegroundColor Yellow

@@ -20,6 +20,13 @@ import {
   CHECKPOINT_TYPES,
   CPU_COUNT_MAX,
   CPU_COUNT_MIN,
+  DHCP_DNS_MAX_SERVERS,
+  DHCP_LEASE_SECONDS_DEFAULT,
+  DHCP_LEASE_SECONDS_MAX,
+  DHCP_LEASE_SECONDS_MIN,
+  DHCP_POOL_MAX_ADDRESSES,
+  DHCP_PREFIX_MAX,
+  DHCP_PREFIX_MIN,
   DISK_MAX_GB,
   DISK_MIN_GB,
   IMAGE_ID_MAX_LENGTH,
@@ -35,6 +42,16 @@ import {
   SWITCH_TYPES,
   VM_NAME_MAX_LENGTH,
 } from './limits.js';
+import {
+  broadcastAddressInt,
+  intToIpv4,
+  ipv4ToInt,
+  isInSubnet,
+  isValidIpv4,
+  networkAddressInt,
+  subnetsOverlap,
+} from './dhcp.js';
+import { isReservedSwitch, unsupportedDhcp } from './switch-network.js';
 
 export const ACTIONS = ['start', 'shutdown', 'turnoff', 'restart', 'reset', 'pause', 'resume', 'save'];
 
@@ -629,6 +646,185 @@ export function validateDiskResize(input) {
   return { controllerType, controllerNumber, controllerLocation, sizeGB };
 }
 
+function normalizeIpField(value, label, { required = false } = {}) {
+  if (value === undefined || value === null || value === '') {
+    if (required) throw new UserError(`${label} is required.`, 400);
+    return null;
+  }
+  if (typeof value !== 'string') throw new UserError(`${label} must be text.`, 400);
+  const trimmed = value.trim();
+  if (!trimmed) {
+    if (required) throw new UserError(`${label} is required.`, 400);
+    return null;
+  }
+  if (!isValidIpv4(trimmed)) {
+    throw new UserError(`${label} must be a valid IPv4 address.`, 400);
+  }
+  return trimmed;
+}
+
+export function validateHostNetwork(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('Invalid host network data.', 400);
+  }
+  const keys = Object.keys(input).filter((key) => input[key] !== undefined);
+  const allowed = ['ipAddress', 'prefixLength', 'dhcp'];
+  const unknown = keys.filter((key) => !allowed.includes(key));
+  if (unknown.length > 0) {
+    throw new UserError(`Unknown host network field: ${unknown.join(', ')}.`, 400);
+  }
+  const ipAddress = normalizeIpField(input.ipAddress, 'Host IP address', { required: true });
+  const prefixLength = Number(input.prefixLength);
+  if (
+    !Number.isInteger(prefixLength) ||
+    prefixLength < DHCP_PREFIX_MIN ||
+    prefixLength > DHCP_PREFIX_MAX
+  ) {
+    throw new UserError(
+      `Prefix length must be a whole number between ${DHCP_PREFIX_MIN} and ${DHCP_PREFIX_MAX}.`,
+      400,
+    );
+  }
+  const ipInt = ipv4ToInt(ipAddress);
+  const networkInt = networkAddressInt(ipInt, prefixLength);
+  const broadcastInt = broadcastAddressInt(ipInt, prefixLength);
+  if (ipInt === networkInt) {
+    throw new UserError(
+      `${ipAddress} is the network address for /${prefixLength}; choose a host address.`,
+      400,
+    );
+  }
+  if (ipInt === broadcastInt) {
+    throw new UserError(
+      `${ipAddress} is the broadcast address for /${prefixLength}; choose a host address.`,
+      400,
+    );
+  }
+
+  let dhcp = { enabled: false };
+  if (input.dhcp !== undefined) {
+    const raw = input.dhcp;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new UserError('DHCP configuration must be an object.', 400);
+    }
+    const dhcpKeys = Object.keys(raw).filter((key) => raw[key] !== undefined);
+    const allowedDhcp = [
+      'enabled',
+      'rangeStart',
+      'rangeEnd',
+      'gateway',
+      'dnsServers',
+      'leaseSeconds',
+    ];
+    const unknownDhcp = dhcpKeys.filter((key) => !allowedDhcp.includes(key));
+    if (unknownDhcp.length > 0) {
+      throw new UserError(`Unknown DHCP configuration field: ${unknownDhcp.join(', ')}.`, 400);
+    }
+    if (raw.enabled === undefined) {
+      throw new UserError('DHCP enabled flag is required.', 400);
+    }
+    const enabled = requireBooleanField(raw.enabled, 'DHCP enabled');
+    if (!enabled) {
+      dhcp = { enabled: false };
+    } else {
+      const rangeStart = normalizeIpField(raw.rangeStart, 'DHCP range start', { required: true });
+      const rangeEnd = normalizeIpField(raw.rangeEnd, 'DHCP range end', { required: true });
+      if (
+        !isInSubnet(rangeStart, ipAddress, prefixLength) ||
+        !isInSubnet(rangeEnd, ipAddress, prefixLength)
+      ) {
+        throw new UserError(
+          'DHCP range must be in the same subnet as the host IP address.',
+          400,
+        );
+      }
+      if (
+        ipv4ToInt(rangeStart) === networkInt ||
+        ipv4ToInt(rangeEnd) === networkInt ||
+        ipv4ToInt(rangeStart) === broadcastInt ||
+        ipv4ToInt(rangeEnd) === broadcastInt
+      ) {
+        throw new UserError('DHCP range must use usable host addresses.', 400);
+      }
+      const startInt = ipv4ToInt(rangeStart);
+      const endInt = ipv4ToInt(rangeEnd);
+      if (startInt > endInt) {
+        throw new UserError(
+          'DHCP range start must be less than or equal to the range end.',
+          400,
+        );
+      }
+      if (startInt <= ipInt && ipInt <= endInt) {
+        throw new UserError('DHCP range must not include the host IP address.', 400);
+      }
+      const count = endInt - startInt + 1;
+      if (count > DHCP_POOL_MAX_ADDRESSES) {
+        throw new UserError(
+          `DHCP range must contain at most ${DHCP_POOL_MAX_ADDRESSES} addresses.`,
+          400,
+        );
+      }
+      const gateway = normalizeIpField(raw.gateway, 'Gateway');
+      if (gateway) {
+        if (!isInSubnet(gateway, ipAddress, prefixLength)) {
+          throw new UserError(
+            'Gateway must be in the same subnet as the host IP address.',
+            400,
+          );
+        }
+        const gatewayInt = ipv4ToInt(gateway);
+        if (gatewayInt === networkInt || gatewayInt === broadcastInt) {
+          throw new UserError('Gateway must be a usable host address.', 400);
+        }
+        if (gatewayInt !== ipInt && gatewayInt >= startInt && gatewayInt <= endInt) {
+          throw new UserError('Gateway must not be inside the DHCP range.', 400);
+        }
+      }
+      const dnsServers = [];
+      if (raw.dnsServers !== undefined) {
+        if (!Array.isArray(raw.dnsServers)) {
+          throw new UserError('DNS servers must be an array.', 400);
+        }
+        if (raw.dnsServers.length > DHCP_DNS_MAX_SERVERS) {
+          throw new UserError(
+            `At most ${DHCP_DNS_MAX_SERVERS} DNS servers can be set.`,
+            400,
+          );
+        }
+        for (const item of raw.dnsServers) {
+          const dns = normalizeIpField(item, 'DNS server', { required: true });
+          if (!dnsServers.includes(dns)) dnsServers.push(dns);
+        }
+      }
+      let leaseSeconds = DHCP_LEASE_SECONDS_DEFAULT;
+      if (raw.leaseSeconds !== undefined) {
+        const lease = Number(raw.leaseSeconds);
+        if (
+          !Number.isInteger(lease) ||
+          lease < DHCP_LEASE_SECONDS_MIN ||
+          lease > DHCP_LEASE_SECONDS_MAX
+        ) {
+          throw new UserError(
+            `Lease time must be a whole number between ${DHCP_LEASE_SECONDS_MIN} and ${DHCP_LEASE_SECONDS_MAX} seconds.`,
+            400,
+          );
+        }
+        leaseSeconds = lease;
+      }
+      dhcp = {
+        enabled: true,
+        rangeStart,
+        rangeEnd,
+        gateway: gateway || null,
+        dnsServers,
+        leaseSeconds,
+      };
+    }
+  }
+
+  return { ipAddress, prefixLength, dhcp };
+}
+
 export function validateSwitchSpec(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new UserError('Invalid virtual switch data.', 400);
@@ -637,6 +833,16 @@ export function validateSwitchSpec(input) {
   const switchType = requireStringField(input.switchType, 'Switch type').trim();
   if (!SWITCH_TYPES.includes(switchType)) {
     throw new UserError(`Switch type must be one of: ${SWITCH_TYPES.join(', ')}.`, 400);
+  }
+  let hostNetwork;
+  if (input.hostNetwork !== undefined && input.hostNetwork !== null) {
+    if (switchType !== 'Internal') {
+      throw new UserError(
+        'Host network configuration is only available for Internal switches.',
+        400,
+      );
+    }
+    hostNetwork = validateHostNetwork(input.hostNetwork);
   }
   const netAdapterName = requireStringField(input.netAdapterName ?? '', 'Network adapter name').trim();
   if (netAdapterName.length > SWITCH_NAME_MAX_LENGTH) {
@@ -661,6 +867,7 @@ export function validateSwitchSpec(input) {
     spec.netAdapterName = netAdapterName;
     if (allowManagementOS !== undefined) spec.allowManagementOS = allowManagementOS;
   }
+  if (hostNetwork) spec.hostNetwork = hostNetwork;
   if (notes) spec.notes = notes;
   return spec;
 }
@@ -717,12 +924,14 @@ export function summarizeConfigChanges(patch) {
 }
 
 export class Manager extends EventEmitter {
-  constructor({ service, audit, config, metrics = null, hostId = null }) {
+  constructor({ service, audit, config, metrics = null, hostId = null, switchNetwork = null }) {
     super();
     this.service = service;
     this.audit = audit;
     this.config = config;
     this.hostId = hostId || null;
+    this.switchNetwork = switchNetwork || null;
+    this.lastSwitches = [];
     this.metrics = metrics || new MetricsStore({ intervalMs: config?.metricsIntervalMs ?? METRICS_INTERVAL_MS });
     this.host = null;
     this.vms = [];
@@ -1220,15 +1429,120 @@ export class Manager extends EventEmitter {
     return { ok: true, message: result?.message || 'Done.', switchName: result?.switchName };
   }
 
+  setSwitchNetwork(service) {
+    this.switchNetwork = service || null;
+  }
+
+  _validateHostNetworkAgainstSwitches(switches, targetName, hostNetwork) {
+    const targetKey = targetName ? String(targetName).trim().toLowerCase() : null;
+    const wantedNet = `${intToIpv4(
+      networkAddressInt(ipv4ToInt(hostNetwork.ipAddress), hostNetwork.prefixLength),
+    )}/${hostNetwork.prefixLength}`;
+    for (const sw of Array.isArray(switches) ? switches : []) {
+      if (targetKey && String(sw?.name ?? '').toLowerCase() === targetKey) continue;
+      const ha = sw?.hostAdapter;
+      if (!ha) continue;
+      const addresses =
+        Array.isArray(ha.addresses) && ha.addresses.length > 0
+          ? ha.addresses
+          : ha.ipAddress
+            ? [{ address: ha.ipAddress, prefixLength: ha.prefixLength }]
+            : [];
+      for (const item of addresses) {
+        const address = String(item?.address ?? '');
+        const prefix = Number(item?.prefixLength);
+        if (!isValidIpv4(address) || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+          continue;
+        }
+        if (subnetsOverlap(hostNetwork.ipAddress, hostNetwork.prefixLength, address, prefix)) {
+          throw new UserError(
+            `Subnet ${wantedNet} overlaps with the host adapter of switch '${sw.name}' (${address}/${prefix}).`,
+            400,
+          );
+        }
+      }
+    }
+    if (this.switchNetwork) {
+      for (const cfg of this.switchNetwork.listConfigs()) {
+        if (targetKey && String(cfg.switchName).toLowerCase() === targetKey) continue;
+        if (subnetsOverlap(hostNetwork.ipAddress, hostNetwork.prefixLength, cfg.ipAddress, cfg.prefixLength)) {
+          throw new UserError(
+            `Subnet ${wantedNet} overlaps with the DHCP configuration of switch '${cfg.switchName}'.`,
+            400,
+          );
+        }
+      }
+    }
+  }
+
+  _externalDhcpListeners(sw) {
+    if (this.switchNetwork) return this.switchNetwork.checkSwitch(sw).externalListeners;
+    const hostAdapter = sw?.hostAdapter;
+    if (!hostAdapter) return [];
+    const targetIp = String(hostAdapter.ipAddress || '');
+    return (Array.isArray(hostAdapter.udp67Listeners) ? hostAdapter.udp67Listeners : []).filter(
+      (item) => {
+        const address = String(item?.address || '');
+        return address === '0.0.0.0' || address === targetIp;
+      },
+    );
+  }
+
+  getHostNetworkSuggestion() {
+    if (!this.switchNetwork) return null;
+    return this.switchNetwork.getSuggestion(this.lastSwitches);
+  }
+
   async createSwitch(input, user, ip) {
     const spec = validateSwitchSpec(input);
+    if (spec.hostNetwork) {
+      if (isReservedSwitch(spec.name)) {
+        throw new UserError(
+          `Switch '${spec.name}' is managed by Windows and cannot be configured here.`,
+          409,
+        );
+      }
+      if (spec.hostNetwork.dhcp.enabled && !this.switchNetwork) {
+        throw new UserError('Built-in DHCP is only available on the local host.', 400);
+      }
+      let switches = [];
+      try {
+        switches = await this.service.switches();
+      } catch {}
+      this._validateHostNetworkAgainstSwitches(switches, null, spec.hostNetwork);
+    }
+
+    const opsSpec = { ...spec };
+    if (spec.hostNetwork) {
+      opsSpec.hostNetwork = {
+        ipAddress: spec.hostNetwork.ipAddress,
+        prefixLength: spec.hostNetwork.prefixLength,
+        dhcpEnabled: Boolean(spec.hostNetwork.dhcp.enabled),
+      };
+    }
+    const hostDetail = spec.hostNetwork
+      ? `; hostIp=${spec.hostNetwork.ipAddress}/${spec.hostNetwork.prefixLength}; dhcp=${spec.hostNetwork.dhcp.enabled ? 'on' : 'off'}`
+      : '';
     return this._executeSwitchOp({
       action: 'switch.create',
       target: spec.name,
-      detail: `${spec.switchType}${spec.netAdapterName ? `; adapter=${spec.netAdapterName}` : ''}`,
+      detail: `${spec.switchType}${spec.netAdapterName ? `; adapter=${spec.netAdapterName}` : ''}${hostDetail}`,
       user,
       ip,
-      run: () => this.service.createSwitch(spec),
+      run: async () => {
+        const result = await this.service.createSwitch(opsSpec);
+        if (spec.hostNetwork && this.switchNetwork) {
+          try {
+            await this.switchNetwork.applyPool(spec.name, spec.hostNetwork);
+          } catch (err) {
+            try {
+              await this.service.deleteSwitch(spec.name);
+            } catch {}
+            throw err;
+          }
+        }
+        return result;
+      },
     });
   }
 
@@ -1244,7 +1558,78 @@ export class Manager extends EventEmitter {
       detail: summarizeConfigChanges(patch),
       user,
       ip,
-      run: () => this.service.updateSwitch(currentName, patch),
+      run: async () => {
+        const result = await this.service.updateSwitch(currentName, patch);
+        if (patch.renameTo && this.switchNetwork) {
+          this.switchNetwork.renameSwitch(currentName, result?.switchName || patch.renameTo);
+        }
+        return result;
+      },
+    });
+  }
+
+  async updateSwitchHostNetwork(name, input, user, ip) {
+    const requestedName = requireSwitchName(name);
+    const hostNetwork = validateHostNetwork(input);
+    if (hostNetwork.dhcp.enabled && !this.switchNetwork) {
+      throw new UserError('Built-in DHCP is only available on the local host.', 400);
+    }
+
+    let switches;
+    try {
+      switches = await this.service.switches();
+    } catch (err) {
+      throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
+    }
+    const target = switches.find(
+      (sw) => String(sw?.name ?? '').toLowerCase() === requestedName.toLowerCase(),
+    );
+    if (!target) throw new UserError(`Switch '${requestedName}' not found.`, 404);
+    const switchName = String(target.name);
+    if (target.switchType !== 'Internal') {
+      throw new UserError('Host network configuration is only available for Internal switches.', 400);
+    }
+    if (isReservedSwitch(switchName)) {
+      throw new UserError(
+        `Switch '${switchName}' is managed by Windows and cannot be configured here.`,
+        409,
+      );
+    }
+    if (!target.hostAdapter) {
+      throw new UserError(`The host adapter for switch '${switchName}' was not found.`, 409);
+    }
+    if (this._externalDhcpListeners(target).length > 0) {
+      throw new UserError(
+        'Another DHCP server is already running on this host. Stop it before configuring the host adapter.',
+        409,
+      );
+    }
+    this._validateHostNetworkAgainstSwitches(switches, switchName, hostNetwork);
+
+    const detail = `hostIp=${hostNetwork.ipAddress}/${hostNetwork.prefixLength}; dhcp=${
+      hostNetwork.dhcp.enabled ? 'on' : 'off'
+    }${
+      hostNetwork.dhcp.enabled
+        ? `; range=${hostNetwork.dhcp.rangeStart}-${hostNetwork.dhcp.rangeEnd}`
+        : ''
+    }`;
+    return this._executeSwitchOp({
+      action: 'switch.host-network',
+      target: switchName,
+      detail,
+      user,
+      ip,
+      run: async () => {
+        const result = await this.service.configureHostNetwork(switchName, {
+          ipAddress: hostNetwork.ipAddress,
+          prefixLength: hostNetwork.prefixLength,
+          dhcpEnabled: hostNetwork.dhcp.enabled,
+        });
+        if (this.switchNetwork) {
+          await this.switchNetwork.applyPool(switchName, hostNetwork);
+        }
+        return result;
+      },
     });
   }
 
@@ -1255,7 +1640,11 @@ export class Manager extends EventEmitter {
       target: switchName,
       user,
       ip,
-      run: () => this.service.deleteSwitch(switchName),
+      run: async () => {
+        const result = await this.service.deleteSwitch(switchName);
+        if (this.switchNetwork) this.switchNetwork.removeSwitch(switchName);
+        return result;
+      },
     });
   }
 
@@ -1277,7 +1666,13 @@ export class Manager extends EventEmitter {
 
   async getSwitches() {
     try {
-      return await this.service.switches();
+      const switches = await this.service.switches();
+      this.lastSwitches = switches;
+      if (!this.switchNetwork) {
+        return switches.map((sw) => ({ ...sw, dhcp: unsupportedDhcp() }));
+      }
+      await this.switchNetwork.sync(switches);
+      return switches.map((sw) => ({ ...sw, dhcp: this.switchNetwork.describeSwitch(sw) }));
     } catch (err) {
       throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
     }

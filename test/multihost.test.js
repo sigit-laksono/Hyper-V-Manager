@@ -7,6 +7,7 @@ import { loadConfig } from '../src/config.js';
 import { HostRegistry, MultiHostManager, createService } from '../src/hosts.js';
 import { FakeVmService } from './fakeService.js';
 import { HyperVService, WinrmService } from '../src/hyperv.js';
+import { SwitchNetworkService } from '../src/switch-network.js';
 import { AuditLog } from '../src/audit.js';
 import { UserStore, SessionStore } from '../src/auth.js';
 import { createRequestHandler } from '../src/app.js';
@@ -233,6 +234,49 @@ test('error polling di host A tidak menghentikan atau mengganggu host B', async 
     assert.equal(manager.getState('host-b').agentOk, true);
   } finally {
     manager.stop();
+  }
+});
+
+test('MultiHostManager memasang SwitchNetworkService hanya pada host local', async () => {
+  const dir = makeTempDir('hv-mh-sn-');
+  try {
+    const config = makeTestConfig({
+      hosts: [
+        { id: 'hv-winrm', name: 'WinRM Host', type: 'winrm', computerName: 'hv-winrm.corp.local' },
+        { id: 'local', name: 'Local', type: 'local' },
+      ],
+      defaultHostId: 'local',
+    });
+    const manager = new MultiHostManager({
+      config,
+      audit: makeAudit(),
+      switchNetworkPath: path.join(dir, 'switch-network.json'),
+      services: {
+        local: new FakeVmService({ id: 'local', name: 'Local' }),
+        'hv-winrm': new FakeVmService({ id: 'hv-winrm', name: 'WinRM Host' }),
+      },
+    });
+    try {
+      assert.ok(manager.switchNetwork instanceof SwitchNetworkService);
+      assert.equal(manager.contextFor('local').manager.switchNetwork, manager.switchNetwork);
+      assert.equal(manager.contextFor('hv-winrm').manager.switchNetwork, null);
+
+      manager.start();
+      await delay(30);
+      assert.equal(manager.switchNetwork.started, true);
+
+      const localSwitches = await manager.managerFor('local').getSwitches();
+      assert.equal(localSwitches[0].dhcp.supported, false);
+      assert.match(localSwitches[0].dhcp.reason, /Internal switches/i);
+      const remoteSwitches = await manager.managerFor('hv-winrm').getSwitches();
+      assert.equal(remoteSwitches[0].dhcp.supported, false);
+      assert.match(remoteSwitches[0].dhcp.reason, /local host/i);
+    } finally {
+      manager.stop();
+    }
+    assert.equal(manager.switchNetwork.started, false);
+  } finally {
+    removeTempDir(dir);
   }
 });
 

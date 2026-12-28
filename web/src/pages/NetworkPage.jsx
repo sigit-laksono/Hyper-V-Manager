@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
+import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -7,6 +8,7 @@ import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Grid } from '@astryxdesign/core/Grid';
 import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Layout, LayoutContent, LayoutFooter, HStack, VStack } from '@astryxdesign/core/Layout';
@@ -23,6 +25,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Settings2,
   Trash2,
 } from 'lucide-react';
 import { api } from '../api.js';
@@ -56,6 +59,95 @@ const SWITCH_TYPE_ICONS = {
 
 const NAME_HINT = 'No \\ / : * ? " < > | characters';
 
+const DHCP_BADGES = {
+  running: { label: 'Running', variant: 'success' },
+  stopped: { label: 'Stopped', variant: 'warning' },
+  error: { label: 'Error', variant: 'error' },
+  external: { label: 'Blocked', variant: 'warning' },
+};
+
+const DHCP_TEXT_STATUS = {
+  'not-configured': 'Not configured',
+  disabled: 'Host IP only',
+};
+
+function hostAddressItems(hostAdapter) {
+  if (!hostAdapter) return [];
+  if (Array.isArray(hostAdapter.addresses) && hostAdapter.addresses.length > 0) {
+    return hostAdapter.addresses.filter((item) => item?.address);
+  }
+  return hostAdapter.ipAddress
+    ? [{ address: hostAdapter.ipAddress, prefixLength: hostAdapter.prefixLength }]
+    : [];
+}
+
+function hostPrimaryLabel(sw) {
+  const hostAdapter = sw?.hostAdapter;
+  if (!hostAdapter) return '';
+  const items = hostAddressItems(hostAdapter);
+  const primary = hostAdapter.ipAddress
+    ? { address: hostAdapter.ipAddress, prefixLength: hostAdapter.prefixLength }
+    : items[0];
+  if (!primary?.address) return '';
+  const prefix = Number(primary.prefixLength);
+  return Number.isFinite(prefix) && prefix >= 0 ? `${primary.address}/${prefix}` : primary.address;
+}
+
+function hostAddressSupporting(sw) {
+  const hostAdapter = sw?.hostAdapter;
+  if (!hostAdapter) return '';
+  const extra = Math.max(0, hostAddressItems(hostAdapter).length - 1);
+  const parts = [];
+  if (!hostAdapter.ipAddress) parts.push('No address');
+  else if (hostAdapter.isApipa) parts.push('APIPA (not configured)');
+  else if (hostAdapter.name) parts.push(hostAdapter.name);
+  if (extra > 0) parts.push(`+${extra} more`);
+  return parts.join(' · ');
+}
+
+function dhcpHint(sw) {
+  const dhcp = sw?.dhcp;
+  if (!dhcp) return '';
+  if (dhcp.status === 'external' || dhcp.status === 'stopped') {
+    if (dhcp.reason) return dhcp.reason;
+  }
+  if (dhcp.status === 'error') return dhcp.error || dhcp.reason || '';
+  if ((dhcp.status === 'running' || dhcp.status === 'stopped') && dhcp.config) {
+    let hint = `${dhcp.config.rangeStart} – ${dhcp.config.rangeEnd}`;
+    const leaseCount = Array.isArray(dhcp.leases) ? dhcp.leases.length : 0;
+    if (dhcp.status === 'running' && leaseCount > 0) {
+      hint += ` · ${leaseCount} lease${leaseCount === 1 ? '' : 's'}`;
+    }
+    return hint;
+  }
+  return dhcp.reason || '';
+}
+
+function hostNetworkDefaults(item, suggestion) {
+  const config = item?.dhcp?.config || null;
+  const hostAdapter = item?.hostAdapter || null;
+  const adapterIp =
+    hostAdapter && !hostAdapter.isApipa && hostAdapter.ipAddress
+      ? { ipAddress: hostAdapter.ipAddress, prefixLength: hostAdapter.prefixLength }
+      : null;
+  return {
+    ipAddress: config?.ipAddress || adapterIp?.ipAddress || suggestion?.ipAddress || '',
+    prefixLength: String(
+      config?.prefixLength || adapterIp?.prefixLength || suggestion?.prefixLength || 24,
+    ),
+    dhcpEnabled: config ? Boolean(config.enabled) : true,
+    rangeStart: config?.rangeStart || suggestion?.rangeStart || '',
+    rangeEnd: config?.rangeEnd || suggestion?.rangeEnd || '',
+    gateway: config?.gateway || suggestion?.gateway || '',
+    dnsServers: Array.isArray(config?.dnsServers)
+      ? config.dnsServers.join(', ')
+      : Array.isArray(suggestion?.dnsServers)
+        ? suggestion.dnsServers.join(', ')
+        : '',
+    leaseSeconds: String(config?.leaseSeconds || suggestion?.leaseSeconds || 86400),
+  };
+}
+
 function apiError(err, fallback) {
   if (err?.status === 401) return '';
   return err?.message || fallback;
@@ -74,12 +166,24 @@ function adapterOptionsFor(adapters, extraName = '') {
   ];
 }
 
-function SwitchDialog({ title, subtitle, formId, submitLabel, submitIcon, busy, error, onClose, children, onSubmit }) {
+function SwitchDialog({
+  title,
+  subtitle,
+  formId,
+  submitLabel,
+  submitIcon,
+  busy,
+  error,
+  width = 480,
+  onClose,
+  children,
+  onSubmit,
+}) {
   const handleOpenChange = (open) => {
     if (!open) onClose();
   };
   return (
-    <Dialog isOpen onOpenChange={handleOpenChange} width={480} purpose="form">
+    <Dialog isOpen onOpenChange={handleOpenChange} width={width} purpose="form">
       <Layout
         header={<DialogHeader title={title} subtitle={subtitle} onOpenChange={handleOpenChange} />}
         content={
@@ -113,13 +217,32 @@ function SwitchDialog({ title, subtitle, formId, submitLabel, submitIcon, busy, 
   );
 }
 
-function CreateSwitchDialog({ adapters, adaptersLoading, busy, error, onClose, onSubmit }) {
+function CreateSwitchDialog({ adapters, adaptersLoading, suggestion, busy, error, onClose, onSubmit }) {
   const [name, setName] = useState('');
   const [switchType, setSwitchType] = useState('External');
   const [adapterName, setAdapterName] = useState('');
   const [allowManagementOS, setAllowManagementOS] = useState(true);
   const [notes, setNotes] = useState('');
+  const [configureHost, setConfigureHost] = useState(false);
+  const [hostIp, setHostIp] = useState('');
+  const [prefixLength, setPrefixLength] = useState('24');
+  const [dhcpEnabled, setDhcpEnabled] = useState(true);
+  const [rangeStart, setRangeStart] = useState('');
+  const [rangeEnd, setRangeEnd] = useState('');
   const isExternal = switchType === 'External';
+  const isInternal = switchType === 'Internal';
+
+  function applySuggestion() {
+    setHostIp(suggestion?.ipAddress || '');
+    setPrefixLength(String(suggestion?.prefixLength || 24));
+    setRangeStart(suggestion?.rangeStart || '');
+    setRangeEnd(suggestion?.rangeEnd || '');
+  }
+
+  function handleConfigureHostChange(checked) {
+    setConfigureHost(checked);
+    if (checked && !hostIp) applySuggestion();
+  }
 
   function handleSubmit(e) {
     e?.preventDefault();
@@ -138,6 +261,31 @@ function CreateSwitchDialog({ adapters, adaptersLoading, busy, error, onClose, o
       payload.netAdapterName = adapterName;
       payload.allowManagementOS = Boolean(allowManagementOS);
     }
+    if (isInternal && configureHost) {
+      const ip = hostIp.trim();
+      if (!ip) {
+        onSubmit(null, 'Enter the host IP address.');
+        return;
+      }
+      const prefix = Number(prefixLength);
+      if (!Number.isInteger(prefix) || prefix < 8 || prefix > 30) {
+        onSubmit(null, 'Prefix length must be a whole number between 8 and 30.');
+        return;
+      }
+      const start = rangeStart.trim();
+      const end = rangeEnd.trim();
+      if (dhcpEnabled && (!start || !end)) {
+        onSubmit(null, 'Enter the DHCP range start and end addresses.');
+        return;
+      }
+      payload.hostNetwork = {
+        ipAddress: ip,
+        prefixLength: prefix,
+        dhcp: dhcpEnabled
+          ? { enabled: true, rangeStart: start, rangeEnd: end }
+          : { enabled: false },
+      };
+    }
     onSubmit(payload);
   }
 
@@ -149,6 +297,7 @@ function CreateSwitchDialog({ adapters, adaptersLoading, busy, error, onClose, o
       submitIcon={<Plus size={16} />}
       busy={busy}
       error={error}
+      width={isInternal ? 560 : 480}
       onClose={onClose}
       onSubmit={handleSubmit}
     >
@@ -193,6 +342,80 @@ function CreateSwitchDialog({ adapters, adaptersLoading, busy, error, onClose, o
             description="The host keeps network access through this adapter."
             isDisabled={busy}
           />
+        </>
+      ) : null}
+      {isInternal ? (
+        <>
+          <CheckboxInput
+            label="Configure host adapter and DHCP"
+            value={configureHost}
+            onChange={handleConfigureHostChange}
+            description="Assign an IP address to the host adapter (vEthernet) and optionally run the built-in DHCP server for VMs."
+            isDisabled={busy}
+          />
+          {configureHost ? (
+            <>
+              <Grid columns={2} gap={3}>
+                <TextInput
+                  label="Host IP"
+                  value={hostIp}
+                  onChange={setHostIp}
+                  isRequired
+                  placeholder="192.168.50.1"
+                  autoComplete="off"
+                  hasSpellCheck={false}
+                  isDisabled={busy}
+                  width="100%"
+                />
+                <TextInput
+                  label="Prefix length"
+                  value={prefixLength}
+                  onChange={setPrefixLength}
+                  isRequired
+                  inputMode="numeric"
+                  placeholder="24"
+                  description="8–30 (24 = 255.255.255.0)"
+                  autoComplete="off"
+                  hasSpellCheck={false}
+                  isDisabled={busy}
+                  width="100%"
+                />
+              </Grid>
+              <CheckboxInput
+                label="Run built-in DHCP server"
+                value={dhcpEnabled}
+                onChange={setDhcpEnabled}
+                description="VMs on this switch get an IP address automatically. Only available on the local host."
+                isDisabled={busy}
+              />
+              {dhcpEnabled ? (
+                <Grid columns={2} gap={3}>
+                  <TextInput
+                    label="Range start"
+                    value={rangeStart}
+                    onChange={setRangeStart}
+                    isRequired
+                    placeholder="192.168.50.100"
+                    autoComplete="off"
+                    hasSpellCheck={false}
+                    isDisabled={busy}
+                    width="100%"
+                  />
+                  <TextInput
+                    label="Range end"
+                    value={rangeEnd}
+                    onChange={setRangeEnd}
+                    isRequired
+                    placeholder="192.168.50.200"
+                    autoComplete="off"
+                    hasSpellCheck={false}
+                    isDisabled={busy}
+                    width="100%"
+                  />
+                </Grid>
+              ) : null}
+            </>
+          ) : null}
         </>
       ) : null}
       <TextInput
@@ -300,6 +523,254 @@ function EditSwitchDialog({ item, adapters, busy, error, onClose, onSubmit }) {
   );
 }
 
+function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit }) {
+  const defaults = useMemo(() => hostNetworkDefaults(item, suggestion), [item, suggestion]);
+  const [ipAddress, setIpAddress] = useState(defaults.ipAddress);
+  const [prefixLength, setPrefixLength] = useState(defaults.prefixLength);
+  const [dhcpEnabled, setDhcpEnabled] = useState(defaults.dhcpEnabled);
+  const [rangeStart, setRangeStart] = useState(defaults.rangeStart);
+  const [rangeEnd, setRangeEnd] = useState(defaults.rangeEnd);
+  const [gateway, setGateway] = useState(defaults.gateway);
+  const [dnsServers, setDnsServers] = useState(defaults.dnsServers);
+  const [leaseSeconds, setLeaseSeconds] = useState(defaults.leaseSeconds);
+
+  const dhcp = item.dhcp || {};
+  const leases = Array.isArray(dhcp.leases) ? dhcp.leases : [];
+  const hostAdapter = item.hostAdapter;
+  const config = dhcp.config;
+
+  const statusBanner = (() => {
+    if (dhcp.reserved) {
+      return { status: 'warning', title: 'This switch is managed by Windows and cannot be configured here.' };
+    }
+    if (!dhcp.supported) {
+      return { status: 'warning', title: dhcp.reason || 'Host network configuration is not available for this switch.' };
+    }
+    if (dhcp.status === 'external') {
+      return {
+        status: 'warning',
+        title: 'Another DHCP server is already using this host address.',
+        description: 'Stop the other DHCP server before enabling the built-in DHCP server.',
+      };
+    }
+    if (dhcp.status === 'error') {
+      return {
+        status: 'error',
+        title: 'The built-in DHCP server is not running for this switch.',
+        description: dhcp.error || dhcp.reason || '',
+      };
+    }
+    return null;
+  })();
+
+  function handleSubmit(e) {
+    e?.preventDefault();
+    if (busy) return;
+    const ip = ipAddress.trim();
+    if (!ip) {
+      onSubmit(null, 'Enter the host IP address.');
+      return;
+    }
+    const prefix = Number(prefixLength);
+    if (!Number.isInteger(prefix) || prefix < 8 || prefix > 30) {
+      onSubmit(null, 'Prefix length must be a whole number between 8 and 30.');
+      return;
+    }
+    const payload = {
+      ipAddress: ip,
+      prefixLength: prefix,
+      dhcp: { enabled: false },
+    };
+    if (dhcpEnabled) {
+      const start = rangeStart.trim();
+      const end = rangeEnd.trim();
+      if (!start || !end) {
+        onSubmit(null, 'Enter the DHCP range start and end addresses.');
+        return;
+      }
+      const lease = Number(leaseSeconds);
+      if (!Number.isInteger(lease) || lease < 300 || lease > 2592000) {
+        onSubmit(null, 'Lease time must be a whole number between 300 and 2592000 seconds.');
+        return;
+      }
+      payload.dhcp = {
+        enabled: true,
+        rangeStart: start,
+        rangeEnd: end,
+        gateway: gateway.trim() || null,
+        dnsServers: dnsServers
+          .split(/[\s,]+/)
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+        leaseSeconds: lease,
+      };
+    }
+    onSubmit(payload);
+  }
+
+  const currentHostLabel = hostAdapter?.ipAddress
+    ? `${hostAdapter.ipAddress}/${hostAdapter.prefixLength}`
+    : '';
+
+  return (
+    <SwitchDialog
+      title="Host network"
+      subtitle={`${item.name} · Internal`}
+      formId="host-network-form"
+      submitLabel="Save host network"
+      busy={busy}
+      error={error}
+      width={620}
+      onClose={onClose}
+      onSubmit={handleSubmit}
+    >
+      {statusBanner ? (
+        <Banner
+          status={statusBanner.status}
+          title={statusBanner.title}
+          description={statusBanner.description}
+        />
+      ) : null}
+      {dhcp.supported ? (
+        <Text type="supporting">
+          {hostAdapter?.name
+            ? `Adapter ${hostAdapter.name}${currentHostLabel ? ` · current IP ${currentHostLabel}` : ''}${hostAdapter.status ? ` · ${hostAdapter.status}` : ''}`
+            : 'Host adapter not found.'}
+          {' The host adapter only receives an IP address and prefix; its default gateway and DNS are never changed.'}
+        </Text>
+      ) : null}
+      <Grid columns={2} gap={3}>
+        <TextInput
+          label="Host IP address"
+          value={ipAddress}
+          onChange={setIpAddress}
+          isRequired
+          placeholder="192.168.50.1"
+          description="Assigned to vEthernet (switch)."
+          autoComplete="off"
+          hasSpellCheck={false}
+          isDisabled={busy || !dhcp.supported}
+          width="100%"
+        />
+        <TextInput
+          label="Prefix length"
+          value={prefixLength}
+          onChange={setPrefixLength}
+          isRequired
+          inputMode="numeric"
+          placeholder="24"
+          description="8–30 (24 = 255.255.255.0)"
+          autoComplete="off"
+          hasSpellCheck={false}
+          isDisabled={busy || !dhcp.supported}
+          width="100%"
+        />
+      </Grid>
+      <CheckboxInput
+        label="Run built-in DHCP server"
+        value={dhcpEnabled}
+        onChange={setDhcpEnabled}
+        description="VMs on this switch get an IP address automatically. Only available on the local host."
+        disabledMessage="Built-in DHCP is only available on the local host."
+        isDisabled={busy || !dhcp.supported}
+      />
+      {dhcpEnabled ? (
+        <>
+          <Grid columns={2} gap={3}>
+            <TextInput
+              label="Range start"
+              value={rangeStart}
+              onChange={setRangeStart}
+              isRequired
+              placeholder="192.168.50.100"
+              autoComplete="off"
+              hasSpellCheck={false}
+              isDisabled={busy || !dhcp.supported}
+              width="100%"
+            />
+            <TextInput
+              label="Range end"
+              value={rangeEnd}
+              onChange={setRangeEnd}
+              isRequired
+              placeholder="192.168.50.200"
+              autoComplete="off"
+              hasSpellCheck={false}
+              isDisabled={busy || !dhcp.supported}
+              width="100%"
+            />
+          </Grid>
+          <Grid columns={2} gap={3}>
+            <TextInput
+              label="Default gateway for VMs"
+              isOptional
+              value={gateway}
+              onChange={setGateway}
+              placeholder={ipAddress.trim() || '192.168.50.1'}
+              description="Leave empty when there is no NAT gateway yet."
+              autoComplete="off"
+              hasSpellCheck={false}
+              isDisabled={busy || !dhcp.supported}
+              width="100%"
+            />
+            <TextInput
+              label="DNS servers for VMs"
+              isOptional
+              value={dnsServers}
+              onChange={setDnsServers}
+              placeholder="1.1.1.1, 8.8.8.8"
+              description="Up to 3, separated by commas."
+              autoComplete="off"
+              hasSpellCheck={false}
+              isDisabled={busy || !dhcp.supported}
+              width="100%"
+            />
+          </Grid>
+          <TextInput
+            label="Lease time (seconds)"
+            value={leaseSeconds}
+            onChange={setLeaseSeconds}
+            isRequired
+            inputMode="numeric"
+            description="300–2592000 seconds (default 86400 = 24 hours)."
+            autoComplete="off"
+            hasSpellCheck={false}
+            isDisabled={busy || !dhcp.supported}
+            width="100%"
+          />
+        </>
+      ) : null}
+      {leases.length > 0 ? (
+        <VStack gap={1}>
+          <Text weight="medium" size="sm">{`Active leases (${leases.length})`}</Text>
+          {leases.map((lease) => (
+            <Text key={`${lease.macAddress}-${lease.ipAddress}`} type="supporting" className="mono" maxLines={1}>
+              {[
+                lease.ipAddress,
+                lease.vmName || lease.hostname || 'unknown client',
+                lease.macAddress,
+                lease.expiresAt ? `until ${new Date(lease.expiresAt).toLocaleString()}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </Text>
+          ))}
+        </VStack>
+      ) : null}
+      {config && dhcp.status === 'running' ? (
+        <Text type="supporting">
+          {`The DHCP server is running for ${item.name} with ${(dhcp.leases || []).length} active lease${(dhcp.leases || []).length === 1 ? '' : 's'}.`}
+        </Text>
+      ) : null}
+      {!config ? (
+        <Text type="supporting">
+          This switch has no saved host network configuration yet.
+        </Text>
+      ) : null}
+    </SwitchDialog>
+  );
+}
+
 export default function NetworkPage() {
   const hostId = useStoreSelector(selectHostId);
   const role = useStoreSelector(selectRole);
@@ -328,6 +799,7 @@ export default function NetworkPage() {
 
   const [switches, setSwitches] = useState([]);
   const [adapters, setAdapters] = useState([]);
+  const [suggestion, setSuggestion] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -336,6 +808,8 @@ export default function NetworkPage() {
   const [createError, setCreateError] = useState('');
   const [editItem, setEditItem] = useState(null);
   const [editError, setEditError] = useState('');
+  const [hostNetItem, setHostNetItem] = useState(null);
+  const [hostNetError, setHostNetError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(null);
 
   const loadData = useCallback(async () => {
@@ -347,6 +821,7 @@ export default function NetworkPage() {
         api('GET', store.hostApi('/netadapters', hostId)),
       ]);
       setSwitches(Array.isArray(swRes?.switches) ? swRes.switches : []);
+      setSuggestion(swRes?.hostNetworkSuggestion || null);
       setAdapters(Array.isArray(adRes?.adapters) ? adRes.adapters : []);
     } catch (err) {
       const message = apiError(err, "Couldn't load virtual switches.");
@@ -415,6 +890,38 @@ export default function NetworkPage() {
     } catch (err) {
       const message = apiError(err, "Couldn't update virtual switch.");
       if (message) setEditError(message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleHostNetworkSubmit(payload, validationMessage = '') {
+    if (busy) return;
+    if (validationMessage) {
+      setHostNetError(validationMessage);
+      return;
+    }
+    if (!hostNetItem) return;
+    const name = hostNetItem.name;
+    setBusy('hostNetwork');
+    setHostNetError('');
+    try {
+      const res = await api(
+        'PUT',
+        store.hostApi(`/switches/${encodeURIComponent(name)}/host-network`, hostId),
+        payload,
+        { timeoutMs: 130000 },
+      );
+      store.toast(
+        'success',
+        'Host network saved',
+        res?.message || `Host network for '${name}' was updated.`,
+      );
+      setHostNetItem(null);
+      await afterMutation();
+    } catch (err) {
+      const message = apiError(err, "Couldn't update the host network.");
+      if (message) setHostNetError(message);
     } finally {
       setBusy(null);
     }
@@ -503,6 +1010,119 @@ export default function NetworkPage() {
       },
     },
     {
+      key: 'hostIp',
+      header: 'Host IP',
+      width: proportional(3, { minWidth: 180 }),
+      renderCell: (sw) => {
+        if (sw.switchType !== 'Internal') {
+          return (
+            <Text as="span" type="supporting">
+              {EMPTY_VALUE}
+            </Text>
+          );
+        }
+        const label = hostPrimaryLabel(sw);
+        if (!sw.hostAdapter) {
+          return (
+            <Text as="span" type="supporting">
+              Adapter not found
+            </Text>
+          );
+        }
+        if (!label) {
+          return (
+            <Text as="span" type="supporting">
+              No address
+            </Text>
+          );
+        }
+        const supporting = hostAddressSupporting(sw);
+        return (
+          <VStack gap={0}>
+            <Text as="span" weight="medium" className="mono" maxLines={1}>
+              {label}
+            </Text>
+            {supporting ? (
+              <Text as="span" type="supporting" maxLines={1}>
+                {supporting}
+              </Text>
+            ) : null}
+          </VStack>
+        );
+      },
+    },
+    {
+      key: 'dhcp',
+      header: 'DHCP',
+      width: proportional(3, { minWidth: 170 }),
+      renderCell: (sw) => {
+        if (sw.switchType !== 'Internal') {
+          return (
+            <Text as="span" type="supporting">
+              {EMPTY_VALUE}
+            </Text>
+          );
+        }
+        const dhcp = sw.dhcp;
+        if (!dhcp) {
+          return (
+            <Text as="span" type="supporting">
+              {EMPTY_VALUE}
+            </Text>
+          );
+        }
+        if (dhcp.reserved) {
+          return (
+            <Text as="span" type="supporting">
+              Managed by Windows
+            </Text>
+          );
+        }
+        if (!dhcp.supported) {
+          return (
+            <VStack gap={0}>
+              <Text as="span" type="supporting">
+                Unavailable
+              </Text>
+              {dhcp.reason ? (
+                <Text as="span" type="supporting" maxLines={2}>
+                  {dhcp.reason}
+                </Text>
+              ) : null}
+            </VStack>
+          );
+        }
+        const badge = DHCP_BADGES[dhcp.status];
+        const hint = dhcpHint(sw);
+        if (!badge) {
+          return (
+            <VStack gap={0}>
+              <Text as="span" type="supporting">
+                {DHCP_TEXT_STATUS[dhcp.status] || dhcp.reason || EMPTY_VALUE}
+              </Text>
+              {hint ? (
+                <Text as="span" type="supporting" maxLines={2}>
+                  {hint}
+                </Text>
+              ) : null}
+            </VStack>
+          );
+        }
+        return (
+          <VStack gap={0}>
+            <HStack gap={2} vAlign="center">
+              <Badge label={badge.label} variant={badge.variant} />
+            </HStack>
+            {hint ? (
+              <Text as="span" type="supporting" maxLines={2}>
+                {hint}
+              </Text>
+            ) : null}
+          </VStack>
+        );
+      },
+    },
+    {
       key: 'vms',
       header: 'VMs',
       width: pixel(84),
@@ -549,6 +1169,19 @@ export default function NetworkPage() {
                 setEditItem(sw);
               },
             },
+            ...(sw.switchType === 'Internal' && sw.dhcp?.supported
+              ? [
+                  {
+                    id: 'hostNetwork',
+                    label: 'Host network',
+                    icon: <Settings2 size={16} />,
+                    onClick: () => {
+                      setHostNetError('');
+                      setHostNetItem(sw);
+                    },
+                  },
+                ]
+              : []),
             { type: 'divider' },
             {
               id: 'delete',
@@ -672,6 +1305,7 @@ export default function NetworkPage() {
         <CreateSwitchDialog
           adapters={adapters}
           adaptersLoading={loading && adapters.length === 0}
+          suggestion={suggestion}
           busy={busy === 'create'}
           error={createError}
           onClose={() => {
@@ -696,6 +1330,22 @@ export default function NetworkPage() {
             setEditError('');
           }}
           onSubmit={handleEditSubmit}
+        />
+      ) : null}
+
+      {hostNetItem ? (
+        <HostNetworkDialog
+          key={hostNetItem.name}
+          item={hostNetItem}
+          suggestion={suggestion}
+          busy={busy === 'hostNetwork'}
+          error={hostNetError}
+          onClose={() => {
+            if (busy === 'hostNetwork') return;
+            setHostNetItem(null);
+            setHostNetError('');
+          }}
+          onSubmit={handleHostNetworkSubmit}
         />
       ) : null}
 

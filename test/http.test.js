@@ -8,6 +8,7 @@ import { createRequestHandler, LOGIN_RATE_LIMITS, SSE_RETRY_MS } from '../src/ap
 import { UserStore, SessionStore } from '../src/auth.js';
 import { AuditLog } from '../src/audit.js';
 import { Manager } from '../src/manager.js';
+import { SwitchNetworkService } from '../src/switch-network.js';
 import { VERSION } from '../src/config.js';
 import { makeTempDir, removeTempDir, makeTestConfig, delay } from './helpers.js';
 
@@ -34,10 +35,70 @@ function storageSettings(rootPath) {
   };
 }
 
+function testHostAdapter(overrides = {}) {
+  return {
+    name: 'vEthernet (Test)',
+    interfaceIndex: 5,
+    status: 'Up',
+    macAddress: '00-15-5D-00-00-05',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    isApipa: false,
+    addresses: [{ address: '192.168.50.1', prefixLength: 24, origin: 'Manual' }],
+    gateway: '',
+    dnsServers: [],
+    dhcpEnabled: false,
+    udp67Listeners: [],
+    ...overrides,
+  };
+}
+
 class TestVmService {
   constructor() {
     this.seed = 1;
     this.vms = new Map();
+    this.switchCalls = [];
+    this.switchList = [
+      {
+        name: 'Default Switch',
+        switchType: 'Internal',
+        netAdapter: '',
+        allowManagementOS: true,
+        notes: '',
+        hostAdapter: testHostAdapter({
+          name: 'vEthernet (Default Switch)',
+          ipAddress: '172.26.32.1',
+          prefixLength: 20,
+          addresses: [{ address: '172.26.32.1', prefixLength: 20, origin: 'Manual' }],
+          udp67Listeners: [{ address: '172.26.32.1', pid: 99 }],
+        }),
+      },
+      {
+        name: 'Switch-B',
+        switchType: 'Private',
+        netAdapter: '',
+        allowManagementOS: false,
+        notes: '',
+        hostAdapter: null,
+      },
+      {
+        name: 'Lab-Net',
+        switchType: 'Internal',
+        netAdapter: '',
+        allowManagementOS: true,
+        notes: '',
+        hostAdapter: testHostAdapter({
+          name: 'vEthernet (Lab-Net)',
+          interfaceIndex: 6,
+          macAddress: '00-15-5D-00-00-06',
+          ipAddress: '169.254.10.20',
+          prefixLength: 16,
+          isApipa: true,
+          addresses: [{ address: '169.254.10.20', prefixLength: 16, origin: 'WellKnown' }],
+          dhcpEnabled: true,
+        }),
+      },
+    ];
     this.storageSettings = storageSettings('D:\\Hyper-V');
     this._add({
       name: 'Web-Frontend-01',
@@ -207,10 +268,70 @@ class TestVmService {
   }
 
   async switches() {
-    return [
-      { name: 'Default Switch', switchType: 'Internal', netAdapter: '', allowManagementOS: true },
-      { name: 'Switch-B', switchType: 'Private', netAdapter: '', allowManagementOS: false },
-    ];
+    return this.switchList.map((item) => ({
+      ...item,
+      hostAdapter: item.hostAdapter
+        ? {
+            ...item.hostAdapter,
+            addresses: item.hostAdapter.addresses.map((entry) => ({ ...entry })),
+            udp67Listeners: item.hostAdapter.udp67Listeners.map((entry) => ({ ...entry })),
+          }
+        : null,
+    }));
+  }
+
+  async createSwitch(spec) {
+    this.switchCalls.push(['createSwitch', spec]);
+    this.switchList.push({
+      name: spec.name,
+      switchType: spec.switchType,
+      netAdapter: '',
+      allowManagementOS: true,
+      notes: spec.notes || '',
+      hostAdapter: spec.hostNetwork
+        ? testHostAdapter({
+            name: `vEthernet (${spec.name})`,
+            interfaceIndex: 20,
+            ipAddress: spec.hostNetwork.ipAddress,
+            prefixLength: spec.hostNetwork.prefixLength,
+            addresses: [
+              {
+                address: spec.hostNetwork.ipAddress,
+                prefixLength: spec.hostNetwork.prefixLength,
+                origin: 'Manual',
+              },
+            ],
+          })
+        : null,
+    });
+    return { message: `Virtual switch '${spec.name}' created.`, switchName: spec.name };
+  }
+
+  async configureHostNetwork(name, options) {
+    this.switchCalls.push(['configureHostNetwork', name, options]);
+    const item = this.switchList.find(
+      (entry) => entry.name.toLowerCase() === String(name).toLowerCase(),
+    );
+    if (!item) {
+      const err = new Error(`Switch '${name}' not found.`);
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+    item.hostAdapter = {
+      ...(item.hostAdapter || testHostAdapter({ name: `vEthernet (${item.name})` })),
+      ipAddress: options.ipAddress,
+      prefixLength: options.prefixLength,
+      isApipa: false,
+      addresses: [
+        { address: options.ipAddress, prefixLength: options.prefixLength, origin: 'Manual' },
+      ],
+      dhcpEnabled: false,
+    };
+    return {
+      message: `Host network for '${item.name}' was updated.`,
+      switchName: item.name,
+      ...options,
+    };
   }
 
   async action(name, action) {
@@ -347,7 +468,7 @@ class TestVmService {
   }
 }
 
-async function startTestServer({ heartbeatMs = 60000, configOverrides = {} } = {}) {
+async function startTestServer({ heartbeatMs = 60000, configOverrides = {}, switchNetwork = null } = {}) {
   const dir = makeTempDir('hv-http-');
   const publicDir = path.join(dir, 'public');
   fs.mkdirSync(publicDir, { recursive: true });
@@ -365,7 +486,7 @@ async function startTestServer({ heartbeatMs = 60000, configOverrides = {} } = {
   });
   const sessions = new SessionStore(config.sessionTtlHours * 3600 * 1000);
   const service = new TestVmService();
-  const manager = new Manager({ service, audit, config });
+  const manager = new Manager({ service, audit, config, switchNetwork });
   await manager.poll();
 
   const app = createRequestHandler({
@@ -392,6 +513,7 @@ async function startTestServer({ heartbeatMs = 60000, configOverrides = {} } = {
     users,
     audit,
     manager,
+    service,
     async close() {
       app.close();
       manager.stop();
@@ -707,6 +829,162 @@ test('integration HTTP: katalog image hanya untuk admin', async () => {
     assert.equal(images.json.images[0].id, 'ubuntu-server-24.04-lts/disk.vhdx');
   } finally {
     await ctx.close();
+  }
+});
+
+test('integration HTTP: host network switch Internal dan DHCP server bawaan', async () => {
+  const snDir = makeTempDir('hv-http-sn-');
+  const switchNetwork = new SwitchNetworkService({
+    filePath: path.join(snDir, 'switch-network.json'),
+    logger: { error() {} },
+  });
+  switchNetwork.load();
+  const ctx = await startTestServer({ switchNetwork });
+  try {
+    const admin = await login(ctx.port, 'admin', 'AdminPass123');
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+
+    const viewerList = await request(ctx.port, {
+      urlPath: '/api/hosts/local/switches',
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(viewerList.status, 200);
+    assert.equal(viewerList.json.switches.length, 3);
+
+    const listRes = await request(ctx.port, {
+      urlPath: '/api/hosts/local/switches',
+      headers: { cookie: admin.cookie },
+    });
+    assert.equal(listRes.status, 200);
+    const byName = new Map(listRes.json.switches.map((sw) => [sw.name, sw]));
+    assert.equal(byName.get('Default Switch').dhcp.reserved, true);
+    assert.equal(byName.get('Default Switch').dhcp.status, 'reserved');
+    assert.equal(byName.get('Switch-B').dhcp.supported, false);
+    assert.equal(byName.get('Lab-Net').dhcp.supported, true);
+    assert.equal(byName.get('Lab-Net').dhcp.status, 'not-configured');
+    assert.equal(byName.get('Lab-Net').hostAdapter.isApipa, true);
+    assert.equal(listRes.json.hostNetworkSuggestion.ipAddress, '192.168.50.1');
+    assert.equal(listRes.json.hostNetworkSuggestion.rangeStart, '192.168.50.100');
+
+    const payload = {
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      dhcp: {
+        enabled: true,
+        rangeStart: '192.168.50.100',
+        rangeEnd: '192.168.50.200',
+        gateway: null,
+        dnsServers: ['1.1.1.1'],
+        leaseSeconds: 3600,
+      },
+    };
+    const noCsrf = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { cookie: admin.cookie },
+      body: payload,
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const viewerPut = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { ...CSRF, cookie: viewer.cookie },
+      body: payload,
+    });
+    assert.equal(viewerPut.status, 403);
+
+    const invalid = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { ipAddress: '999.1.1.1', prefixLength: 24, dhcp: { enabled: false } },
+    });
+    assert.equal(invalid.status, 400);
+
+    const putRes = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: payload,
+    });
+    assert.equal(putRes.status, 200);
+    assert.equal(putRes.json.switchName, 'Lab-Net');
+    assert.deepEqual(ctx.service.switchCalls[0], [
+      'configureHostNetwork',
+      'Lab-Net',
+      { ipAddress: '192.168.50.1', prefixLength: 24, dhcpEnabled: true },
+    ]);
+    assert.equal(switchNetwork.getConfig('Lab-Net').dhcp.rangeStart, '192.168.50.100');
+    assert.equal(switchNetwork.dhcp.hasPool('Lab-Net'), true);
+
+    const reservedPut = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Default%20Switch/host-network',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { ipAddress: '172.26.32.9', prefixLength: 20, dhcp: { enabled: false } },
+    });
+    assert.equal(reservedPut.status, 409);
+
+    const privatePut = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Switch-B/host-network',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: { ipAddress: '192.168.60.1', prefixLength: 24, dhcp: { enabled: false } },
+    });
+    assert.equal(privatePut.status, 400);
+
+    const createRes = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/hosts/local/switches',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: {
+        name: 'New-Net',
+        switchType: 'Internal',
+        hostNetwork: {
+          ipAddress: '192.168.52.1',
+          prefixLength: 24,
+          dhcp: {
+            enabled: true,
+            rangeStart: '192.168.52.100',
+            rangeEnd: '192.168.52.200',
+          },
+        },
+      },
+    });
+    assert.equal(createRes.status, 201);
+    assert.equal(createRes.json.switchName, 'New-Net');
+    const createCall = ctx.service.switchCalls.find((call) => call[0] === 'createSwitch');
+    assert.deepEqual(createCall[1].hostNetwork, {
+      ipAddress: '192.168.52.1',
+      prefixLength: 24,
+      dhcpEnabled: true,
+    });
+    assert.equal(switchNetwork.getConfig('New-Net').dhcp.rangeStart, '192.168.52.100');
+
+    const finalList = await request(ctx.port, {
+      urlPath: '/api/hosts/local/switches',
+      headers: { cookie: admin.cookie },
+    });
+    assert.equal(finalList.status, 200);
+    const finalByName = new Map(finalList.json.switches.map((sw) => [sw.name, sw]));
+    assert.equal(finalByName.get('Lab-Net').dhcp.status, 'stopped');
+    assert.equal(finalByName.get('Lab-Net').dhcp.config.rangeEnd, '192.168.50.200');
+    assert.equal(finalByName.get('New-Net').dhcp.status, 'stopped');
+    assert.equal(finalByName.get('New-Net').dhcp.config.gateway, null);
+    assert.equal(finalList.json.hostNetworkSuggestion.ipAddress, '192.168.51.1');
+
+    await delay(20);
+    assert.ok(
+      ctx.audit.entries.some((entry) => entry.action === 'switch.host-network' && entry.target === 'Lab-Net'),
+    );
+    assert.ok(
+      ctx.audit.entries.some((entry) => entry.action === 'switch.create' && entry.target === 'New-Net'),
+    );
+  } finally {
+    await ctx.close();
+    switchNetwork.stop();
+    removeTempDir(snDir);
   }
 });
 
