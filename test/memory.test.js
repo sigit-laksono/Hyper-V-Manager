@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { vmMemoryInfo } from '../web/src/memory.js';
+import { dynamicMemoryLimits, vmMemoryInfo } from '../web/src/memory.js';
 
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
@@ -32,4 +32,17 @@ test('vmMemoryInfo aman untuk data kosong dan tidak pernah negatif', () => {
   });
   assert.equal(vmMemoryInfo({ memoryStartup: -100, memoryAssigned: -5 }).startup, 0);
   assert.equal(vmMemoryInfo({ memoryStartup: -100, memoryAssigned: -5 }).assigned, 0);
+});
+
+test('dynamicMemoryLimits mengunci minimum 1024 MB dan maximum mengikuti memory', () => {
+  assert.deepEqual(dynamicMemoryLimits(4096), { min: 1024, max: 4096 });
+  assert.deepEqual(dynamicMemoryLimits(1024), { min: 1024, max: 1024 });
+  assert.deepEqual(dynamicMemoryLimits(2048.9), { min: 1024, max: 2048 });
+});
+
+test('dynamicMemoryLimits menjaga maximum minimal 1024 MB dan aman untuk nilai tidak valid', () => {
+  assert.deepEqual(dynamicMemoryLimits(512), { min: 1024, max: 1024 });
+  assert.deepEqual(dynamicMemoryLimits(0), { min: 1024, max: 1024 });
+  assert.deepEqual(dynamicMemoryLimits(''), { min: 1024, max: 1024 });
+  assert.deepEqual(dynamicMemoryLimits(undefined), { min: 1024, max: 1024 });
 });

@@ -27,12 +27,14 @@ import {
   AUTOMATIC_STOP_OPTIONS,
   BOOT_DEVICE_OPTIONS,
   CHECKPOINT_TYPE_OPTIONS,
+  DYNAMIC_MEMORY_MIN_MB,
   MAX_NETWORK_ADAPTERS,
   MEMORY_MAX_MB,
   MEMORY_MIN_MB,
   NOTES_MAX_LENGTH,
   SECURE_BOOT_TEMPLATE_OPTIONS,
 } from '../constants.js';
+import { dynamicMemoryLimits } from '../memory.js';
 import { ChangePasswordDialog } from './UserModals.jsx';
 import { useStoreSelector, useStoreState } from './useStoreState.js';
 
@@ -157,8 +159,6 @@ function CreateVmDialog({ state }) {
   const [memoryMB, setMemoryMB] = useState(4096);
   const [diskGB, setDiskGB] = useState(60);
   const [dynamicMemory, setDynamicMemory] = useState(true);
-  const [memoryMinMB, setMemoryMinMB] = useState(1024);
-  const [memoryMaxMB, setMemoryMaxMB] = useState(8192);
   const [networkAdapters, setNetworkAdapters] = useState([{ switchName: '' }]);
   const [isoPath, setIsoPath] = useState('');
   const [secureBoot, setSecureBoot] = useState(true);
@@ -247,37 +247,16 @@ function CreateVmDialog({ state }) {
     );
   }
 
-  function clampRangeForMemory(mem) {
-    if (!Number.isFinite(mem) || mem < MEMORY_MIN_MB) return;
-    setMemoryMinMB((prev) => {
-      const value = Number(prev);
-      return Number.isFinite(value) && value >= MEMORY_MIN_MB && value <= mem
-        ? prev
-        : Math.max(MEMORY_MIN_MB, Math.min(mem, MEMORY_MAX_MB));
-    });
-    setMemoryMaxMB((prev) => {
-      const value = Number(prev);
-      return Number.isFinite(value) && value >= mem && value <= MEMORY_MAX_MB
-        ? prev
-        : Math.min(MEMORY_MAX_MB, Math.max(mem, MEMORY_MIN_MB));
-    });
-  }
+  const { min: memoryMinMB, max: memoryMaxMB } = dynamicMemoryLimits(memoryMB);
 
   function handleMemoryMBChange(value) {
     setMemoryMB(value);
-    if (dynamicMemory) clampRangeForMemory(Number(value));
   }
 
   function handleDynamicChange(checked) {
     setDynamicMemory(checked);
-    if (checked) {
-      const mem = Number(memoryMB) || 4096;
-      if (!memoryMinMB || Number(memoryMinMB) > mem) {
-        setMemoryMinMB(Math.max(MEMORY_MIN_MB, Math.floor(mem / 2)));
-      }
-      if (memoryMaxMB == null || Number(memoryMaxMB) < mem) {
-        setMemoryMaxMB(Math.min(MEMORY_MAX_MB, Math.max(mem * 2, 1024)));
-      }
+    if (checked && Number(memoryMB) < DYNAMIC_MEMORY_MIN_MB) {
+      setMemoryMB(DYNAMIC_MEMORY_MIN_MB);
     }
   }
 
@@ -295,12 +274,13 @@ function CreateVmDialog({ state }) {
       return;
     }
     const startupMB = Number(memoryMB);
+    const startupMinMB = dynamicMemory ? DYNAMIC_MEMORY_MIN_MB : MEMORY_MIN_MB;
     if (
       !Number.isFinite(startupMB) ||
-      startupMB < MEMORY_MIN_MB ||
+      startupMB < startupMinMB ||
       startupMB > MEMORY_MAX_MB
     ) {
-      store.setModalError(`Memory must be between ${MEMORY_MIN_MB} and ${MEMORY_MAX_MB} MB.`);
+      store.setModalError(`Memory must be between ${startupMinMB} and ${MEMORY_MAX_MB} MB.`);
       return;
     }
     if (!Number.isInteger(startupMB)) {
@@ -315,7 +295,6 @@ function CreateVmDialog({ state }) {
       ? validateDynamicMemoryEn(startupMB, memoryMinMB, memoryMaxMB)
       : '';
     if (dynamicMessage) {
-      setIsAdvancedOpen(true);
       store.setModalError(dynamicMessage);
       return;
     }
@@ -350,8 +329,8 @@ function CreateVmDialog({ state }) {
     };
     if (cloudInit) payload.cloudInit = cloudInit;
     if (dynamicMemory) {
-      payload.memoryMinMB = Number(memoryMinMB);
-      payload.memoryMaxMB = Number(memoryMaxMB);
+      payload.memoryMinMB = DYNAMIC_MEMORY_MIN_MB;
+      payload.memoryMaxMB = startupMB;
     }
     if (payload.generation === 2) {
       payload.secureBoot = selectedImage ? true : Boolean(secureBoot);
@@ -554,7 +533,7 @@ function CreateVmDialog({ state }) {
                     label="Memory (MB)"
                     value={memoryMB}
                     onChange={handleMemoryMBChange}
-                    min={MEMORY_MIN_MB}
+                    min={dynamicMemory ? DYNAMIC_MEMORY_MIN_MB : MEMORY_MIN_MB}
                     max={MEMORY_MAX_MB}
                     step={1}
                   />
@@ -584,16 +563,16 @@ function CreateVmDialog({ state }) {
                           <NumberInput
                             label="Minimum (MB)"
                             value={memoryMinMB}
-                            onChange={setMemoryMinMB}
-                            min={MEMORY_MIN_MB}
+                            isReadOnly
+                            min={DYNAMIC_MEMORY_MIN_MB}
                             max={MEMORY_MAX_MB}
                             step={1}
                           />
                           <NumberInput
                             label="Maximum (MB)"
                             value={memoryMaxMB}
-                            onChange={setMemoryMaxMB}
-                            min={MEMORY_MIN_MB}
+                            isReadOnly
+                            min={DYNAMIC_MEMORY_MIN_MB}
                             max={MEMORY_MAX_MB}
                             step={1}
                           />

@@ -12,6 +12,8 @@ import {
 // Batas form Buat VM/Edit Konfigurasi, selaras dengan src/limits.js di server.
 export const MEMORY_MIN_MB = 32;
 export const MEMORY_MAX_MB = 4194304;
+// Dialog Create VM mengunci Minimum dynamic memory di 1024 MB (server tetap menerima >= MEMORY_MIN_MB).
+export const DYNAMIC_MEMORY_MIN_MB = 1024;
 export const NOTES_MAX_LENGTH = 1000;
 export const MAX_NETWORK_ADAPTERS = 8;
 
