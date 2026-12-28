@@ -256,7 +256,9 @@ test('validateCreateSpec menerima spesifikasi valid (memori statis dan dinamis)'
   delete tanpaFieldBoolean.dynamicMemory;
   delete tanpaFieldBoolean.startAfterCreate;
   const bawaan = validateCreateSpec(tanpaFieldBoolean);
-  assert.equal(bawaan.dynamicMemory, false);
+  assert.equal(bawaan.dynamicMemory, true);
+  assert.equal(bawaan.memoryMinMB, 2048);
+  assert.equal(bawaan.memoryMaxMB, 2048);
   assert.equal(bawaan.startAfterCreate, false);
 
   const dinamis = validateCreateSpec(

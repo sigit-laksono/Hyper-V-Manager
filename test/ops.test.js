@@ -56,6 +56,7 @@ $global:HvMockState = @{
     NewFirewallRule = @()
     NewNat = @()
     RemoveNat = @()
+    SetVMMemory = @()
   }
 }
 function Add-MockVm($vm) { $global:HvMockState.Vms[$vm.Name] = $vm }
@@ -295,6 +296,13 @@ function Set-VMProcessor {
 }
 function Set-VMMemory {
   [CmdletBinding()] param($VM, $DynamicMemoryEnabled, $StartupBytes, $MinimumBytes, $MaximumBytes)
+  $global:HvMockState.Calls.SetVMMemory += [pscustomobject]@{
+    VM = [string]$VM.Name
+    DynamicMemoryEnabled = [bool]$DynamicMemoryEnabled
+    StartupBytes = [int64]$StartupBytes
+    MinimumBytes = if ($PSBoundParameters.ContainsKey('MinimumBytes')) { [int64]$MinimumBytes } else { $null }
+    MaximumBytes = if ($PSBoundParameters.ContainsKey('MaximumBytes')) { [int64]$MaximumBytes } else { $null }
+  }
 }
 function Set-VMFirmware {
   [CmdletBinding()] param($VM, $EnableSecureBoot, $SecureBootTemplate, $FirstBootDevice)
@@ -412,6 +420,15 @@ Write-Output ('__CALLS__' + (ConvertTo-Json @{
   NewFirewallRule = @($global:HvMockState.Calls.NewFirewallRule)
   NewNat = @($global:HvMockState.Calls.NewNat)
   RemoveNat = @($global:HvMockState.Calls.RemoveNat)
+  SetVMMemory = @($global:HvMockState.Calls.SetVMMemory | ForEach-Object {
+    [pscustomobject]@{
+      VM = [string]$_.VM
+      DynamicMemoryEnabled = [bool]$_.DynamicMemoryEnabled
+      StartupBytes = [int64]$_.StartupBytes
+      MinimumBytes = $_.MinimumBytes
+      MaximumBytes = $_.MaximumBytes
+    }
+  })
   NetNat = @($global:HvMockState.NetNat | ForEach-Object {
     [pscustomobject]@{
       Name = [string]$_.Name
@@ -610,6 +627,36 @@ test('ops.ps1: create-vm menolak startAfterCreate non-boolean', { skip }, () => 
   assert.equal(result.code, 'INVALID_INPUT');
   assert.match(result.error, /boolean/i);
   assert.deepEqual(calls.NewVm, []);
+});
+
+test('ops.ps1: create-vm memaksa dynamic memory off lewat Set-VMMemory saat dynamicMemory false', { skip }, () => {
+  const { result, calls } = runOps('$global:HvMockState.RemoveSucceeds = $true', createPayload);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.SetVMMemory.length, 1);
+  assert.deepEqual(calls.SetVMMemory[0], {
+    VM: 'New-VM',
+    DynamicMemoryEnabled: false,
+    StartupBytes: 1024 * 1024 * 1024,
+    MinimumBytes: null,
+    MaximumBytes: null,
+  });
+});
+
+test('ops.ps1: create-vm mengatur dynamic memory on dengan Min/Max saat dynamicMemory true', { skip }, () => {
+  const payload = structuredClone(createPayload);
+  payload.spec.dynamicMemory = true;
+  payload.spec.memoryMinMB = 512;
+  payload.spec.memoryMaxMB = 4096;
+  const { result, calls } = runOps('$global:HvMockState.RemoveSucceeds = $true', payload);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.SetVMMemory.length, 1);
+  assert.deepEqual(calls.SetVMMemory[0], {
+    VM: 'New-VM',
+    DynamicMemoryEnabled: true,
+    StartupBytes: 1024 * 1024 * 1024,
+    MinimumBytes: 512 * 1024 * 1024,
+    MaximumBytes: 4096 * 1024 * 1024,
+  });
 });
 
 test('ops.ps1: delete-vm mendeteksi disk yang dipakai snapshot VM lain', { skip }, () => {

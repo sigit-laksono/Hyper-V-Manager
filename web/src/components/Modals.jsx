@@ -156,7 +156,7 @@ function CreateVmDialog({ state }) {
   const [cpuCount, setCpuCount] = useState(defaultCpu);
   const [memoryMB, setMemoryMB] = useState(4096);
   const [diskGB, setDiskGB] = useState(60);
-  const [dynamicMemory, setDynamicMemory] = useState(false);
+  const [dynamicMemory, setDynamicMemory] = useState(true);
   const [memoryMinMB, setMemoryMinMB] = useState(1024);
   const [memoryMaxMB, setMemoryMaxMB] = useState(8192);
   const [networkAdapters, setNetworkAdapters] = useState([{ switchName: '' }]);
@@ -367,7 +367,6 @@ function CreateVmDialog({ state }) {
   }
 
   const advancedSummary = [
-    dynamicMemory ? 'Dynamic memory' : null,
     generation === '2' ? (secureBoot ? 'Secure Boot on' : 'Secure Boot off') : null,
   ]
     .filter(Boolean)
@@ -568,6 +567,41 @@ function CreateVmDialog({ state }) {
                     step={1}
                   />
                   </Grid>
+                  <VStack gap={2}>
+                    <CheckboxInput
+                      label="Dynamic memory"
+                      value={dynamicMemory}
+                      onChange={handleDynamicChange}
+                      description={
+                        dynamicMemory
+                          ? 'Hyper-V grows or shrinks RAM between minimum and maximum as the guest needs it.'
+                          : 'VM gets a fixed amount of RAM equal to startup memory.'
+                      }
+                    />
+                    {dynamicMemory ? (
+                      <VStack gap={2}>
+                        <Grid columns={{ minWidth: 150, max: 2 }} gap={3}>
+                          <NumberInput
+                            label="Minimum (MB)"
+                            value={memoryMinMB}
+                            onChange={setMemoryMinMB}
+                            min={MEMORY_MIN_MB}
+                            max={MEMORY_MAX_MB}
+                            step={1}
+                          />
+                          <NumberInput
+                            label="Maximum (MB)"
+                            value={memoryMaxMB}
+                            onChange={setMemoryMaxMB}
+                            min={MEMORY_MIN_MB}
+                            max={MEMORY_MAX_MB}
+                            step={1}
+                          />
+                        </Grid>
+                        {dynamicError ? <Banner status="error" title={dynamicError} /> : null}
+                      </VStack>
+                    ) : null}
+                  </VStack>
                 </FormSection>
 
                 <FormSection title="Network">
@@ -652,35 +686,6 @@ function CreateVmDialog({ state }) {
                   }
                 >
                   <VStack gap={4} className="create-advanced">
-                    <CheckboxInput
-                      label="Dynamic memory"
-                      value={dynamicMemory}
-                      onChange={handleDynamicChange}
-                    />
-                    {dynamicMemory ? (
-                      <VStack gap={2}>
-                        <Grid columns={{ minWidth: 150, max: 2 }} gap={3}>
-                          <NumberInput
-                            label="Minimum (MB)"
-                            value={memoryMinMB}
-                            onChange={setMemoryMinMB}
-                            min={MEMORY_MIN_MB}
-                            max={MEMORY_MAX_MB}
-                            step={1}
-                          />
-                          <NumberInput
-                            label="Maximum (MB)"
-                            value={memoryMaxMB}
-                            onChange={setMemoryMaxMB}
-                            min={MEMORY_MIN_MB}
-                            max={MEMORY_MAX_MB}
-                            step={1}
-                          />
-                        </Grid>
-                        {dynamicError ? <Banner status="error" title={dynamicError} /> : null}
-                      </VStack>
-                    ) : null}
-
                     {generation === '2' ? (
                       <VStack gap={3}>
                         <CheckboxInput

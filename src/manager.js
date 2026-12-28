@@ -296,12 +296,12 @@ export function validateCreateSpec(input) {
     throw new UserError(`Disk size must be a whole number between ${DISK_MIN_GB} and ${DISK_MAX_GB} GB.`, 400);
   }
 
-  const dynamicMemory = optionalBooleanField(input, 'dynamicMemory', 'Dynamic memory');
+  const dynamicMemory = optionalBooleanField(input, 'dynamicMemory', 'Dynamic memory', true);
   let memoryMinMB = memoryMB;
   let memoryMaxMB = memoryMB;
   if (dynamicMemory) {
-    memoryMinMB = Number(input.memoryMinMB);
-    memoryMaxMB = Number(input.memoryMaxMB);
+    memoryMinMB = input.memoryMinMB === undefined ? memoryMB : Number(input.memoryMinMB);
+    memoryMaxMB = input.memoryMaxMB === undefined ? memoryMB : Number(input.memoryMaxMB);
     if (!Number.isInteger(memoryMinMB) || !Number.isInteger(memoryMaxMB)) {
       throw new UserError('Minimum and maximum memory must be whole numbers (MB).', 400);
     }
@@ -445,8 +445,8 @@ function requireBooleanField(value, label) {
   return value;
 }
 
-function optionalBooleanField(input, key, label) {
-  if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) return false;
+function optionalBooleanField(input, key, label, fallback = false) {
+  if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) return fallback;
   return requireBooleanField(input[key], label);
 }
 

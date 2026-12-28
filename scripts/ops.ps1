@@ -1347,6 +1347,9 @@ try {
         if ($dynamic) {
           Set-VMMemory -VM $vm -DynamicMemoryEnabled $true -StartupBytes $startupBytes `
             -MinimumBytes ([int64]$minMB * 1MB) -MaximumBytes ([int64]$maxMB * 1MB) -ErrorAction Stop
+        } else {
+          # Default New-VM bisa DynamicMemoryEnabled=True di host tertentu; paksa off.
+          Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes $startupBytes -ErrorAction Stop
         }
 
         $vmAdapters = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
