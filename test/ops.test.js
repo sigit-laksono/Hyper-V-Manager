@@ -40,6 +40,10 @@ $global:HvMockState = @{
     NewVmSwitch = @()
     SetVmHost = @()
     NewItem = @()
+    AddVmNetworkAdapter = @()
+    RemoveVmNetworkAdapter = @()
+    ConnectVmAdapter = @()
+    DisconnectVmAdapter = @()
   }
 }
 function Add-MockVm($vm) { $global:HvMockState.Vms[$vm.Name] = $vm }
@@ -177,7 +181,7 @@ function Get-NetAdapter {
   return @($global:HvMockState.NetAdapters)
 }
 function Get-VMNetworkAdapter {
-  [CmdletBinding()] param($VM, $VMSnapshot, $Name, [switch]$All, [string]$SwitchName, [switch]$ManagementOS)
+  [CmdletBinding()] param($VM, $VMName, $VMSnapshot, $Name, [switch]$All, [string]$SwitchName, [switch]$ManagementOS)
   if ($SwitchName) {
     return @($global:HvMockState.VmAdapters | Where-Object { $_.SwitchName -like $SwitchName })
   }
@@ -185,7 +189,49 @@ function Get-VMNetworkAdapter {
   if ($VM) {
     return @($global:HvMockState.VmAdapters | Where-Object { $_.VMName -ieq $VM.Name })
   }
+  if ($VMName) {
+    return @($global:HvMockState.VmAdapters | Where-Object { $_.VMName -ieq $VMName })
+  }
   return @($global:HvMockState.VmAdapters)
+}
+function Add-VMNetworkAdapter {
+  [CmdletBinding()] param($VM, $VMName, $Name, [switch]$ManagementOS)
+  $targetName = if ($VM) { [string]$VM.Name } else { [string]$VMName }
+  $adapter = [pscustomobject]@{
+    VMName = $targetName
+    Name = [string]$Name
+    SwitchName = ''
+    MacAddress = '00155D0000' + ([string]($global:HvMockState.VmAdapters.Count + 10)).PadLeft(2, '0')
+  }
+  $global:HvMockState.VmAdapters = @($global:HvMockState.VmAdapters) + $adapter
+  $global:HvMockState.Calls.AddVmNetworkAdapter += [pscustomobject]@{
+    VMName = $targetName
+    Name = [string]$Name
+  }
+  return $adapter
+}
+function Connect-VMNetworkAdapter {
+  [CmdletBinding()] param($VMNetworkAdapter, $VMSwitch)
+  $VMNetworkAdapter.SwitchName = [string]$VMSwitch.Name
+  $global:HvMockState.Calls.ConnectVmAdapter += "$($VMNetworkAdapter.VMName):$($VMNetworkAdapter.Name)->$($VMSwitch.Name)"
+}
+function Disconnect-VMNetworkAdapter {
+  [CmdletBinding()] param($VMNetworkAdapter)
+  $VMNetworkAdapter.SwitchName = ''
+  $global:HvMockState.Calls.DisconnectVmAdapter += "$($VMNetworkAdapter.VMName):$($VMNetworkAdapter.Name)"
+}
+function Remove-VMNetworkAdapter {
+  [CmdletBinding()] param($VMNetworkAdapter, $VM, $VMName, $Name)
+  $target = $VMNetworkAdapter
+  if ($null -eq $target) {
+    $target = @($global:HvMockState.VmAdapters | Where-Object {
+      ($VM -and $_.VMName -ieq $VM.Name) -or ($VMName -and $_.VMName -ieq $VMName)
+    } | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1)
+    if ($target.Count -gt 0) { $target = $target[0] } else { $target = $null }
+  }
+  if ($null -eq $target) { throw 'network adapter not found' }
+  $global:HvMockState.Calls.RemoveVmNetworkAdapter += "$($target.VMName):$($target.Name)"
+  $global:HvMockState.VmAdapters = @($global:HvMockState.VmAdapters | Where-Object { $_ -ne $target })
 }
 function Test-Path {
   [CmdletBinding()] param([string]$LiteralPath, [string]$PathType)
@@ -213,6 +259,12 @@ function New-VM {
   $vm = [pscustomobject]@{ Name = $Name; State = 'Off' }
   $global:HvMockState.Vms[$Name] = $vm
   $global:HvMockState.Files[$NewVHDPath] = $true
+  $global:HvMockState.VmAdapters = @($global:HvMockState.VmAdapters) + [pscustomobject]@{
+    VMName = $Name
+    Name = 'Network Adapter'
+    SwitchName = ''
+    MacAddress = '00155D000001'
+  }
   return $vm
 }
 function Set-VMProcessor {
@@ -248,6 +300,19 @@ Write-Output ('__CALLS__' + (ConvertTo-Json @{
   NewVmSwitch = @($global:HvMockState.Calls.NewVmSwitch)
   SetVmHost = @($global:HvMockState.Calls.SetVmHost)
   NewItem = @($global:HvMockState.Calls.NewItem)
+  AddVmNetworkAdapter = @($global:HvMockState.Calls.AddVmNetworkAdapter | ForEach-Object {
+    [pscustomobject]@{ VMName = [string]$_.VMName; Name = [string]$_.Name }
+  })
+  RemoveVmNetworkAdapter = @($global:HvMockState.Calls.RemoveVmNetworkAdapter)
+  ConnectVmAdapter = @($global:HvMockState.Calls.ConnectVmAdapter)
+  DisconnectVmAdapter = @($global:HvMockState.Calls.DisconnectVmAdapter)
+  VmAdapters = @($global:HvMockState.VmAdapters | ForEach-Object {
+    [pscustomobject]@{
+      VMName = [string]$_.VMName
+      Name = [string]$_.Name
+      SwitchName = [string]$_.SwitchName
+    }
+  })
   Switches = @($global:HvMockState.Switches | ForEach-Object {
     [pscustomobject]@{
       Name = [string]$_.Name
@@ -629,4 +694,178 @@ test('ops.ps1: storage-settings-set menolak path jaringan sebelum mengubah host'
   assert.match(result.error, /path jaringan|lokal/i);
   assert.deepEqual(calls.SetVmHost, []);
   assert.deepEqual(calls.NewItem, []);
+});
+
+const networkSwitchSetup = `
+Add-MockSwitch ([pscustomobject]@{ Name = 'SW-A'; SwitchType = 'Internal'; Notes = ''; NetAdapterName = ''; NetAdapterInterfaceDescription = ''; AllowManagementOS = $true })
+Add-MockSwitch ([pscustomobject]@{ Name = 'SW-B'; SwitchType = 'Internal'; Notes = ''; NetAdapterName = ''; NetAdapterInterfaceDescription = ''; AllowManagementOS = $true })
+`;
+
+function createPayloadWithAdapters(adapters) {
+  const payload = JSON.parse(JSON.stringify(createPayload));
+  delete payload.spec.switchName;
+  payload.spec.networkAdapters = adapters;
+  return payload;
+}
+
+function vmWithNetworkSetup(state = 'Off') {
+  return `${networkSwitchSetup}
+Add-MockVm ([pscustomobject]@{ Name = 'Net-VM'; State = '${state}' })
+Add-MockVmAdapter ([pscustomobject]@{ VMName = 'Net-VM'; Name = 'Network Adapter'; SwitchName = 'SW-A' })
+`;
+}
+
+test('ops.ps1: create-vm menghubungkan dua adapter ke dua virtual switch', { skip }, () => {
+  const { result, calls } = runOps(
+    networkSwitchSetup,
+    createPayloadWithAdapters([{ switchName: 'SW-A' }, { switchName: 'SW-B' }]),
+  );
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.AddVmNetworkAdapter.length, 1);
+  assert.equal(calls.AddVmNetworkAdapter[0].Name, 'Network Adapter 2');
+  assert.deepEqual(
+    calls.VmAdapters.map((a) => [a.VMName, a.Name, a.SwitchName]),
+    [
+      ['New-VM', 'Network Adapter', 'SW-A'],
+      ['New-VM', 'Network Adapter 2', 'SW-B'],
+    ],
+  );
+  assert.deepEqual(calls.ConnectVmAdapter, [
+    'New-VM:Network Adapter->SW-A',
+    'New-VM:Network Adapter 2->SW-B',
+  ]);
+});
+
+test('ops.ps1: create-vm menolak virtual switch tidak dikenal sebelum New-VM', { skip }, () => {
+  const { result, calls } = runOps(
+    networkSwitchSetup,
+    createPayloadWithAdapters([{ switchName: 'SW-A' }, { switchName: 'SW-Missing' }]),
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'NOT_FOUND');
+  assert.match(result.error, /SW-Missing/);
+  assert.deepEqual(calls.NewVm, []);
+  assert.deepEqual(calls.VmAdapters, []);
+});
+
+test('ops.ps1: create-vm menolak lebih dari 8 adapter jaringan', { skip }, () => {
+  const adapters = Array.from({ length: 9 }, () => ({ switchName: 'SW-A' }));
+  const { result, calls } = runOps(networkSwitchSetup, createPayloadWithAdapters(adapters));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'INVALID_INPUT');
+  assert.match(result.error, /1 dan 8/);
+  assert.deepEqual(calls.NewVm, []);
+});
+
+test('ops.ps1: config-vm menambah adapter baru dan memindah switch saat VM Off', { skip }, () => {
+  const { result, calls } = runOps(vmWithNetworkSetup('Off'), {
+    op: 'config-vm',
+    vmName: 'Net-VM',
+    config: {
+      networkAdapters: [
+        { name: 'Network Adapter', switchName: 'SW-B' },
+        { switchName: 'SW-A' },
+      ],
+    },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.AddVmNetworkAdapter.length, 1);
+  assert.equal(calls.AddVmNetworkAdapter[0].Name, 'Network Adapter 2');
+  assert.deepEqual(
+    calls.VmAdapters.map((a) => [a.Name, a.SwitchName]),
+    [
+      ['Network Adapter', 'SW-B'],
+      ['Network Adapter 2', 'SW-A'],
+    ],
+  );
+  assert.deepEqual(calls.ConnectVmAdapter, [
+    'Net-VM:Network Adapter->SW-B',
+    'Net-VM:Network Adapter 2->SW-A',
+  ]);
+});
+
+test('ops.ps1: config-vm menolak tambah adapter saat VM Running', { skip }, () => {
+  const { result, calls } = runOps(vmWithNetworkSetup('Running'), {
+    op: 'config-vm',
+    vmName: 'Net-VM',
+    config: {
+      networkAdapters: [
+        { name: 'Network Adapter', switchName: 'SW-A' },
+        { switchName: 'SW-B' },
+      ],
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'CONFLICT');
+  assert.match(result.error, /Off/);
+  assert.deepEqual(calls.AddVmNetworkAdapter, []);
+  assert.deepEqual(calls.VmAdapters.map((a) => a.SwitchName), ['SW-A']);
+});
+
+test('ops.ps1: config-vm memindah switch adapter existing saat VM Running', { skip }, () => {
+  const { result, calls } = runOps(vmWithNetworkSetup('Running'), {
+    op: 'config-vm',
+    vmName: 'Net-VM',
+    config: {
+      networkAdapters: [{ name: 'Network Adapter', switchName: 'SW-B' }],
+    },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(calls.AddVmNetworkAdapter, []);
+  assert.deepEqual(calls.RemoveVmNetworkAdapter, []);
+  assert.deepEqual(calls.VmAdapters.map((a) => a.SwitchName), ['SW-B']);
+});
+
+test('ops.ps1: config-vm menghapus adapter yang tidak ada di daftar saat VM Off', { skip }, () => {
+  const setup = `${vmWithNetworkSetup('Off')}
+Add-MockVmAdapter ([pscustomobject]@{ VMName = 'Net-VM'; Name = 'Network Adapter 2'; SwitchName = 'SW-B' })
+`;
+  const { result, calls } = runOps(setup, {
+    op: 'config-vm',
+    vmName: 'Net-VM',
+    config: {
+      networkAdapters: [{ name: 'Network Adapter', switchName: 'SW-A' }],
+    },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(calls.RemoveVmNetworkAdapter, ['Net-VM:Network Adapter 2']);
+  assert.deepEqual(calls.VmAdapters.map((a) => a.Name), ['Network Adapter']);
+});
+
+test('ops.ps1: config-vm menolak adapter tidak dikenal, duplikat, dan kombinasi field lama', { skip }, () => {
+  const unknown = runOps(vmWithNetworkSetup('Off'), {
+    op: 'config-vm',
+    vmName: 'Net-VM',
+    config: { networkAdapters: [{ name: 'Missing', switchName: 'SW-A' }] },
+  });
+  assert.equal(unknown.result.ok, false);
+  assert.equal(unknown.result.code, 'NOT_FOUND');
+  assert.deepEqual(unknown.calls.AddVmNetworkAdapter, []);
+
+  const duplicate = runOps(vmWithNetworkSetup('Off'), {
+    op: 'config-vm',
+    vmName: 'Net-VM',
+    config: {
+      networkAdapters: [
+        { name: 'Network Adapter', switchName: 'SW-A' },
+        { name: 'network adapter', switchName: 'SW-B' },
+      ],
+    },
+  });
+  assert.equal(duplicate.result.ok, false);
+  assert.equal(duplicate.result.code, 'INVALID_INPUT');
+  assert.match(duplicate.result.error, /duplikat/i);
+
+  const mixed = runOps(vmWithNetworkSetup('Off'), {
+    op: 'config-vm',
+    vmName: 'Net-VM',
+    config: {
+      adapterName: 'Network Adapter',
+      switchName: 'SW-B',
+      networkAdapters: [{ name: 'Network Adapter', switchName: 'SW-B' }],
+    },
+  });
+  assert.equal(mixed.result.ok, false);
+  assert.equal(mixed.result.code, 'INVALID_INPUT');
+  assert.match(mixed.result.error, /tidak dapat digabung/i);
 });

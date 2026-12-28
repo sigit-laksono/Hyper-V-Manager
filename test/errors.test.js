@@ -52,6 +52,7 @@ test('validateCreateSpec memakai batas dari limits.js', () => {
   const createdSpec = validateCreateSpec(valid);
   assert.deepEqual(createdSpec, {
     ...valid,
+    networkAdapters: [{ switchName: valid.switchName }],
     memoryMinMB: valid.memoryMB,
     memoryMaxMB: valid.memoryMB,
     startAfterCreate: true,

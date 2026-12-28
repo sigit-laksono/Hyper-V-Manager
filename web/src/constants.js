@@ -13,6 +13,7 @@ import {
 export const MEMORY_MIN_MB = 32;
 export const MEMORY_MAX_MB = 4194304;
 export const NOTES_MAX_LENGTH = 1000;
+export const MAX_NETWORK_ADAPTERS = 8;
 
 export const SECURE_BOOT_TEMPLATE_OPTIONS = [
   { value: 'MicrosoftWindows', label: 'Microsoft Windows' },

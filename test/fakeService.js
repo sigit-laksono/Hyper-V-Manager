@@ -150,16 +150,23 @@ export class FakeVmService {
       notes: vm.notes || '',
       guestOs: hasGuestData ? vm.guestOs || '' : '',
       guestOsType: hasGuestData ? vm.guestOsType || '' : '',
-      adapters: [
-        {
-          name: vm.adapterName || 'Ethernet',
-          switchName: vm.switchName || '',
-          macAddress: vm.mac || '',
-          status: running ? 'Ok' : 'Disconnected',
-          isConnected: running,
-          ipAddresses: running ? [...(vm.ips || [])] : [],
-        },
-      ],
+      adapters: (Array.isArray(vm.adapters) && vm.adapters.length > 0
+        ? vm.adapters
+        : [
+            {
+              name: vm.adapterName || 'Ethernet',
+              switchName: vm.switchName || '',
+              macAddress: vm.mac || '',
+            },
+          ]
+      ).map((adapter, index) => ({
+        name: adapter.name || (index === 0 ? 'Ethernet' : `Network Adapter ${index + 1}`),
+        switchName: adapter.switchName || '',
+        macAddress: adapter.macAddress || (index === 0 ? vm.mac || '' : ''),
+        status: running ? 'Ok' : 'Disconnected',
+        isConnected: running,
+        ipAddresses: running ? [...(vm.ips || [])] : [],
+      })),
     };
   }
 
@@ -343,8 +350,18 @@ export class FakeVmService {
       dynamic: Boolean(spec.dynamicMemory),
       minMB: spec.dynamicMemory ? spec.memoryMinMB : spec.memoryMB,
       maxMB: spec.dynamicMemory ? spec.memoryMaxMB : spec.memoryMB,
-      switchName: spec.switchName || '',
+      switchName:
+        (Array.isArray(spec.networkAdapters) && spec.networkAdapters[0]?.switchName) ||
+        spec.switchName ||
+        '',
       adapterName: 'Ethernet',
+      adapters: Array.isArray(spec.networkAdapters)
+        ? spec.networkAdapters.map((adapter, index) => ({
+            name: index === 0 ? 'Ethernet' : `Network Adapter ${index + 1}`,
+            switchName: adapter.switchName || '',
+            macAddress: '',
+          }))
+        : undefined,
       mac: `00155D${String(this.vms.size + 10).padStart(6, '0')}`,
       ips: [],
       notes: '',
@@ -392,6 +409,32 @@ export class FakeVmService {
       vm.automaticCheckpointsEnabled = Boolean(patch.automaticCheckpointsEnabled);
     }
     if (patch.checkpointType !== undefined) vm.checkpointType = patch.checkpointType;
+    if (Array.isArray(patch.networkAdapters)) {
+      const current = Array.isArray(vm.adapters) && vm.adapters.length > 0
+        ? vm.adapters
+        : [{ name: vm.adapterName || 'Ethernet', switchName: vm.switchName || '', macAddress: vm.mac || '' }];
+      const next = [];
+      let counter = current.length + 1;
+      for (const desired of patch.networkAdapters) {
+        if (desired.name) {
+          const existing = current.find(
+            (adapter) => String(adapter.name).toLowerCase() === String(desired.name).toLowerCase(),
+          );
+          if (!existing) throw error('NOT_FOUND', `Adapter '${desired.name}' not found.`);
+          next.push({ ...existing, switchName: desired.switchName || '' });
+        } else {
+          next.push({
+            name: `Network Adapter ${counter}`,
+            switchName: desired.switchName || '',
+            macAddress: '',
+          });
+          counter += 1;
+        }
+      }
+      vm.adapters = next;
+      vm.adapterName = next[0]?.name || 'Ethernet';
+      vm.switchName = next[0]?.switchName || '';
+    }
     if (patch.adapterName !== undefined) vm.adapterName = patch.adapterName;
     if (patch.switchName !== undefined) vm.switchName = patch.switchName;
     if (patch.isoPath !== undefined) vm.isoPath = patch.isoPath || null;

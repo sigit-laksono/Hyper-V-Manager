@@ -173,7 +173,171 @@ test('ALLOWED_CONFIG_STATES mencakup semua field dan aturan Off/online', () => {
   assert.deepEqual(ALLOWED_CONFIG_STATES.bootOrder, ['Off']);
   assert.ok(ALLOWED_CONFIG_STATES.notes.includes('Running'));
   assert.ok(ALLOWED_CONFIG_STATES.switchName.includes('Running'));
+  assert.ok(ALLOWED_CONFIG_STATES.networkAdapters.includes('Running'));
   assert.ok(ALLOWED_CONFIG_STATES.isoPath.includes('Paused'));
+});
+
+test('validateCreateSpec dan validateVmConfig menerima networkAdapters multi-switch', () => {
+  const base = {
+    name: 'Multi-Nic',
+    generation: 2,
+    cpuCount: 2,
+    memoryMB: 2048,
+    diskGB: 40,
+    dynamicMemory: false,
+    switchName: '',
+    storagePath: '',
+    isoPath: '',
+    startAfterCreate: false,
+  };
+  const created = validateCreateSpec({
+    ...base,
+    networkAdapters: [{ switchName: ' SW-A ' }, { switchName: 'SW-B' }, { switchName: '' }],
+  });
+  assert.deepEqual(created.networkAdapters, [
+    { switchName: 'SW-A' },
+    { switchName: 'SW-B' },
+    { switchName: '' },
+  ]);
+  assert.equal(created.switchName, 'SW-A');
+
+  const legacy = validateCreateSpec({ ...base, switchName: 'SW-A' });
+  assert.deepEqual(legacy.networkAdapters, [{ switchName: 'SW-A' }]);
+
+  const patch = validateVmConfig({
+    networkAdapters: [
+      { name: ' Network Adapter ', switchName: 'SW-A' },
+      { name: 'Network Adapter 2', switchName: '' },
+      { switchName: 'SW-B' },
+    ],
+  });
+  assert.deepEqual(patch, {
+    networkAdapters: [
+      { name: 'Network Adapter', switchName: 'SW-A' },
+      { name: 'Network Adapter 2', switchName: '' },
+      { switchName: 'SW-B' },
+    ],
+  });
+  assert.match(summarizeConfigChanges(patch), /adapters=Network Adapter:SW-A,Network Adapter 2:none,new:SW-B/);
+});
+
+test('validateCreateSpec dan validateVmConfig menolak networkAdapters tidak valid', () => {
+  const base = {
+    name: 'Multi-Nic',
+    generation: 2,
+    cpuCount: 2,
+    memoryMB: 2048,
+    diskGB: 40,
+    dynamicMemory: false,
+    switchName: '',
+    storagePath: '',
+    isoPath: '',
+    startAfterCreate: false,
+  };
+  const createCases = [
+    [{ networkAdapters: [] }, /between 1 and 8/i],
+    [{ networkAdapters: Array.from({ length: 9 }, () => ({ switchName: 'SW-A' })) }, /between 1 and 8/i],
+    [{ networkAdapters: 'SW-A' }, /must be an array/i],
+    [{ networkAdapters: [{ switchName: 5 }] }, /must be text/i],
+    [{ networkAdapters: [{ switchName: 's'.repeat(101) }] }, /too long/i],
+    [{ networkAdapters: [{ name: 'x', switchName: 'SW-A' }] }, /unknown fields/i],
+    [{ networkAdapters: [{ switchName: 'SW-A' }], switchName: 'SW-B' }, /not both/i],
+  ];
+  for (const [input, pattern] of createCases) {
+    assert.throws(
+      () => validateCreateSpec({ ...base, ...input }),
+      (err) => err instanceof UserError && err.status === 400 && pattern.test(err.message),
+      JSON.stringify(input),
+    );
+  }
+  const configCases = [
+    [{ networkAdapters: [] }, /between 1 and 8/i],
+    [{ networkAdapters: 'SW-A' }, /must be an array/i],
+    [{ networkAdapters: [null] }, /must be an object/i],
+    [{ networkAdapters: [{ name: 'Ethernet' }] }, /switchName/i],
+    [{ networkAdapters: [{ name: '', switchName: 'SW-A' }] }, /name is required/i],
+    [{ networkAdapters: [{ name: 'Ethernet', switchName: 'SW-A' }, { name: 'ethernet', switchName: 'SW-B' }] }, /repeated/i],
+    [{ networkAdapters: [{ name: 'Ethernet', switchName: 'SW-A' }], switchName: 'SW-A' }, /cannot be combined/i],
+    [{ networkAdapters: [{ name: 'Ethernet', switchName: 'SW-A' }], adapterName: 'Ethernet' }, /cannot be combined/i],
+  ];
+  for (const [input, pattern] of configCases) {
+    assert.throws(
+      () => validateVmConfig(input),
+      (err) => err instanceof UserError && err.status === 400 && pattern.test(err.message),
+      JSON.stringify(input),
+    );
+  }
+});
+
+test('Manager.updateVmConfig menolak tambah/hapus adapter saat Running dan mengizinkan pindah switch', async () => {
+  const calls = [];
+  const service = {
+    async snapshot() {
+      return {
+        host: {},
+        vms: [
+          {
+            name: 'Run-Multi',
+            state: 'Running',
+            generation: 2,
+            adapters: [
+              { name: 'Ethernet', switchName: 'SW-A' },
+              { name: 'Network Adapter 2', switchName: 'SW-B' },
+            ],
+          },
+        ],
+      };
+    },
+    async updateVmConfig(name, patch) {
+      calls.push([name, patch]);
+      return { message: 'ok' };
+    },
+  };
+  const manager = new Manager({ service, audit: makeAudit(), config: { pollIntervalMs: 60000 } });
+  await manager.poll();
+  try {
+    await assert.rejects(
+      manager.updateVmConfig(
+        'Run-Multi',
+        {
+          networkAdapters: [
+            { name: 'Ethernet', switchName: 'SW-A' },
+            { name: 'Network Adapter 2', switchName: 'SW-B' },
+            { switchName: 'SW-A' },
+          ],
+        },
+        admin,
+        '127.0.0.1',
+      ),
+      (err) => err instanceof UserError && err.status === 409 && /add or remove network adapters/i.test(err.message),
+    );
+    await assert.rejects(
+      manager.updateVmConfig(
+        'Run-Multi',
+        { networkAdapters: [{ name: 'Ethernet', switchName: 'SW-A' }] },
+        admin,
+        '127.0.0.1',
+      ),
+      (err) => err instanceof UserError && err.status === 409 && /network adapters/i.test(err.message),
+    );
+    assert.equal(calls.length, 0);
+
+    const moved = await manager.updateVmConfig(
+      'Run-Multi',
+      {
+        networkAdapters: [
+          { name: 'Ethernet', switchName: 'SW-B' },
+          { name: 'Network Adapter 2', switchName: 'SW-A' },
+        ],
+      },
+      admin,
+      '127.0.0.1',
+    );
+    assert.equal(moved.ok, true);
+    assert.equal(calls.length, 1);
+  } finally {
+    manager.stop();
+  }
 });
 
 test('normalizeDetails menormalkan field firmware Gen 2', () => {

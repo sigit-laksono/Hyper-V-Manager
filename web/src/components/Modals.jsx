@@ -27,6 +27,7 @@ import {
   AUTOMATIC_STOP_OPTIONS,
   BOOT_DEVICE_OPTIONS,
   CHECKPOINT_TYPE_OPTIONS,
+  MAX_NETWORK_ADAPTERS,
   MEMORY_MAX_MB,
   MEMORY_MIN_MB,
   NOTES_MAX_LENGTH,
@@ -158,7 +159,7 @@ function CreateVmDialog({ state }) {
   const [dynamicMemory, setDynamicMemory] = useState(false);
   const [memoryMinMB, setMemoryMinMB] = useState(1024);
   const [memoryMaxMB, setMemoryMaxMB] = useState(8192);
-  const [switchName, setSwitchName] = useState('');
+  const [networkAdapters, setNetworkAdapters] = useState([{ switchName: '' }]);
   const [isoPath, setIsoPath] = useState('');
   const [secureBoot, setSecureBoot] = useState(true);
   const [secureBootTemplate, setSecureBootTemplate] = useState('MicrosoftWindows');
@@ -226,6 +227,24 @@ function CreateVmDialog({ state }) {
   function handleImageChange(value) {
     setImageTouched(true);
     setImageId(value || '');
+  }
+
+  function updateAdapterSwitch(index, value) {
+    setNetworkAdapters((prev) =>
+      prev.map((item, i) => (i === index ? { ...item, switchName: value || '' } : item)),
+    );
+  }
+
+  function addNetworkAdapter() {
+    setNetworkAdapters((prev) =>
+      prev.length >= MAX_NETWORK_ADAPTERS ? prev : [...prev, { switchName: '' }],
+    );
+  }
+
+  function removeNetworkAdapter(index) {
+    setNetworkAdapters((prev) =>
+      prev.length <= 1 ? prev : prev.filter((_, i) => i !== index),
+    );
   }
 
   function clampRangeForMemory(mem) {
@@ -325,7 +344,7 @@ function CreateVmDialog({ state }) {
       diskGB: Number(diskGB),
       dynamicMemory,
       imageId: selectedImage ? selectedImage.id : '',
-      switchName: switchName || '',
+      networkAdapters: networkAdapters.map((adapter) => ({ switchName: adapter.switchName || '' })),
       isoPath: selectedImage ? '' : isoPath.trim(),
       startAfterCreate: Boolean(startAfterCreate),
     };
@@ -552,29 +571,58 @@ function CreateVmDialog({ state }) {
                 </FormSection>
 
                 <FormSection title="Network">
-                  <Selector
-                    label="Virtual switch"
-                    value={switchName}
-                    onChange={setSwitchName}
-                    options={switchOptions}
-                    isLoading={sw.loading && !sw.loaded}
-                  />
-                  {sw.error ? (
-                    <Banner
-                      status="error"
-                      title="Couldn't load virtual switches"
-                      description={sw.error}
-                      endContent={
-                        <Button
-                          label="Retry"
-                          variant="ghost"
-                          size="sm"
-                          isLoading={sw.loading}
-                          onClick={() => store.loadSwitches()}
+                  <VStack gap={3}>
+                    {networkAdapters.map((adapter, index) => (
+                      <HStack key={index} gap={2} vAlign="end">
+                        <Selector
+                          label={`Network adapter ${index + 1}`}
+                          value={adapter.switchName}
+                          onChange={(value) => updateAdapterSwitch(index, value)}
+                          options={switchOptions}
+                          isLoading={sw.loading && !sw.loaded}
+                          width="100%"
                         />
-                      }
-                    />
-                  ) : null}
+                        {networkAdapters.length > 1 ? (
+                          <Button
+                            label="Remove"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Trash2 size={16} />}
+                            onClick={() => removeNetworkAdapter(index)}
+                          />
+                        ) : null}
+                      </HStack>
+                    ))}
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      <Button
+                        label="Add network adapter"
+                        variant="secondary"
+                        size="sm"
+                        icon={<Plus size={16} />}
+                        isDisabled={networkAdapters.length >= MAX_NETWORK_ADAPTERS}
+                        onClick={addNetworkAdapter}
+                      />
+                      {networkAdapters.length >= MAX_NETWORK_ADAPTERS ? (
+                        <Text type="supporting">{`Maximum ${MAX_NETWORK_ADAPTERS} adapters.`}</Text>
+                      ) : null}
+                    </HStack>
+                    {sw.error ? (
+                      <Banner
+                        status="error"
+                        title="Couldn't load virtual switches"
+                        description={sw.error}
+                        endContent={
+                          <Button
+                            label="Retry"
+                            variant="ghost"
+                            size="sm"
+                            isLoading={sw.loading}
+                            onClick={() => store.loadSwitches()}
+                          />
+                        }
+                      />
+                    ) : null}
+                  </VStack>
                 </FormSection>
 
                 {!selectedImage ? (
@@ -959,8 +1007,11 @@ function initialConfigFrom(data) {
     automaticStopAction: data.automaticStopAction || 'Save',
     automaticCheckpointsEnabled: Boolean(data.automaticCheckpointsEnabled),
     checkpointType: data.checkpointType || 'Production',
-    adapterName: adapters[0]?.name || '',
-    switchName: adapters[0]?.switchName || '',
+    adapters: adapters.map((a) => ({
+      name: a.name || '',
+      switchName: a.switchName || '',
+      macAddress: a.macAddress || '',
+    })),
     isoPath: iso?.path || '',
     secureBoot: Boolean(data.secureBoot),
     secureBootTemplate: data.secureBootTemplate || 'MicrosoftWindows',
@@ -1074,31 +1125,47 @@ function EditConfigForm({ state, modal, data }) {
     initial.automaticCheckpointsEnabled,
   );
   const [checkpointType, setCheckpointType] = useState(initial.checkpointType);
-  const [adapterName, setAdapterName] = useState(initial.adapterName);
-  const [switchName, setSwitchName] = useState(initial.switchName);
+  const [adapterRows, setAdapterRows] = useState(() =>
+    initial.adapters.map((adapter) => ({ ...adapter, isNew: false })),
+  );
   const [isoPath, setIsoPath] = useState(initial.isoPath);
   const [secureBoot, setSecureBoot] = useState(initial.secureBoot);
   const [secureBootTemplate, setSecureBootTemplate] = useState(initial.secureBootTemplate);
   const [firstBootDevice, setFirstBootDevice] = useState(initial.firstBootDevice);
 
-  const adapters = Array.isArray(data.adapters) ? data.adapters : [];
-  const adapterOptions = adapters.map((a) => ({
-    value: a.name,
-    label: `${a.name || 'Adapter'}${a.switchName ? ` · ${a.switchName}` : ''}`,
-  }));
-  if (adapterName && !adapterOptions.some((opt) => opt.value === adapterName)) {
-    adapterOptions.unshift({ value: adapterName, label: adapterName });
-  }
   const sw = state.switches;
-  const switchOptions = [
-    { value: '', label: 'Not connected' },
-    ...(sw.list || []).map((s) => ({
-      value: s.name,
-      label: `${s.name}${s.switchType ? ` (${s.switchType})` : ''}`,
-    })),
-  ];
-  if (switchName && !switchOptions.some((opt) => opt.value === switchName)) {
-    switchOptions.push({ value: switchName, label: `${switchName} (not found)` });
+  function switchOptionsFor(current) {
+    const options = [
+      { value: '', label: 'Not connected' },
+      ...(sw.list || []).map((s) => ({
+        value: s.name,
+        label: `${s.name}${s.switchType ? ` (${s.switchType})` : ''}`,
+      })),
+    ];
+    if (current && !options.some((opt) => opt.value === current)) {
+      options.push({ value: current, label: `${current} (not found)` });
+    }
+    return options;
+  }
+
+  function updateAdapterSwitch(index, value) {
+    setAdapterRows((prev) =>
+      prev.map((item, i) => (i === index ? { ...item, switchName: value || '' } : item)),
+    );
+  }
+
+  function addAdapterRow() {
+    if (!isOff) return;
+    setAdapterRows((prev) =>
+      prev.length >= MAX_NETWORK_ADAPTERS
+        ? prev
+        : [...prev, { name: '', switchName: '', macAddress: '', isNew: true }],
+    );
+  }
+
+  function removeAdapterRow(index) {
+    if (!isOff) return;
+    setAdapterRows((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== index)));
   }
 
   function clampRangeForMemory(mem) {
@@ -1185,9 +1252,20 @@ function EditConfigForm({ state, modal, data }) {
       patch.automaticCheckpointsEnabled = automaticCheckpointsEnabled;
     }
     if (checkpointType !== initial.checkpointType) patch.checkpointType = checkpointType;
-    if (adapterName !== initial.adapterName || switchName !== initial.switchName) {
-      if (adapterName) patch.adapterName = adapterName;
-      patch.switchName = switchName;
+    const initialSwitches = new Map(
+      initial.adapters.map((adapter) => [adapter.name, adapter.switchName]),
+    );
+    const adaptersChanged =
+      adapterRows.length !== initial.adapters.length ||
+      adapterRows.some(
+        (adapter) => adapter.isNew || initialSwitches.get(adapter.name) !== adapter.switchName,
+      );
+    if (adaptersChanged) {
+      patch.networkAdapters = adapterRows.map((adapter) =>
+        adapter.isNew
+          ? { switchName: adapter.switchName }
+          : { name: adapter.name, switchName: adapter.switchName },
+      );
     }
     const nextIso = isoPath.trim();
     if (nextIso !== initial.isoPath.trim()) patch.isoPath = nextIso;
@@ -1215,7 +1293,6 @@ function EditConfigForm({ state, modal, data }) {
   }
 
   const isGen2 = initial.isGen2;
-  const hasAdapters = adapters.length > 0;
 
   return (
     <Dialog
@@ -1245,7 +1322,7 @@ function EditConfigForm({ state, modal, data }) {
                 {!isOff ? (
                   <Banner
                     status="warning"
-                    title="Turn off the VM to change name, vCPU, memory, and firmware."
+                    title="Turn off the VM to change name, vCPU, memory, firmware, and network adapter count."
                   />
                 ) : null}
 
@@ -1336,25 +1413,60 @@ function EditConfigForm({ state, modal, data }) {
                 <Divider />
 
                 <FormSection title="Network & media">
-                  <Grid columns={{ minWidth: 150, max: 2 }} gap={3}>
-                    {adapters.length > 1 ? (
-                      <Selector
-                        label="Adapter"
-                        value={adapterName}
-                        onChange={(value) => setAdapterName(value || '')}
-                        options={adapterOptions}
-                      />
+                  <VStack gap={3}>
+                    {adapterRows.length === 0 ? (
+                      <Text type="supporting">This VM has no network adapter.</Text>
                     ) : null}
-                    <Selector
-                      label="Virtual switch"
-                      value={switchName}
-                      onChange={(value) => setSwitchName(value || '')}
-                      options={switchOptions}
-                      isLoading={sw.loading && !sw.loaded}
-                      isDisabled={!hasAdapters}
-                      disabledMessage={!hasAdapters ? 'This VM has no network adapter.' : undefined}
-                    />
-                  </Grid>
+                    {adapterRows.map((adapter, index) => (
+                      <HStack
+                        key={`${adapter.isNew ? 'new' : 'existing'}-${adapter.name || index}`}
+                        gap={2}
+                        vAlign="end"
+                      >
+                        <Selector
+                          label={
+                            adapter.isNew
+                              ? `New network adapter ${index + 1}`
+                              : `${adapter.name || `Adapter ${index + 1}`}${
+                                  adapter.macAddress ? ` (${adapter.macAddress})` : ''
+                                }`
+                          }
+                          value={adapter.switchName}
+                          onChange={(value) => updateAdapterSwitch(index, value)}
+                          options={switchOptionsFor(adapter.switchName)}
+                          isLoading={sw.loading && !sw.loaded}
+                          width="100%"
+                        />
+                        {adapterRows.length > 1 ? (
+                          <Button
+                            label="Remove"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Trash2 size={16} />}
+                            isDisabled={!isOff}
+                            onClick={() => removeAdapterRow(index)}
+                          />
+                        ) : null}
+                      </HStack>
+                    ))}
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      <Button
+                        label="Add network adapter"
+                        variant="secondary"
+                        size="sm"
+                        icon={<Plus size={16} />}
+                        isDisabled={!isOff || adapterRows.length >= MAX_NETWORK_ADAPTERS}
+                        onClick={addAdapterRow}
+                      />
+                      {!isOff ? (
+                        <Text type="supporting">
+                          Turn off the VM to add or remove network adapters.
+                        </Text>
+                      ) : adapterRows.length >= MAX_NETWORK_ADAPTERS ? (
+                        <Text type="supporting">{`Maximum ${MAX_NETWORK_ADAPTERS} adapters.`}</Text>
+                      ) : null}
+                    </HStack>
+                  </VStack>
                   <TextInput
                     label="Installer ISO"
                     value={isoPath}

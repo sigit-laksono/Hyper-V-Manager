@@ -24,6 +24,7 @@ import {
   DISK_MIN_GB,
   IMAGE_ID_MAX_LENGTH,
   ISO_PATH_MAX_LENGTH,
+  MAX_NETWORK_ADAPTERS,
   MEMORY_MAX_MB,
   MEMORY_MIN_MB,
   NOTES_MAX_LENGTH,
@@ -87,6 +88,7 @@ export const CONFIG_FIELDS = Object.freeze([
   'checkpointType',
   'adapterName',
   'switchName',
+  'networkAdapters',
   'isoPath',
   'renameTo',
   'secureBoot',
@@ -107,6 +109,7 @@ export const ALLOWED_CONFIG_STATES = Object.freeze({
   checkpointType: [...ALL_VM_STATES],
   adapterName: [...ALL_VM_STATES],
   switchName: [...ALL_VM_STATES],
+  networkAdapters: [...ALL_VM_STATES],
   isoPath: [...ALL_VM_STATES],
   renameTo: ['Off'],
   secureBoot: ['Off'],
@@ -189,6 +192,58 @@ function toCloudInitUserError(err) {
   );
 }
 
+function validateNetworkAdapters(value, { allowName = false } = {}) {
+  if (!Array.isArray(value)) throw new UserError('Network adapters must be an array.', 400);
+  if (value.length < 1 || value.length > MAX_NETWORK_ADAPTERS) {
+    throw new UserError(
+      `Network adapters must contain between 1 and ${MAX_NETWORK_ADAPTERS} items.`,
+      400,
+    );
+  }
+  const seenNames = new Set();
+  return value.map((item, index) => {
+    const label = `Network adapter ${index + 1}`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new UserError(`${label} must be an object.`, 400);
+    }
+    const allowedKeys = allowName ? ['name', 'switchName'] : ['switchName'];
+    const unknown = Object.keys(item).filter(
+      (key) => !allowedKeys.includes(key) && item[key] !== undefined,
+    );
+    if (unknown.length > 0) {
+      throw new UserError(`${label} has unknown fields: ${unknown.join(', ')}.`, 400);
+    }
+    if (typeof item.switchName !== 'string') {
+      throw new UserError(`${label} switchName must be text.`, 400);
+    }
+    const switchName = item.switchName.trim();
+    if (switchName.length > SWITCH_NAME_MAX_LENGTH) {
+      throw new UserError(`${label} switchName is too long.`, 400);
+    }
+    const out = { switchName };
+    if (allowName && item.name !== undefined) {
+      if (typeof item.name !== 'string') {
+        throw new UserError(`${label} adapter name must be text.`, 400);
+      }
+      const name = item.name.trim();
+      if (!name) throw new UserError(`${label} adapter name is required when name is set.`, 400);
+      if (name.length > ADAPTER_NAME_MAX_LENGTH) {
+        throw new UserError(
+          `${label} adapter name must be at most ${ADAPTER_NAME_MAX_LENGTH} characters.`,
+          400,
+        );
+      }
+      const key = name.toLowerCase();
+      if (seenNames.has(key)) {
+        throw new UserError(`Network adapter name '${name}' is repeated.`, 400);
+      }
+      seenNames.add(key);
+      return { name, switchName };
+    }
+    return out;
+  });
+}
+
 export function validateCreateSpec(input) {
   if (!input || typeof input !== 'object') throw new UserError('Invalid VM data.', 400);
   const name = String(input.name ?? '').trim();
@@ -268,8 +323,18 @@ export function validateCreateSpec(input) {
     throw new UserError('Cloud-init settings are only available when deploying from an image.', 400);
   }
 
-  const switchName = String(input.switchName ?? '').trim();
-  if (switchName.length > SWITCH_NAME_MAX_LENGTH) throw new UserError('Switch name is too long.', 400);
+  let networkAdapters;
+  if (input.networkAdapters !== undefined) {
+    if (input.switchName !== undefined && String(input.switchName ?? '').trim() !== '') {
+      throw new UserError('Use either switchName or networkAdapters, not both.', 400);
+    }
+    networkAdapters = validateNetworkAdapters(input.networkAdapters);
+  } else {
+    const switchName = String(input.switchName ?? '').trim();
+    if (switchName.length > SWITCH_NAME_MAX_LENGTH) throw new UserError('Switch name is too long.', 400);
+    networkAdapters = [{ switchName }];
+  }
+  const switchName = networkAdapters[0].switchName;
   const isoPath = String(input.isoPath ?? '').trim();
   if (isoPath.length > ISO_PATH_MAX_LENGTH) throw new UserError('ISO path is too long.', 400);
 
@@ -313,6 +378,7 @@ export function validateCreateSpec(input) {
     diskGB,
     storagePath,
     switchName,
+    networkAdapters,
     isoPath,
     startAfterCreate: optionalBooleanField(input, 'startAfterCreate', 'Start after creation'),
   };
@@ -451,6 +517,9 @@ export function validateVmConfig(input, { generation = 2 } = {}) {
     }
     out.checkpointType = value;
   }
+  if (has('networkAdapters') && (has('adapterName') || has('switchName'))) {
+    throw new UserError('networkAdapters cannot be combined with adapterName or switchName.', 400);
+  }
   if (has('adapterName')) {
     const adapterName = requireStringField(input.adapterName, 'Adapter name').trim();
     if (adapterName.length > ADAPTER_NAME_MAX_LENGTH) {
@@ -467,6 +536,9 @@ export function validateVmConfig(input, { generation = 2 } = {}) {
   }
   if (out.adapterName && !has('switchName')) {
     throw new UserError('switchName is required when adapterName is set.', 400);
+  }
+  if (has('networkAdapters')) {
+    out.networkAdapters = validateNetworkAdapters(input.networkAdapters, { allowName: true });
   }
   if (has('isoPath')) {
     const isoPath = requireStringField(input.isoPath, 'ISO path').trim();
@@ -633,7 +705,12 @@ export function summarizeConfigChanges(patch) {
     if (key === 'notes') parts.push('notes=changed');
     else if (key === 'renameTo') parts.push(`name=${value}`);
     else if (key === 'isoPath') parts.push(value ? `isoPath=${value}` : 'isoPath=ejected');
-    else if (Array.isArray(value)) parts.push(`${key}=${value.join(',')}`);
+    else if (key === 'networkAdapters') {
+      const summary = value
+        .map((item) => `${item.name || 'new'}:${item.switchName || 'none'}`)
+        .join(',');
+      parts.push(`adapters=${summary}`);
+    } else if (Array.isArray(value)) parts.push(`${key}=${value.join(',')}`);
     else parts.push(`${key}=${value}`);
   }
   return parts.join('; ').slice(0, 500);
@@ -967,6 +1044,26 @@ export class Manager extends EventEmitter {
       if (!allowed.includes(vm.state)) {
         throw new UserError(
           `Turn off VM '${vm.name}' to change '${field}' (state: ${vm.state}).`,
+          409,
+        );
+      }
+    }
+    if (patch.networkAdapters) {
+      const currentNames = new Set(
+        (Array.isArray(vm.adapters) ? vm.adapters : [])
+          .map((adapter) => String(adapter?.name ?? '').trim().toLowerCase())
+          .filter(Boolean),
+      );
+      const desiredNames = new Set(
+        patch.networkAdapters
+          .filter((adapter) => adapter.name)
+          .map((adapter) => adapter.name.toLowerCase()),
+      );
+      const addsAdapter = patch.networkAdapters.some((adapter) => !adapter.name);
+      const removesAdapter = [...currentNames].some((name) => !desiredNames.has(name));
+      if ((addsAdapter || removesAdapter) && vm.state !== 'Off') {
+        throw new UserError(
+          `Turn off VM '${vm.name}' to add or remove network adapters (state: ${vm.state}).`,
           409,
         );
       }

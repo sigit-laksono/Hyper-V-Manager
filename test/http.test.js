@@ -140,16 +140,16 @@ class TestVmService {
       generation: vm.generation,
       version: vm.version,
       notes: vm.notes || '',
-      adapters: [
-        {
-          name: 'Ethernet',
-          switchName: vm.switchName || '',
-          macAddress: vm.mac,
-          status: running ? 'Ok' : 'Disconnected',
-          isConnected: running,
-          ipAddresses: running ? [...(vm.ips || [])] : [],
-        },
-      ],
+      adapters: (vm.adapters || [
+        { name: 'Ethernet', switchName: vm.switchName || '', macAddress: vm.mac },
+      ]).map((adapter, index) => ({
+        name: adapter.name,
+        switchName: adapter.switchName || '',
+        macAddress: adapter.macAddress || (index === 0 ? vm.mac : ''),
+        status: running ? 'Ok' : 'Disconnected',
+        isConnected: running,
+        ipAddresses: running && index === 0 ? [...(vm.ips || [])] : [],
+      })),
     };
   }
 
@@ -207,7 +207,18 @@ class TestVmService {
   }
 
   async switches() {
-    return [{ name: 'Default Switch', switchType: 'Internal', netAdapter: '', allowManagementOS: true }];
+    return [
+      { name: 'Default Switch', switchType: 'Internal', netAdapter: '', allowManagementOS: true },
+      { name: 'Switch-B', switchType: 'Private', netAdapter: '', allowManagementOS: false },
+    ];
+  }
+
+  async action(name, action) {
+    const vm = this._find(name);
+    if (action === 'start') vm.state = 'Running';
+    else if (action === 'shutdown' || action === 'turnoff') vm.state = 'Off';
+    else throw serviceError('INVALID_INPUT', `Unknown action '${action}'.`);
+    return { message: `${action} ${vm.name} ok` };
   }
 
   async updateVmConfig(vmName, patch) {
@@ -226,6 +237,31 @@ class TestVmService {
       vm.automaticCheckpointsEnabled = Boolean(patch.automaticCheckpointsEnabled);
     }
     if (patch.checkpointType != null) vm.checkpointType = String(patch.checkpointType);
+    if (Array.isArray(patch.networkAdapters)) {
+      const current = vm.adapters || [
+        { name: 'Ethernet', switchName: vm.switchName || '', macAddress: vm.mac },
+      ];
+      const next = [];
+      let counter = current.length + 1;
+      for (const desired of patch.networkAdapters) {
+        if (desired.name) {
+          const existing = current.find(
+            (adapter) => adapter.name.toLowerCase() === desired.name.toLowerCase(),
+          );
+          if (!existing) throw serviceError('NOT_FOUND', `Adapter '${desired.name}' not found.`);
+          next.push({ ...existing, switchName: desired.switchName || '' });
+        } else {
+          next.push({
+            name: `Network Adapter ${counter}`,
+            switchName: desired.switchName || '',
+            macAddress: '',
+          });
+          counter += 1;
+        }
+      }
+      vm.adapters = next;
+      vm.switchName = next[0]?.switchName || '';
+    }
     if (patch.switchName != null) vm.switchName = String(patch.switchName);
     if (patch.isoPath != null) vm.isoPath = String(patch.isoPath) || null;
     if (patch.secureBoot != null) vm.secureBoot = Boolean(patch.secureBoot);
@@ -291,6 +327,13 @@ class TestVmService {
       minMB: spec.dynamicMemory ? spec.memoryMinMB : spec.memoryMB,
       maxMB: spec.dynamicMemory ? spec.memoryMaxMB : spec.memoryMB,
       switchName: spec.switchName || '',
+      adapters: Array.isArray(spec.networkAdapters)
+        ? spec.networkAdapters.map((adapter, index) => ({
+            name: index === 0 ? 'Ethernet' : `Network Adapter ${index + 1}`,
+            switchName: adapter.switchName || '',
+            macAddress: '',
+          }))
+        : undefined,
       mac: '00155DAA00FF',
       ips: [],
       notes: '',
@@ -936,6 +979,114 @@ test('integration HTTP: PATCH konfigurasi VM, validasi, lock, audit, rename, dan
     });
     assert.equal(createGen1Firmware.status, 400);
     assert.match(createGen1Firmware.json.error, /Generation 2/i);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('integration HTTP: create VM dengan dua network adapter dan edit multi-adapter', async () => {
+  const ctx = await startTestServer();
+  try {
+    const { cookie } = await login(ctx.port, 'admin', 'AdminPass123');
+    const created = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/vms',
+      headers: { ...CSRF, cookie },
+      body: {
+        name: 'Multi-Nic',
+        generation: 2,
+        cpuCount: 2,
+        memoryMB: 2048,
+        diskGB: 20,
+        dynamicMemory: false,
+        networkAdapters: [{ switchName: 'Default Switch' }, { switchName: 'Switch-B' }],
+        isoPath: '',
+        startAfterCreate: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.json.vmName, 'Multi-Nic');
+
+    let details = await request(ctx.port, {
+      urlPath: '/api/vms/Multi-Nic/details',
+      headers: { cookie },
+    });
+    assert.equal(details.status, 200);
+    assert.deepEqual(
+      details.json.details.adapters.map((adapter) => adapter.switchName),
+      ['Default Switch', 'Switch-B'],
+    );
+
+    const started = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/vms/Multi-Nic/actions',
+      headers: { ...CSRF, cookie },
+      body: { action: 'start' },
+    });
+    assert.equal(started.status, 200);
+
+    const addWhileRunning = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Multi-Nic/config',
+      headers: { ...CSRF, cookie },
+      body: {
+        networkAdapters: [
+          { name: 'Ethernet', switchName: 'Default Switch' },
+          { name: 'Network Adapter 2', switchName: 'Switch-B' },
+          { switchName: 'Default Switch' },
+        ],
+      },
+    });
+    assert.equal(addWhileRunning.status, 409);
+    assert.match(addWhileRunning.json.error, /network adapters/i);
+
+    const moveWhileRunning = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Multi-Nic/config',
+      headers: { ...CSRF, cookie },
+      body: {
+        networkAdapters: [
+          { name: 'Ethernet', switchName: 'Switch-B' },
+          { name: 'Network Adapter 2', switchName: 'Default Switch' },
+        ],
+      },
+    });
+    assert.equal(moveWhileRunning.status, 200);
+
+    const stopped = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/vms/Multi-Nic/actions',
+      headers: { ...CSRF, cookie },
+      body: { action: 'turnoff' },
+    });
+    assert.equal(stopped.status, 200);
+
+    const addWhileOff = await request(ctx.port, {
+      method: 'PATCH',
+      urlPath: '/api/vms/Multi-Nic/config',
+      headers: { ...CSRF, cookie },
+      body: {
+        networkAdapters: [
+          { name: 'Ethernet', switchName: 'Switch-B' },
+          { name: 'Network Adapter 2', switchName: 'Default Switch' },
+          { switchName: 'Switch-B' },
+        ],
+      },
+    });
+    assert.equal(addWhileOff.status, 200);
+
+    details = await request(ctx.port, {
+      urlPath: '/api/vms/Multi-Nic/details',
+      headers: { cookie },
+    });
+    assert.deepEqual(
+      details.json.details.adapters.map((adapter) => [adapter.name, adapter.switchName]),
+      [
+        ['Ethernet', 'Switch-B'],
+        ['Network Adapter 2', 'Default Switch'],
+        ['Network Adapter 3', 'Switch-B'],
+      ],
+    );
   } finally {
     await ctx.close();
   }

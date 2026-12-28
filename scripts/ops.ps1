@@ -32,6 +32,7 @@ $Limits = @{
   ImageIdMax       = 160
   SwitchNameMax    = 100
   AdapterNameMax   = 100
+  MaxNetworkAdapters = 8
   IsoPathMax       = 500
   NotesMax         = 1000
   BootOrderMax     = 4
@@ -75,6 +76,74 @@ function ConvertTo-WildcardLiteral([string]$Value) {
 function Test-HasField($obj, [string]$Name) {
   if ($null -eq $obj) { return $false }
   return (@($obj.PSObject.Properties | ForEach-Object { $_.Name }) -contains $Name)
+}
+
+function ConvertTo-NetworkAdapterRequests($Items, [bool]$AllowName) {
+  $list = New-Object System.Collections.Generic.List[object]
+  $seen = @{}
+  $index = 0
+  foreach ($item in @($Items)) {
+    $index++
+    if ($null -eq $item -or $item -is [string] -or $item -is [ValueType]) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message "Adapter jaringan ke-$index tidak valid.")
+    }
+    $allowed = @('switchName')
+    if ($AllowName) { $allowed = @('name', 'switchName') }
+    foreach ($prop in @($item.PSObject.Properties)) {
+      if ($allowed -notcontains [string]$prop.Name) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Field adapter jaringan tidak dikenal: $($prop.Name).")
+      }
+    }
+    if (-not (Test-HasField $item 'switchName')) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message "Adapter jaringan ke-$index tidak memiliki switchName.")
+    }
+    if ($null -eq $item.switchName -or -not ($item.switchName -is [string])) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama switch adapter jaringan ke-$index harus berupa teks.")
+    }
+    $switchName = ([string]$item.switchName).Trim()
+    if ($switchName.Length -gt $Limits.SwitchNameMax) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama switch adapter jaringan ke-$index maksimal $($Limits.SwitchNameMax) karakter.")
+    }
+    $adapterName = ''
+    if ($AllowName -and (Test-HasField $item 'name')) {
+      if ($null -eq $item.name -or -not ($item.name -is [string])) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama adapter jaringan ke-$index harus berupa teks.")
+      }
+      $adapterName = ([string]$item.name).Trim()
+      if (-not $adapterName) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama adapter jaringan ke-$index wajib diisi bila field name dikirim.")
+      }
+      if ($adapterName.Length -gt $Limits.AdapterNameMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama adapter jaringan maksimal $($Limits.AdapterNameMax) karakter.")
+      }
+      $key = $adapterName.ToLowerInvariant()
+      if ($seen.ContainsKey($key)) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama adapter jaringan '$adapterName' duplikat.")
+      }
+      $seen[$key] = $true
+    }
+    $entry = [ordered]@{ name = $adapterName; switchName = $switchName }
+    [void]$list.Add($entry)
+  }
+  if ($list.Count -lt 1 -or $list.Count -gt $Limits.MaxNetworkAdapters) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Jumlah adapter jaringan harus antara 1 dan $($Limits.MaxNetworkAdapters).")
+  }
+  return $list.ToArray()
+}
+
+function Get-NextNetworkAdapterName([string[]]$UsedNames) {
+  $used = @{}
+  foreach ($n in @($UsedNames)) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$n)) {
+      $used[([string]$n).ToLowerInvariant()] = $true
+    }
+  }
+  $i = 2
+  while ($true) {
+    $candidate = "Network Adapter $i"
+    if (-not $used.ContainsKey($candidate.ToLowerInvariant())) { return $candidate }
+    $i++
+  }
 }
 
 function Get-BootOrderNames($firmware) {
@@ -816,14 +885,18 @@ try {
         }
       }
 
-      $switchName = ([string]$spec.switchName).Trim()
-      if ($switchName.Length -gt $Limits.SwitchNameMax) {
-        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama switch maksimal $($Limits.SwitchNameMax) karakter.")
+      $adapterRequests = @()
+      if (Test-HasField $spec 'networkAdapters') {
+        $adapterRequests = @(ConvertTo-NetworkAdapterRequests $spec.networkAdapters $false)
+      } else {
+        $switchName = ([string]$spec.switchName).Trim()
+        if ($switchName.Length -gt $Limits.SwitchNameMax) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Nama switch maksimal $($Limits.SwitchNameMax) karakter.")
+        }
+        $adapterRequests = @([ordered]@{ name = ''; switchName = $switchName })
       }
-      $sw = $null
-      if ($switchName) {
-        $sw = Get-VMSwitch -ErrorAction Stop | Where-Object { $_.Name -eq $switchName } | Select-Object -First 1
-        if (-not $sw) { throw (New-OpsError -Code 'NOT_FOUND' -Message "Virtual switch '$switchName' tidak ditemukan.") }
+      foreach ($req in $adapterRequests) {
+        if ([string]$req.switchName) { $null = Find-VMSwitchByName -Name ([string]$req.switchName) }
       }
 
       $isoPath = ([string]$spec.isoPath).Trim()
@@ -929,10 +1002,23 @@ try {
             -MinimumBytes ([int64]$minMB * 1MB) -MaximumBytes ([int64]$maxMB * 1MB) -ErrorAction Stop
         }
 
-        if ($switchName) {
-          $adapter = Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | Select-Object -First 1
-          if (-not $adapter) { throw (New-OpsError -Code 'CONFLICT' -Message 'VM tidak memiliki adaptor jaringan untuk dihubungkan ke switch.') }
-          Connect-VMNetworkAdapter -VMNetworkAdapter $adapter -VMSwitch $sw -ErrorAction Stop
+        $vmAdapters = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
+        for ($i = 0; $i -lt $adapterRequests.Count; $i++) {
+          $req = $adapterRequests[$i]
+          if ($i -eq 0) {
+            $adapter = $vmAdapters | Select-Object -First 1
+            if (-not $adapter) { throw (New-OpsError -Code 'CONFLICT' -Message 'VM tidak memiliki adaptor jaringan untuk dihubungkan ke switch.') }
+          } else {
+            $newName = Get-NextNetworkAdapterName -UsedNames @($vmAdapters | ForEach-Object { [string]$_.Name })
+            Add-VMNetworkAdapter -VM $vm -Name $newName -ErrorAction Stop
+            $adapter = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop) | Where-Object { [string]$_.Name -ieq $newName } | Select-Object -First 1
+            if (-not $adapter) { throw (New-OpsError -Code 'CONFLICT' -Message "Adapter jaringan '$newName' tidak ditemukan setelah ditambahkan.") }
+            $vmAdapters += $adapter
+          }
+          if ([string]$req.switchName) {
+            $sw = Find-VMSwitchByName -Name ([string]$req.switchName)
+            Connect-VMNetworkAdapter -VMNetworkAdapter $adapter -VMSwitch $sw -ErrorAction Stop
+          }
         }
 
         if ($isoPath) {
@@ -1013,13 +1099,18 @@ try {
       $allowedFields = @(
         'cpuCount', 'memoryMB', 'dynamicMemory', 'memoryMinMB', 'memoryMaxMB',
         'notes', 'automaticStartAction', 'automaticStopAction', 'automaticCheckpointsEnabled',
-        'checkpointType', 'adapterName', 'switchName', 'isoPath', 'renameTo',
+        'checkpointType', 'adapterName', 'switchName', 'networkAdapters', 'isoPath', 'renameTo',
         'secureBoot', 'secureBootTemplate', 'bootOrder'
       )
       foreach ($f in $fields) {
         if ($allowedFields -notcontains $f) {
           throw (New-OpsError -Code 'INVALID_INPUT' -Message "Field konfigurasi tidak dikenal: $f.")
         }
+      }
+      $hasNetworkAdaptersField = Test-HasField $cfg 'networkAdapters'
+      $hasLegacyNetworkField = (Test-HasField $cfg 'adapterName') -or (Test-HasField $cfg 'switchName')
+      if ($hasNetworkAdaptersField -and $hasLegacyNetworkField) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'networkAdapters tidak dapat digabung dengan adapterName atau switchName.')
       }
 
       $originalName = [string]$vm.Name
@@ -1147,6 +1238,56 @@ try {
         }
       }
 
+      $adapterDesired = @()
+      $currentAdapters = @()
+      $adaptersToAdd = @()
+      $adaptersToRemove = @()
+      $adapterSwitchChanges = @()
+      if ($hasNetworkAdaptersField) {
+        $adapterDesired = @(ConvertTo-NetworkAdapterRequests $cfg.networkAdapters $true)
+        $currentAdapters = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
+        $byName = @{}
+        foreach ($adapter in $currentAdapters) {
+          $existingName = ([string]$adapter.Name).Trim()
+          if (-not $existingName) { continue }
+          $key = $existingName.ToLowerInvariant()
+          if ($byName.ContainsKey($key)) {
+            throw (New-OpsError -Code 'CONFLICT' -Message "VM '$originalName' memiliki lebih dari satu adapter jaringan bernama '$existingName'; ganti nama salah satunya terlebih dahulu.")
+          }
+          $byName[$key] = $adapter
+        }
+        $desiredExisting = @{}
+        foreach ($req in $adapterDesired) {
+          $reqName = [string]$req.name
+          if ($reqName) {
+            $key = $reqName.ToLowerInvariant()
+            if (-not $byName.ContainsKey($key)) {
+              throw (New-OpsError -Code 'NOT_FOUND' -Message "Adapter jaringan '$reqName' tidak ditemukan pada VM '$originalName'.")
+            }
+            $desiredExisting[$key] = $true
+            $adapter = $byName[$key]
+            if ([string]$req.switchName -ne [string]$adapter.SwitchName) {
+              $adapterSwitchChanges += [ordered]@{ adapter = $adapter; switchName = [string]$req.switchName }
+            }
+          } else {
+            $adaptersToAdd += $req
+          }
+        }
+        foreach ($key in @($byName.Keys)) {
+          if (-not $desiredExisting.ContainsKey($key)) { $adaptersToRemove += $byName[$key] }
+        }
+        $finalCount = @($currentAdapters).Count - @($adaptersToRemove).Count + @($adaptersToAdd).Count
+        if ($finalCount -gt $Limits.MaxNetworkAdapters) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Jumlah adapter jaringan maksimal $($Limits.MaxNetworkAdapters) per VM.")
+        }
+        if ((@($adaptersToAdd).Count -gt 0 -or @($adaptersToRemove).Count -gt 0) -and $vmState -ne 'Off') {
+          throw (New-OpsError -Code 'CONFLICT' -Message "VM '$originalName' harus dalam keadaan Off untuk menambah atau menghapus adapter jaringan (status: $vmState).")
+        }
+        foreach ($req in $adapterDesired) {
+          if ([string]$req.switchName) { $null = Find-VMSwitchByName -Name ([string]$req.switchName) }
+        }
+      }
+
       $hasIsoField = Test-HasField $cfg 'isoPath'
       $targetIso = ''
       if ($hasIsoField) {
@@ -1271,6 +1412,32 @@ try {
           Connect-VMNetworkAdapter -VMNetworkAdapter $targetAdapter -VMSwitch $targetSwitch -ErrorAction Stop
         } else {
           Disconnect-VMNetworkAdapter -VMNetworkAdapter $targetAdapter -ErrorAction Stop
+        }
+      }
+
+      if ($hasNetworkAdaptersField) {
+        foreach ($change in $adapterSwitchChanges) {
+          if ([string]$change.switchName) {
+            $sw = Find-VMSwitchByName -Name ([string]$change.switchName)
+            Connect-VMNetworkAdapter -VMNetworkAdapter $change.adapter -VMSwitch $sw -ErrorAction Stop
+          } else {
+            Disconnect-VMNetworkAdapter -VMNetworkAdapter $change.adapter -ErrorAction Stop
+          }
+        }
+        $usedAdapterNames = @($currentAdapters | ForEach-Object { [string]$_.Name })
+        foreach ($req in $adaptersToAdd) {
+          $newName = Get-NextNetworkAdapterName -UsedNames $usedAdapterNames
+          Add-VMNetworkAdapter -VM $vm -Name $newName -ErrorAction Stop
+          $newAdapter = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop) | Where-Object { [string]$_.Name -ieq $newName } | Select-Object -First 1
+          if (-not $newAdapter) { throw (New-OpsError -Code 'CONFLICT' -Message "Adapter jaringan '$newName' tidak ditemukan setelah ditambahkan.") }
+          $usedAdapterNames += $newName
+          if ([string]$req.switchName) {
+            $sw = Find-VMSwitchByName -Name ([string]$req.switchName)
+            Connect-VMNetworkAdapter -VMNetworkAdapter $newAdapter -VMSwitch $sw -ErrorAction Stop
+          }
+        }
+        foreach ($oldAdapter in $adaptersToRemove) {
+          Remove-VMNetworkAdapter -VMNetworkAdapter $oldAdapter -ErrorAction Stop
         }
       }
 
