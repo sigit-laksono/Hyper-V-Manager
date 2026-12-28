@@ -764,7 +764,7 @@ function Get-SwitchList {
   return @($switches)
 }
 
-function Get-VmAdapterMap {
+function Get-VmAdapterSwitchMap {
   $items = @(Get-VMNetworkAdapter -VMName '*' -ErrorAction Stop | ForEach-Object {
     [ordered]@{
       vmName = [string]$_.VMName
@@ -821,7 +821,7 @@ function Invoke-AgentRequest($req) {
       }
       'adaptermap' {
         Assert-Module
-        $data = Get-VmAdapterMap
+        $data = Get-VmAdapterSwitchMap
       }
       'netadapters' {
         Assert-Module

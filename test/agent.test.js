@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { Agent } from '../src/hyperv.js';
 import { createFakeChild, delay } from './helpers.js';
 
@@ -12,6 +13,15 @@ function spawnFixed(child) {
   fn.count = () => count;
   return fn;
 }
+
+test('script PowerShell tidak memiliki definisi fungsi ganda', () => {
+  for (const file of ['scripts/agent.ps1', 'scripts/ops.ps1']) {
+    const text = readFileSync(file, 'utf8');
+    const names = [...text.matchAll(/^function\s+([A-Za-z0-9_-]+)/gim)].map((m) => m[1]);
+    const duplicates = names.filter((name, index) => names.indexOf(name) !== index);
+    assert.deepEqual(duplicates, [], `${file} mendefinisikan fungsi ganda: ${duplicates.join(', ')}`);
+  }
+});
 
 test('request antre tidak kehilangan jatah timeout karena menunggu', async () => {
   const child = createFakeChild((c, req) => {
