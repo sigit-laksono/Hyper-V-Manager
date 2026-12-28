@@ -71,6 +71,41 @@ const DHCP_TEXT_STATUS = {
   disabled: 'Host IP only',
 };
 
+const NAT_BADGES = {
+  running: { label: 'Running', variant: 'success' },
+  error: { label: 'Error', variant: 'error' },
+};
+
+function parseUpstreamList(text) {
+  const list = String(text || '')
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (list.length > 3) {
+    return { list, error: 'Enter at most 3 upstream DNS servers.' };
+  }
+  const ipv4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+  const invalid = list.find((entry) => !ipv4.test(entry));
+  if (invalid) {
+    return { list, error: `'${invalid}' is not a valid IPv4 address.` };
+  }
+  return { list, error: '' };
+}
+
+function natHint(sw) {
+  const nat = sw?.nat;
+  if (!nat) return '';
+  if (nat.status === 'error') return nat.error || nat.reason || '';
+  if (nat.status === 'running') {
+    const parts = [];
+    if (nat.network) parts.push(nat.network);
+    parts.push(nat.dnsForwarder?.enabled ? 'DNS forwarder' : 'DNS off');
+    return parts.join(' · ');
+  }
+  if (nat.enabled) return nat.reason || '';
+  return '';
+}
+
 function hostAddressItems(hostAdapter) {
   if (!hostAdapter) return [];
   if (Array.isArray(hostAdapter.addresses) && hostAdapter.addresses.length > 0) {
@@ -125,6 +160,7 @@ function dhcpHint(sw) {
 
 function hostNetworkDefaults(item, suggestion) {
   const config = item?.dhcp?.config || null;
+  const natConfig = item?.nat?.config || null;
   const hostAdapter = item?.hostAdapter || null;
   const adapterIp =
     hostAdapter && !hostAdapter.isApipa && hostAdapter.ipAddress
@@ -145,6 +181,15 @@ function hostNetworkDefaults(item, suggestion) {
         ? suggestion.dnsServers.join(', ')
         : '',
     leaseSeconds: String(config?.leaseSeconds || suggestion?.leaseSeconds || 86400),
+    natEnabled: natConfig ? Boolean(natConfig.enabled) : Boolean(suggestion?.nat?.enabled),
+    dnsForwarder: natConfig
+      ? natConfig.dnsForwarder !== false
+      : suggestion?.nat?.dnsForwarder !== false,
+    dnsUpstreams: Array.isArray(natConfig?.dnsUpstreams)
+      ? natConfig.dnsUpstreams.join(', ')
+      : Array.isArray(suggestion?.nat?.dnsUpstreams)
+        ? suggestion.nat.dnsUpstreams.join(', ')
+        : '',
   };
 }
 
@@ -229,6 +274,9 @@ function CreateSwitchDialog({ adapters, adaptersLoading, suggestion, busy, error
   const [dhcpEnabled, setDhcpEnabled] = useState(true);
   const [rangeStart, setRangeStart] = useState('');
   const [rangeEnd, setRangeEnd] = useState('');
+  const [natEnabled, setNatEnabled] = useState(true);
+  const [dnsForwarder, setDnsForwarder] = useState(true);
+  const [dnsUpstreams, setDnsUpstreams] = useState('');
   const isExternal = switchType === 'External';
   const isInternal = switchType === 'Internal';
 
@@ -278,12 +326,28 @@ function CreateSwitchDialog({ adapters, adaptersLoading, suggestion, busy, error
         onSubmit(null, 'Enter the DHCP range start and end addresses.');
         return;
       }
+      if (natEnabled && dnsForwarder) {
+        const parsed = parseUpstreamList(dnsUpstreams);
+        if (parsed.error) {
+          onSubmit(null, parsed.error);
+          return;
+        }
+      }
+      const upstreams = natEnabled && dnsForwarder ? parseUpstreamList(dnsUpstreams).list : [];
+      const dhcp = dhcpEnabled
+        ? { enabled: true, rangeStart: start, rangeEnd: end }
+        : { enabled: false };
+      if (dhcpEnabled && natEnabled) {
+        dhcp.gateway = ip;
+        if (dnsForwarder) dhcp.dnsServers = [ip];
+      }
       payload.hostNetwork = {
         ipAddress: ip,
         prefixLength: prefix,
-        dhcp: dhcpEnabled
-          ? { enabled: true, rangeStart: start, rangeEnd: end }
+        nat: natEnabled
+          ? { enabled: true, dnsForwarder, dnsUpstreams: upstreams }
           : { enabled: false },
+        dhcp,
       };
     }
     onSubmit(payload);
@@ -350,7 +414,7 @@ function CreateSwitchDialog({ adapters, adaptersLoading, suggestion, busy, error
             label="Configure host adapter and DHCP"
             value={configureHost}
             onChange={handleConfigureHostChange}
-            description="Assign an IP address to the host adapter (vEthernet) and optionally run the built-in DHCP server for VMs."
+            description="Assign an IP address to the host adapter (vEthernet) and optionally run the built-in DHCP server and NAT for VMs."
             isDisabled={busy}
           />
           {configureHost ? (
@@ -388,6 +452,41 @@ function CreateSwitchDialog({ adapters, adaptersLoading, suggestion, busy, error
                 description="VMs on this switch get an IP address automatically. Only available on the local host."
                 isDisabled={busy}
               />
+              <CheckboxInput
+                label="Enable NAT (internet access for VMs)"
+                value={natEnabled}
+                onChange={setNatEnabled}
+                description="VMs can reach the internet through this host. Only available on the local host."
+                isDisabled={busy}
+              />
+              {natEnabled ? (
+                <>
+                  <Text type="supporting">
+                    {`Gateway for VMs: ${hostIp.trim() || 'the host IP address'}`}
+                  </Text>
+                  <CheckboxInput
+                    label="Run DNS forwarder on the host"
+                    value={dnsForwarder}
+                    onChange={setDnsForwarder}
+                    description="VMs use the host IP as their DNS server and queries are forwarded to the upstream DNS servers."
+                    isDisabled={busy}
+                  />
+                  {dnsForwarder ? (
+                    <TextInput
+                      label="Upstream DNS servers (optional)"
+                      isOptional
+                      value={dnsUpstreams}
+                      onChange={setDnsUpstreams}
+                      placeholder="Use host DNS servers"
+                      description="Up to 3 IPv4 addresses, separated by commas. Leave empty to use the host DNS servers."
+                      autoComplete="off"
+                      hasSpellCheck={false}
+                      isDisabled={busy}
+                      width="100%"
+                    />
+                  ) : null}
+                </>
+              ) : null}
               {dhcpEnabled ? (
                 <Grid columns={2} gap={3}>
                   <TextInput
@@ -533,11 +632,16 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
   const [gateway, setGateway] = useState(defaults.gateway);
   const [dnsServers, setDnsServers] = useState(defaults.dnsServers);
   const [leaseSeconds, setLeaseSeconds] = useState(defaults.leaseSeconds);
+  const [natEnabled, setNatEnabled] = useState(defaults.natEnabled);
+  const [dnsForwarder, setDnsForwarder] = useState(defaults.dnsForwarder);
+  const [dnsUpstreams, setDnsUpstreams] = useState(defaults.dnsUpstreams);
 
   const dhcp = item.dhcp || {};
+  const nat = item.nat || {};
   const leases = Array.isArray(dhcp.leases) ? dhcp.leases : [];
   const hostAdapter = item.hostAdapter;
   const config = dhcp.config;
+  const natSupported = dhcp.supported && nat.supported !== false;
 
   const statusBanner = (() => {
     if (dhcp.reserved) {
@@ -563,6 +667,25 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
     return null;
   })();
 
+  const natBanner = (() => {
+    if (!nat.enabled) return null;
+    if (nat.status === 'error') {
+      return {
+        status: 'error',
+        title: 'NAT is not active for this switch.',
+        description: nat.error || nat.reason || '',
+      };
+    }
+    if (nat.dnsForwarder?.enabled && !nat.dnsForwarder.running) {
+      return {
+        status: 'error',
+        title: 'The built-in DNS forwarder is not running for this switch.',
+        description: nat.dnsForwarder.error || '',
+      };
+    }
+    return null;
+  })();
+
   function handleSubmit(e) {
     e?.preventDefault();
     if (busy) return;
@@ -579,8 +702,29 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
     const payload = {
       ipAddress: ip,
       prefixLength: prefix,
+      nat: { enabled: false },
       dhcp: { enabled: false },
     };
+    let upstreams = [];
+    if (natEnabled) {
+      if (!natSupported) {
+        onSubmit(null, nat.reason || dhcp.reason || 'NAT is not available for this switch.');
+        return;
+      }
+      if (dnsForwarder) {
+        const parsed = parseUpstreamList(dnsUpstreams);
+        if (parsed.error) {
+          onSubmit(null, parsed.error);
+          return;
+        }
+        upstreams = parsed.list;
+        if (upstreams.includes(ip)) {
+          onSubmit(null, 'An upstream DNS server cannot be the host IP address.');
+          return;
+        }
+      }
+      payload.nat = { enabled: true, dnsForwarder, dnsUpstreams: upstreams };
+    }
     if (dhcpEnabled) {
       const start = rangeStart.trim();
       const end = rangeEnd.trim();
@@ -593,15 +737,23 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
         onSubmit(null, 'Lease time must be a whole number between 300 and 2592000 seconds.');
         return;
       }
+      const vmDns = natEnabled
+        ? dnsForwarder
+          ? [ip]
+          : dnsServers
+              .split(/[\s,]+/)
+              .map((entry) => entry.trim())
+              .filter(Boolean)
+        : dnsServers
+            .split(/[\s,]+/)
+            .map((entry) => entry.trim())
+            .filter(Boolean);
       payload.dhcp = {
         enabled: true,
         rangeStart: start,
         rangeEnd: end,
-        gateway: gateway.trim() || null,
-        dnsServers: dnsServers
-          .split(/[\s,]+/)
-          .map((entry) => entry.trim())
-          .filter(Boolean),
+        gateway: natEnabled ? ip : gateway.trim() || null,
+        dnsServers: vmDns,
         leaseSeconds: lease,
       };
     }
@@ -611,6 +763,8 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
   const currentHostLabel = hostAdapter?.ipAddress
     ? `${hostAdapter.ipAddress}/${hostAdapter.prefixLength}`
     : '';
+  const effectiveGateway = natEnabled ? ipAddress.trim() : gateway;
+  const effectiveDnsServers = natEnabled && dnsForwarder ? ipAddress.trim() : dnsServers;
 
   return (
     <SwitchDialog
@@ -629,6 +783,13 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
           status={statusBanner.status}
           title={statusBanner.title}
           description={statusBanner.description}
+        />
+      ) : null}
+      {natBanner ? (
+        <Banner
+          status={natBanner.status}
+          title={natBanner.title}
+          description={natBanner.description}
         />
       ) : null}
       {dhcp.supported ? (
@@ -666,6 +827,50 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
           width="100%"
         />
       </Grid>
+      <VStack gap={2}>
+        <Text weight="medium" size="sm">NAT</Text>
+        <CheckboxInput
+          label="Enable NAT (internet access for VMs)"
+          value={natEnabled}
+          onChange={setNatEnabled}
+          description="VMs can reach the internet through this host. Only available on the local host."
+          disabledMessage={nat.reason || 'NAT is only available on the local host.'}
+          isDisabled={busy || !natSupported}
+        />
+        {natEnabled ? (
+          <>
+            <Text type="supporting">
+              {`Gateway for VMs: ${ipAddress.trim() || 'the host IP address'}`}
+            </Text>
+            <CheckboxInput
+              label="Run DNS forwarder on the host"
+              value={dnsForwarder}
+              onChange={setDnsForwarder}
+              description="VMs use the host IP as their DNS server and queries are forwarded to the upstream DNS servers."
+              isDisabled={busy || !natSupported}
+            />
+            {dnsForwarder ? (
+              <TextInput
+                label="Upstream DNS servers (optional)"
+                isOptional
+                value={dnsUpstreams}
+                onChange={setDnsUpstreams}
+                placeholder="Use host DNS servers"
+                description="Up to 3 IPv4 addresses, separated by commas. Leave empty to use the host DNS servers."
+                autoComplete="off"
+                hasSpellCheck={false}
+                isDisabled={busy || !natSupported}
+                width="100%"
+              />
+            ) : null}
+            {!dhcpEnabled ? (
+              <Text type="supporting">
+                DHCP is off: configure the VM gateway and DNS manually using the host IP address.
+              </Text>
+            ) : null}
+          </>
+        ) : null}
+      </VStack>
       <CheckboxInput
         label="Run built-in DHCP server"
         value={dhcpEnabled}
@@ -704,25 +909,33 @@ function HostNetworkDialog({ item, suggestion, busy, error, onClose, onSubmit })
             <TextInput
               label="Default gateway for VMs"
               isOptional
-              value={gateway}
+              value={effectiveGateway}
               onChange={setGateway}
               placeholder={ipAddress.trim() || '192.168.50.1'}
-              description="Leave empty when there is no NAT gateway yet."
+              description={
+                natEnabled
+                  ? 'Set automatically to the host IP while NAT is enabled.'
+                  : 'Leave empty when there is no NAT gateway yet.'
+              }
               autoComplete="off"
               hasSpellCheck={false}
-              isDisabled={busy || !dhcp.supported}
+              isDisabled={busy || !dhcp.supported || natEnabled}
               width="100%"
             />
             <TextInput
               label="DNS servers for VMs"
               isOptional
-              value={dnsServers}
+              value={effectiveDnsServers}
               onChange={setDnsServers}
               placeholder="1.1.1.1, 8.8.8.8"
-              description="Up to 3, separated by commas."
+              description={
+                natEnabled && dnsForwarder
+                  ? 'Set automatically to the host IP while the DNS forwarder is enabled.'
+                  : 'Up to 3, separated by commas.'
+              }
               autoComplete="off"
               hasSpellCheck={false}
-              isDisabled={busy || !dhcp.supported}
+              isDisabled={busy || !dhcp.supported || (natEnabled && dnsForwarder)}
               width="100%"
             />
           </Grid>
@@ -1099,6 +1312,77 @@ export default function NetworkPage() {
             <VStack gap={0}>
               <Text as="span" type="supporting">
                 {DHCP_TEXT_STATUS[dhcp.status] || dhcp.reason || EMPTY_VALUE}
+              </Text>
+              {hint ? (
+                <Text as="span" type="supporting" maxLines={2}>
+                  {hint}
+                </Text>
+              ) : null}
+            </VStack>
+          );
+        }
+        return (
+          <VStack gap={0}>
+            <HStack gap={2} vAlign="center">
+              <Badge label={badge.label} variant={badge.variant} />
+            </HStack>
+            {hint ? (
+              <Text as="span" type="supporting" maxLines={2}>
+                {hint}
+              </Text>
+            ) : null}
+          </VStack>
+        );
+      },
+    },
+    {
+      key: 'nat',
+      header: 'NAT',
+      width: proportional(3, { minWidth: 160 }),
+      renderCell: (sw) => {
+        if (sw.switchType !== 'Internal') {
+          return (
+            <Text as="span" type="supporting">
+              {EMPTY_VALUE}
+            </Text>
+          );
+        }
+        const nat = sw.nat;
+        if (!nat) {
+          return (
+            <Text as="span" type="supporting">
+              {EMPTY_VALUE}
+            </Text>
+          );
+        }
+        if (sw.dhcp?.reserved) {
+          return (
+            <Text as="span" type="supporting">
+              {EMPTY_VALUE}
+            </Text>
+          );
+        }
+        if (!nat.supported) {
+          return (
+            <VStack gap={0}>
+              <Text as="span" type="supporting">
+                Unavailable
+              </Text>
+              {nat.reason ? (
+                <Text as="span" type="supporting" maxLines={2}>
+                  {nat.reason}
+                </Text>
+              ) : null}
+            </VStack>
+          );
+        }
+        const badge = NAT_BADGES[nat.status];
+        const hint = natHint(sw);
+        if (!badge) {
+          return (
+            <VStack gap={0}>
+              <Text as="span" type="supporting">
+                Off
               </Text>
               {hint ? (
                 <Text as="span" type="supporting" maxLines={2}>

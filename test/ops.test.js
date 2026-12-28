@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeTempDir, removeTempDir } from './helpers.js';
+import { natRuleNameFor } from '../src/switch-network.js';
 
 const OPS_PATH = process.env.HV_OPS_TEST_SCRIPT
   ? path.resolve(process.env.HV_OPS_TEST_SCRIPT)
@@ -30,6 +31,7 @@ $global:HvMockState = @{
   NetIPAddresses = @()
   UdpEndpoints = @()
   FirewallRules = @()
+  NetNat = @()
   RemoveSucceeds = $true
   FailAt = ''
   FailDiskVm = ''
@@ -52,6 +54,8 @@ $global:HvMockState = @{
     RemoveNetIPAddress = @()
     NewNetIPAddress = @()
     NewFirewallRule = @()
+    NewNat = @()
+    RemoveNat = @()
   }
 }
 function Add-MockVm($vm) { $global:HvMockState.Vms[$vm.Name] = $vm }
@@ -350,11 +354,37 @@ function Get-NetFirewallRule {
 function New-NetFirewallRule {
   [CmdletBinding()] param([string]$DisplayName, $Direction, $Action, $Protocol, $LocalPort, $Profile, $Description)
   if ($global:HvMockState.FailAt -eq 'firewall') { throw 'Access is denied' }
+  if ($global:HvMockState.FailAt -eq 'dnsfirewall' -and [string]$DisplayName -eq 'HyperV Web Manager DNS') { throw 'Access is denied' }
   $global:HvMockState.FirewallRules = @($global:HvMockState.FirewallRules) + [pscustomobject]@{
     DisplayName = [string]$DisplayName
     LocalPort = [string]$LocalPort
   }
   $global:HvMockState.Calls.NewFirewallRule += [string]$DisplayName
+}
+function Get-NetNat {
+  [CmdletBinding()] param([string]$Name)
+  $items = @($global:HvMockState.NetNat)
+  if ($Name) {
+    $items = @($items | Where-Object { [string]$_.Name -ieq $Name })
+  }
+  return $items
+}
+function New-NetNat {
+  [CmdletBinding()] param([string]$Name, [string]$InternalIPInterfaceAddressPrefix)
+  if ($global:HvMockState.FailAt -eq 'newnat') { throw 'Access is denied' }
+  $existing = @($global:HvMockState.NetNat | Where-Object { [string]$_.Name -ine $Name })
+  $global:HvMockState.NetNat = @($existing) + [pscustomobject]@{
+    Name = [string]$Name
+    Active = $true
+    InternalIPInterfaceAddressPrefix = [string]$InternalIPInterfaceAddressPrefix
+  }
+  $global:HvMockState.Calls.NewNat += ('{0}:{1}' -f $Name, $InternalIPInterfaceAddressPrefix)
+}
+function Remove-NetNat {
+  [CmdletBinding(SupportsShouldProcess = $true)] param([string]$Name)
+  if ($global:HvMockState.FailAt -eq 'removenat') { throw 'Access is denied' }
+  $global:HvMockState.NetNat = @($global:HvMockState.NetNat | Where-Object { [string]$_.Name -ine $Name })
+  $global:HvMockState.Calls.RemoveNat += [string]$Name
 }
 __SETUP__
 $payload = __PAYLOAD__
@@ -380,6 +410,15 @@ Write-Output ('__CALLS__' + (ConvertTo-Json @{
   RemoveNetIPAddress = @($global:HvMockState.Calls.RemoveNetIPAddress)
   NewNetIPAddress = @($global:HvMockState.Calls.NewNetIPAddress)
   NewFirewallRule = @($global:HvMockState.Calls.NewFirewallRule)
+  NewNat = @($global:HvMockState.Calls.NewNat)
+  RemoveNat = @($global:HvMockState.Calls.RemoveNat)
+  NetNat = @($global:HvMockState.NetNat | ForEach-Object {
+    [pscustomobject]@{
+      Name = [string]$_.Name
+      Active = [bool]$_.Active
+      Prefix = [string]$_.InternalIPInterfaceAddressPrefix
+    }
+  })
   VmAdapters = @($global:HvMockState.VmAdapters | ForEach-Object {
     [pscustomobject]@{
       VMName = [string]$_.VMName
@@ -1147,4 +1186,289 @@ test('ops.ps1: switch-update masih menolak field hostNetwork', { skip }, () => {
   assert.equal(result.ok, false);
   assert.equal(result.code, 'INVALID_INPUT');
   assert.match(result.error, /tidak dikenal/i);
+});
+
+test('ops.ps1: switch-host-network membuat aturan NAT + firewall DNS dan idempoten', { skip }, () => {
+  const ruleName = natRuleNameFor('Lab-Net');
+  const setup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '192.168.50.1' 24
+`;
+  const created = runOps(setup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: true,
+    natEnabled: true,
+    natRuleName: ruleName,
+    dnsForwarderEnabled: true,
+  });
+  assert.equal(created.result.ok, true, created.result.error);
+  assert.equal(created.result.data.nat.enabled, true);
+  assert.equal(created.result.data.nat.ruleName, ruleName);
+  assert.equal(created.result.data.nat.network, '192.168.50.0/24');
+  assert.equal(created.result.data.nat.changed, true);
+  assert.deepEqual(created.calls.NewNat, [`${ruleName}:192.168.50.0/24`]);
+  assert.deepEqual(created.calls.NewFirewallRule, [
+    'HyperV Web Manager DHCP',
+    'HyperV Web Manager DNS',
+  ]);
+  assert.equal(created.calls.NetNat.length, 1);
+  assert.equal(created.calls.NetNat[0].Prefix, '192.168.50.0/24');
+
+  const again = runOps(
+    `${hostNetworkSetup}
+Add-MockIpAddress 12 '192.168.50.1' 24
+$global:HvMockState.NetNat = @([pscustomobject]@{ Name = '${ruleName}'; Active = $true; InternalIPInterfaceAddressPrefix = '192.168.50.0/24' })
+$global:HvMockState.FirewallRules = @(
+  [pscustomobject]@{ DisplayName = 'HyperV Web Manager DHCP'; LocalPort = '67' },
+  [pscustomobject]@{ DisplayName = 'HyperV Web Manager DNS'; LocalPort = '53' }
+)
+`,
+    {
+      op: 'switch-host-network',
+      name: 'Lab-Net',
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      dhcpEnabled: true,
+      natEnabled: true,
+      natRuleName: ruleName,
+      dnsForwarderEnabled: true,
+    },
+  );
+  assert.equal(again.result.ok, true, again.result.error);
+  assert.equal(again.result.data.nat.changed, false);
+  assert.deepEqual(again.calls.NewNat, []);
+  assert.deepEqual(again.calls.RemoveNat, []);
+  assert.deepEqual(again.calls.NewFirewallRule, []);
+
+  // DNS forwarder dimatikan: NAT tetap ada, firewall DNS tidak dibuat.
+  const noDns = runOps(setup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+    natEnabled: true,
+    natRuleName: ruleName,
+    dnsForwarderEnabled: false,
+  });
+  assert.equal(noDns.result.ok, true, noDns.result.error);
+  assert.deepEqual(noDns.calls.NewNat, [`${ruleName}:192.168.50.0/24`]);
+  assert.deepEqual(noDns.calls.NewFirewallRule, []);
+});
+
+test('ops.ps1: Set-HostSwitchNat mengganti prefix, mendeteksi overlap, dan hanya menghapus rule miliknya', { skip }, () => {
+  const ruleName = natRuleNameFor('Lab-Net');
+  const other = 'HVWM-aaaaaaaaaaaa';
+  const setup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '192.168.50.1' 24
+$global:HvMockState.NetNat = @(
+  [pscustomobject]@{ Name = '${ruleName}'; Active = $true; InternalIPInterfaceAddressPrefix = '192.168.50.0/24' },
+  [pscustomobject]@{ Name = '${other}'; Active = $true; InternalIPInterfaceAddressPrefix = '10.50.0.0/16' }
+)
+`;
+  const replaced = runOps(setup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.51.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+    natEnabled: true,
+    natRuleName: ruleName,
+    dnsForwarderEnabled: false,
+  });
+  assert.equal(replaced.result.ok, true, replaced.result.error);
+  assert.deepEqual(replaced.calls.RemoveNat, [ruleName]);
+  assert.deepEqual(replaced.calls.NewNat, [`${ruleName}:192.168.51.0/24`]);
+  assert.equal(replaced.calls.NetNat.length, 2);
+
+  const conflictSetup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '169.254.10.20' 16
+$global:HvMockState.NetNat = @([pscustomobject]@{ Name = '${other}'; Active = $true; InternalIPInterfaceAddressPrefix = '192.168.50.0/24' })
+`;
+  const conflict = runOps(conflictSetup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+    natEnabled: true,
+    natRuleName: ruleName,
+    dnsForwarderEnabled: false,
+  });
+  assert.equal(conflict.result.ok, false);
+  assert.equal(conflict.result.code, 'CONFLICT');
+  assert.match(conflict.result.error, /sudah dipakai oleh aturan NetNat/i);
+  // IP baru dan NetNat baru di-rollback.
+  assert.deepEqual(conflict.calls.NewNetIPAddress, [
+    '12:192.168.50.1/24',
+    '12:169.254.10.20/16',
+  ]);
+  assert.deepEqual(conflict.calls.NewNat, []);
+  assert.equal(conflict.calls.NetNat.length, 1);
+  assert.equal(conflict.calls.NetNat[0].Name, other);
+
+  const removeSetup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '192.168.50.1' 24
+$global:HvMockState.NetNat = @(
+  [pscustomobject]@{ Name = '${ruleName}'; Active = $true; InternalIPInterfaceAddressPrefix = '192.168.50.0/24' },
+  [pscustomobject]@{ Name = '${other}'; Active = $true; InternalIPInterfaceAddressPrefix = '10.50.0.0/16' }
+)
+`;
+  const removed = runOps(removeSetup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+    natEnabled: false,
+    natRuleName: ruleName,
+    dnsForwarderEnabled: false,
+  });
+  assert.equal(removed.result.ok, true, removed.result.error);
+  assert.equal(removed.result.data.nat.enabled, false);
+  assert.equal(removed.result.data.nat.removed, true);
+  assert.deepEqual(removed.calls.RemoveNat, [ruleName]);
+  assert.deepEqual(removed.calls.NetNat.map((rule) => rule.Name), [other]);
+
+  const missing = runOps(hostNetworkSetup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+    natEnabled: false,
+    natRuleName: ruleName,
+  });
+  assert.equal(missing.result.ok, true, missing.result.error);
+  assert.equal(missing.result.data.nat.removed, false);
+  assert.deepEqual(missing.calls.RemoveNat, []);
+});
+
+test('ops.ps1: kegagalan NAT/IP berasal dari permission dipetakan ke PERMISSION dan di-rollback', { skip }, () => {
+  const ruleName = natRuleNameFor('Lab-Net');
+  const setup = `${hostNetworkSetup}
+Add-MockIpAddress 12 '169.254.10.20' 16
+$global:HvMockState.FailAt = 'newnat'
+`;
+  const natFailure = runOps(setup, {
+    op: 'switch-host-network',
+    name: 'Lab-Net',
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: false,
+    natEnabled: true,
+    natRuleName: ruleName,
+    dnsForwarderEnabled: true,
+  });
+  assert.equal(natFailure.result.ok, false);
+  assert.equal(natFailure.result.code, 'PERMISSION');
+  assert.match(natFailure.result.error, /Administrator/i);
+  assert.deepEqual(natFailure.calls.NewNetIPAddress, [
+    '12:192.168.50.1/24',
+    '12:169.254.10.20/16',
+  ]);
+  assert.equal(natFailure.calls.NetNat.length, 0);
+
+  const dnsFirewallFailure = runOps(
+    `${hostNetworkSetup}
+Add-MockIpAddress 12 '192.168.50.1' 24
+$global:HvMockState.FailAt = 'dnsfirewall'
+`,
+    {
+      op: 'switch-host-network',
+      name: 'Lab-Net',
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      dhcpEnabled: false,
+      natEnabled: true,
+      natRuleName: ruleName,
+      dnsForwarderEnabled: true,
+    },
+  );
+  assert.equal(dnsFirewallFailure.result.ok, false);
+  assert.equal(dnsFirewallFailure.result.code, 'PERMISSION');
+  assert.equal(dnsFirewallFailure.calls.NetNat.length, 0);
+});
+
+test('ops.ps1: switch-nat-remove idempotent dan menolak nama rule tidak valid', { skip }, () => {
+  const ruleName = natRuleNameFor('Lab-Net');
+  const setup = `
+$global:HvMockState.NetNat = @(
+  [pscustomobject]@{ Name = '${ruleName}'; Active = $true; InternalIPInterfaceAddressPrefix = '192.168.50.0/24' },
+  [pscustomobject]@{ Name = 'HVWM-bbbbbbbbbbbb'; Active = $true; InternalIPInterfaceAddressPrefix = '10.60.0.0/16' }
+)
+`;
+  const first = runOps(setup, { op: 'switch-nat-remove', natRuleName: ruleName });
+  assert.equal(first.result.ok, true, first.result.error);
+  assert.equal(first.result.data.removed, true);
+  assert.equal(first.result.data.ruleName, ruleName);
+  assert.deepEqual(first.calls.RemoveNat, [ruleName]);
+  assert.deepEqual(first.calls.NetNat.map((rule) => rule.Name), ['HVWM-bbbbbbbbbbbb']);
+
+  const second = runOps(setup, { op: 'switch-nat-remove', natRuleName: 'HVWM-cccccccccccc' });
+  assert.equal(second.result.ok, true, second.result.error);
+  assert.equal(second.result.data.removed, false);
+  assert.deepEqual(second.calls.RemoveNat, []);
+  assert.equal(second.calls.NetNat.length, 2);
+
+  const invalid = runOps('', { op: 'switch-nat-remove', natRuleName: 'not-a-rule' });
+  assert.equal(invalid.result.ok, false);
+  assert.equal(invalid.result.code, 'INVALID_INPUT');
+
+  const missing = runOps('', { op: 'switch-nat-remove' });
+  assert.equal(missing.result.ok, false);
+  assert.equal(missing.result.code, 'INVALID_INPUT');
+});
+
+test('ops.ps1: switch-create dengan NAT membersihkan switch dan NetNat bila gagal', { skip }, () => {
+  const ruleName = natRuleNameFor('New-Net');
+  const setup = `
+Add-MockNetAdapter ([pscustomobject]@{ Name = 'vEthernet (New-Net)'; ifIndex = 20; MacAddress = '00-15-5D-00-00-20'; Status = 'Up'; InterfaceDescription = 'Hyper-V Virtual Ethernet Adapter' })
+`;
+  const created = runOps(setup, {
+    op: 'switch-create',
+    name: 'New-Net',
+    switchType: 'Internal',
+    hostNetwork: {
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      dhcpEnabled: true,
+      natEnabled: true,
+      natRuleName: ruleName,
+      dnsForwarderEnabled: true,
+    },
+  });
+  assert.equal(created.result.ok, true, created.result.error);
+  assert.deepEqual(created.calls.NewNat, [`${ruleName}:192.168.50.0/24`]);
+  assert.deepEqual(created.calls.NewFirewallRule, [
+    'HyperV Web Manager DHCP',
+    'HyperV Web Manager DNS',
+  ]);
+
+  const rollback = runOps(
+    `${setup}
+$global:HvMockState.FailAt = 'dnsfirewall'
+`,
+    {
+      op: 'switch-create',
+      name: 'New-Net',
+      switchType: 'Internal',
+      hostNetwork: {
+        ipAddress: '192.168.50.1',
+        prefixLength: 24,
+        dhcpEnabled: true,
+        natEnabled: true,
+        natRuleName: ruleName,
+        dnsForwarderEnabled: true,
+      },
+    },
+  );
+  assert.equal(rollback.result.ok, false);
+  assert.equal(rollback.result.code, 'PERMISSION');
+  assert.deepEqual(rollback.calls.NewVmSwitch.map((s) => s.Name), ['New-Net']);
+  assert.deepEqual(rollback.calls.RemoveVmSwitch, ['New-Net']);
+  assert.equal(rollback.calls.NetNat.length, 0);
+  assert.deepEqual(rollback.calls.Switches, []);
 });

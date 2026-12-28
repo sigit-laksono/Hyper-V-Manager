@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SwitchNetworkService, isReservedSwitch, unsupportedDhcp } from '../src/switch-network.js';
+import {
+  SwitchNetworkService,
+  isReservedSwitch,
+  natRuleNameFor,
+  unsupportedDhcp,
+  unsupportedNat,
+} from '../src/switch-network.js';
 
 function tempFile() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-switch-network-'));
@@ -109,7 +115,7 @@ test('applyPool menyimpan konfigurasi secara atomik dan bisa dimuat ulang', asyn
       createSocket,
     });
     svc.load();
-    assert.deepEqual(svc.data, { version: 1, switches: {}, leases: {} });
+    assert.deepEqual(svc.data, { version: 2, switches: {}, leases: {} });
     assert.equal(svc.getConfig('Lab-Net'), null);
 
     await svc.applyPool('Lab-Net', {
@@ -120,11 +126,12 @@ test('applyPool menyimpan konfigurasi secara atomik dan bisa dimuat ulang', asyn
 
     assert.equal(fs.existsSync(file), true);
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.equal(raw.version, 1);
+    assert.equal(raw.version, 2);
     assert.deepEqual(raw.switches['Lab-Net'], {
       switchName: 'Lab-Net',
       ipAddress: '192.168.50.1',
       prefixLength: 24,
+      nat: { enabled: false, dnsForwarder: false, dnsUpstreams: [], ruleName: null },
       dhcp: {
         enabled: true,
         rangeStart: '192.168.50.100',
@@ -400,6 +407,7 @@ test('getSuggestion memilih subnet yang belum terpakai', async () => {
       gateway: null,
       dnsServers: [],
       leaseSeconds: 86400,
+      nat: { enabled: false, dnsForwarder: true, dnsUpstreams: [] },
     });
 
     const used50 = [
@@ -535,6 +543,273 @@ test('lease tersimpan dimuat ulang dan dilengkapi nama VM dari adapterMap', asyn
   }
 });
 
+test('migrasi file version 1 menambahkan default NAT dan validasi field NAT saat load', () => {
+  const { file, cleanup } = tempFile();
+  try {
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        switches: {
+          'Lab-Net': {
+            switchName: 'Lab-Net',
+            ipAddress: '192.168.50.1',
+            prefixLength: 24,
+            dhcp: { enabled: false },
+          },
+          'Old-Nat': {
+            switchName: 'Old-Nat',
+            ipAddress: '192.168.60.1',
+            prefixLength: 24,
+            nat: {
+              enabled: true,
+              dnsForwarder: true,
+              dnsUpstreams: ['8.8.8.8', '192.168.60.1', '8.8.8.8', '1.1.1.1', '9.9.9.9'],
+              ruleName: 'bad-rule',
+            },
+            dhcp: { enabled: false },
+          },
+          'No-Nat': {
+            switchName: 'No-Nat',
+            ipAddress: '192.168.70.1',
+            prefixLength: 24,
+            nat: { enabled: false, dnsForwarder: true, dnsUpstreams: ['1.1.1.1'] },
+            dhcp: { enabled: false },
+          },
+        },
+        leases: {},
+      }),
+    );
+    const svc = new SwitchNetworkService({
+      filePath: file,
+      logger: { error() {} },
+      createSocket: makeSocketFactory().createSocket,
+      dnsCreateSocket: makeSocketFactory().createSocket,
+    });
+    svc.load();
+    assert.equal(svc.data.version, 2);
+    assert.deepEqual(svc.getConfig('Lab-Net').nat, {
+      enabled: false,
+      dnsForwarder: false,
+      dnsUpstreams: [],
+      ruleName: null,
+    });
+    assert.deepEqual(svc.getConfig('Old-Nat').nat, {
+      enabled: true,
+      dnsForwarder: true,
+      dnsUpstreams: ['8.8.8.8', '1.1.1.1', '9.9.9.9'],
+      ruleName: natRuleNameFor('Old-Nat'),
+    });
+    assert.equal(svc.getConfig('No-Nat').nat.enabled, false);
+    assert.deepEqual(svc.getConfig('No-Nat').nat.dnsUpstreams, []);
+
+    const info = unsupportedNat();
+    assert.equal(info.supported, false);
+    assert.equal(info.status, 'unsupported');
+    assert.equal(info.dnsForwarder.enabled, false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('applyPool menyimpan NAT, memaksa gateway/DNS, dan status describeSwitch mengikuti rule NetNat', async () => {
+  const { file, cleanup } = tempFile();
+  try {
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        switches: {
+          'Lab-Net': {
+            switchName: 'Lab-Net',
+            ipAddress: '192.168.50.1',
+            prefixLength: 24,
+            dhcp: { enabled: true, rangeStart: '192.168.50.100', rangeEnd: '192.168.50.200' },
+          },
+        },
+        leases: {},
+      }),
+    );
+    const dhcpFactory = makeSocketFactory();
+    const dnsFactory = makeSocketFactory();
+    const svc = new SwitchNetworkService({
+      filePath: file,
+      logger: { error() {} },
+      createSocket: dhcpFactory.createSocket,
+      dnsCreateSocket: dnsFactory.createSocket,
+      getSystemServers: () => ['9.9.9.9'],
+    });
+    await svc.start();
+    await svc.applyPool('Lab-Net', {
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      nat: {
+        enabled: true,
+        dnsForwarder: true,
+        dnsUpstreams: ['1.1.1.1', '192.168.50.1', '1.1.1.1'],
+      },
+      dhcp: {
+        ...enabledDhcp,
+        gateway: '192.168.50.254',
+        dnsServers: ['8.8.8.8'],
+      },
+    });
+
+    const ruleName = natRuleNameFor('Lab-Net');
+    const cfg = svc.getConfig('Lab-Net');
+    assert.deepEqual(cfg.nat, {
+      enabled: true,
+      dnsForwarder: true,
+      dnsUpstreams: ['1.1.1.1'],
+      ruleName,
+    });
+    assert.equal(cfg.dhcp.gateway, '192.168.50.1');
+    assert.deepEqual(cfg.dhcp.dnsServers, ['192.168.50.1']);
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(raw.version, 2);
+    assert.equal(raw.switches['Lab-Net'].nat.ruleName, ruleName);
+
+    const activeRule = [{ name: ruleName, active: true, prefix: '192.168.50.0/24' }];
+    const running = svc.describeSwitch(makeSwitch(), activeRule);
+    assert.equal(running.nat.status, 'running');
+    assert.equal(running.nat.running, true);
+    assert.equal(running.nat.network, '192.168.50.0/24');
+    assert.equal(running.nat.ruleName, ruleName);
+    assert.equal(running.nat.dnsForwarder.enabled, true);
+    assert.equal(running.nat.dnsForwarder.running, true);
+    assert.equal(running.nat.dnsForwarder.listeningOn, '192.168.50.1');
+    assert.deepEqual(running.nat.dnsForwarder.upstreams, ['1.1.1.1']);
+
+    const missing = svc.describeSwitch(makeSwitch(), []);
+    assert.equal(missing.nat.status, 'error');
+    assert.match(missing.nat.error, /Host NAT rule is not active/i);
+
+    const inactive = svc.describeSwitch(makeSwitch(), [
+      { name: ruleName, active: false, prefix: '192.168.50.0/24' },
+    ]);
+    assert.equal(inactive.nat.status, 'error');
+    assert.match(inactive.nat.error, /not active/i);
+
+    const wrongPrefix = svc.describeSwitch(makeSwitch(), [
+      { name: ruleName, active: true, prefix: '192.168.51.0/24' },
+    ]);
+    assert.equal(wrongPrefix.nat.status, 'error');
+    assert.match(wrongPrefix.nat.error, /expected 192\.168\.50\.0\/24/);
+
+    const external = svc.describeSwitch(makeSwitch({ switchType: 'External' }), activeRule);
+    assert.equal(external.nat.supported, false);
+    assert.equal(external.nat.status, 'unsupported');
+    const reserved = svc.describeSwitch(makeSwitch({ name: 'Default Switch' }), activeRule);
+    assert.equal(reserved.nat.supported, false);
+    assert.equal(reserved.nat.status, 'unsupported');
+
+    // DNS forwarder nonaktif: gateway tetap dipaksa, DNS eksternal dipertahankan, listener DNS ditutup.
+    await svc.applyPool('Lab-Net', {
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      nat: { enabled: true, dnsForwarder: false },
+      dhcp: { ...enabledDhcp, gateway: null, dnsServers: ['8.8.8.8'] },
+    });
+    const updated = svc.getConfig('Lab-Net');
+    assert.equal(updated.dhcp.gateway, '192.168.50.1');
+    assert.deepEqual(updated.dhcp.dnsServers, ['8.8.8.8']);
+    assert.equal(svc.getConfig('Lab-Net').nat.ruleName, ruleName);
+    assert.equal(svc.dns.getStatus('Lab-Net').enabled, false);
+    assert.equal(
+      svc.describeSwitch(makeSwitch(), activeRule).nat.dnsForwarder.enabled,
+      false,
+    );
+    const dnsClosed = dnsFactory.sockets.filter((s) => s.bound).every((s) => s.closed);
+    assert.equal(dnsClosed, true);
+
+    // Rename mempertahankan ruleName dan memindahkan DNS forwarder.
+    await svc.applyPool('Lab-Net', {
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      nat: { enabled: true, dnsForwarder: true },
+      dhcp: enabledDhcp,
+    });
+    svc.renameSwitch('Lab-Net', 'Renamed-Net');
+    assert.equal(svc.getConfig('Lab-Net'), null);
+    assert.equal(svc.getConfig('Renamed-Net').nat.ruleName, ruleName);
+    assert.equal(svc.dns.getStatus('Renamed-Net').enabled, true);
+    assert.equal(svc.dns.getStatus('Lab-Net').enabled, false);
+    assert.equal(svc.dhcp.hasPool('Renamed-Net'), true);
+    assert.equal(svc.dhcp.hasPool('Lab-Net'), false);
+
+    // removeSwitch menutup DHCP dan DNS forwarder.
+    svc.removeSwitch('Renamed-Net');
+    assert.equal(svc.getConfig('Renamed-Net'), null);
+    assert.equal(svc.dns.getStatus('Renamed-Net').enabled, false);
+    assert.equal(svc.dhcp.hasPool('Renamed-Net'), false);
+
+    svc.stop();
+    assert.equal(
+      dnsFactory.sockets.filter((s) => s.bound).every((s) => s.closed),
+      true,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('start memuat NAT dan DNS forwarder dari file lalu stop menutup listener', async () => {
+  const { file, cleanup } = tempFile();
+  try {
+    const ruleName = natRuleNameFor('Lab-Net');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 2,
+        switches: {
+          'Lab-Net': {
+            switchName: 'Lab-Net',
+            ipAddress: '192.168.50.1',
+            prefixLength: 24,
+            nat: {
+              enabled: true,
+              dnsForwarder: true,
+              dnsUpstreams: ['1.1.1.1'],
+              ruleName,
+            },
+            dhcp: {
+              ...enabledDhcp,
+              gateway: '192.168.50.1',
+              dnsServers: ['192.168.50.1'],
+            },
+          },
+        },
+        leases: {},
+      }),
+    );
+    const dhcpFactory = makeSocketFactory();
+    const dnsFactory = makeSocketFactory();
+    const svc = new SwitchNetworkService({
+      filePath: file,
+      logger: { error() {} },
+      createSocket: dhcpFactory.createSocket,
+      dnsCreateSocket: dnsFactory.createSocket,
+    });
+    await svc.start();
+    assert.equal(svc.dhcp.isRunning(), true);
+    const status = svc.dns.getStatus('Lab-Net');
+    assert.equal(status.enabled, true);
+    assert.equal(status.running, true);
+    assert.equal(status.listeningOn, '192.168.50.1');
+    assert.deepEqual(status.upstreams, ['1.1.1.1']);
+    assert.equal(dnsFactory.sockets.some((s) => s.bound?.address === '192.168.50.1' && s.bound?.port === 53), true);
+
+    svc.stop();
+    assert.equal(svc.dns.getStatus('Lab-Net').running, false);
+    assert.equal(
+      dnsFactory.sockets.filter((s) => s.bound).every((s) => s.closed),
+      true,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 test('file konfigurasi rusak tidak menggagalkan load dan kembali ke konfigurasi kosong', () => {
   const { file, cleanup } = tempFile();
   try {
@@ -546,7 +821,7 @@ test('file konfigurasi rusak tidak menggagalkan load dan kembali ke konfigurasi 
       createSocket: makeSocketFactory().createSocket,
     });
     svc.load();
-    assert.deepEqual(svc.data, { version: 1, switches: {}, leases: {} });
+    assert.deepEqual(svc.data, { version: 2, switches: {}, leases: {} });
     assert.equal(logs.length, 1);
     assert.match(logs[0], /Failed to read/i);
   } finally {

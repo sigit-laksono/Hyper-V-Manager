@@ -1,22 +1,62 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import {
   DHCP_LEASE_SECONDS_DEFAULT,
   DHCP_PREFIX_MAX,
   DHCP_PREFIX_MIN,
+  DNS_MAX_UPSTREAMS,
 } from './limits.js';
 import {
   DhcpServer,
   isValidIpv4,
+  networkAddress,
   normalizeMac,
   subnetsOverlap,
 } from './dhcp.js';
+import { DnsForwarder } from './dns.js';
 
 const RESERVED_SWITCH_NAMES = Object.freeze(['default switch', 'wsl (hyper-v firewall)']);
 const ADAPTER_CACHE_TTL_MS = 5000;
+const NAT_RULE_NAME_RE = /^HVWM-[0-9a-f]{12}$/;
 
 export function isReservedSwitch(name) {
   return RESERVED_SWITCH_NAMES.includes(String(name ?? '').trim().toLowerCase());
+}
+
+export function natRuleNameFor(switchName) {
+  const hash = createHash('sha1')
+    .update(String(switchName ?? '').trim().toLowerCase())
+    .digest('hex')
+    .slice(0, 12);
+  return `HVWM-${hash}`;
+}
+
+export function isValidNatRuleName(value) {
+  return NAT_RULE_NAME_RE.test(String(value ?? '').trim());
+}
+
+export function unsupportedNat(
+  reason = 'Built-in NAT and DNS forwarder are only available on the local host.',
+) {
+  return {
+    supported: false,
+    enabled: false,
+    running: false,
+    status: 'unsupported',
+    reason,
+    error: null,
+    ruleName: null,
+    network: null,
+    config: null,
+    dnsForwarder: {
+      enabled: false,
+      running: false,
+      listeningOn: null,
+      upstreams: [],
+      error: null,
+    },
+  };
 }
 
 export function unsupportedDhcp(reason = 'Built-in DHCP is only available on the local host.') {
@@ -43,6 +83,10 @@ export class SwitchNetworkService {
     localService = null,
     logger = console,
     createSocket,
+    dnsCreateSocket,
+    dnsForwarder = null,
+    dnsOptions = {},
+    getSystemServers,
     now,
     processId = process.pid,
   } = {}) {
@@ -51,7 +95,7 @@ export class SwitchNetworkService {
     this.localService = localService;
     this.logger = logger;
     this.processId = processId;
-    this.data = { version: 1, switches: {}, leases: {} };
+    this.data = { version: 2, switches: {}, leases: {} };
     this.started = false;
     this._adapterMap = null;
     this._adapterMapAt = 0;
@@ -63,10 +107,18 @@ export class SwitchNetworkService {
       onLeaseChange: () => this._persistLeases(),
       resolveSwitchForMac: (mac) => this.resolveSwitchForMac(mac),
     });
+    this.dns =
+      dnsForwarder ||
+      new DnsForwarder({
+        ...(dnsCreateSocket ? { createSocket: dnsCreateSocket } : {}),
+        ...(typeof getSystemServers === 'function' ? { getSystemServers } : {}),
+        ...(dnsOptions || {}),
+        logger,
+      });
   }
 
   load() {
-    this.data = { version: 1, switches: {}, leases: {} };
+    this.data = { version: 2, switches: {}, leases: {} };
     if (!this.filePath || !fs.existsSync(this.filePath)) return;
     try {
       const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
@@ -94,10 +146,33 @@ export class SwitchNetworkService {
           const enabled =
             Boolean(dhcpRaw.enabled) && isValidIpv4(rangeStart) && isValidIpv4(rangeEnd);
           const leaseSeconds = Number(dhcpRaw.leaseSeconds);
+          const natRaw =
+            cfg?.nat && typeof cfg.nat === 'object' && !Array.isArray(cfg.nat) ? cfg.nat : {};
+          let nat = { enabled: false, dnsForwarder: false, dnsUpstreams: [], ruleName: null };
+          if (natRaw.enabled) {
+            const upstreams = [];
+            if (Array.isArray(natRaw.dnsUpstreams)) {
+              for (const item of natRaw.dnsUpstreams) {
+                const upstream = String(item ?? '');
+                if (isValidIpv4(upstream) && upstream !== ipAddress && !upstreams.includes(upstream)) {
+                  upstreams.push(upstream);
+                }
+              }
+            }
+            nat = {
+              enabled: true,
+              dnsForwarder: natRaw.dnsForwarder !== false,
+              dnsUpstreams: upstreams.slice(0, DNS_MAX_UPSTREAMS),
+              ruleName: isValidNatRuleName(natRaw.ruleName)
+                ? String(natRaw.ruleName).trim()
+                : natRuleNameFor(switchName),
+            };
+          }
           switches[switchName] = {
             switchName,
             ipAddress,
             prefixLength,
+            nat,
             dhcp: enabled
               ? {
                   enabled: true,
@@ -136,12 +211,12 @@ export class SwitchNetworkService {
           leases[switchName] = clean;
         }
       }
-      this.data = { version: 1, switches, leases };
+      this.data = { version: 2, switches, leases };
     } catch (err) {
       this.logger?.error?.(
         `[dhcp] Failed to read ${this.filePath}: ${err?.message || err} (starting with an empty configuration).`,
       );
-      this.data = { version: 1, switches: {}, leases: {} };
+      this.data = { version: 2, switches: {}, leases: {} };
     }
   }
 
@@ -156,16 +231,26 @@ export class SwitchNetworkService {
     if (this.started) return;
     this.load();
     for (const cfg of Object.values(this.data.switches)) {
-      if (!cfg.dhcp?.enabled) continue;
-      const leases = this.data.leases[cfg.switchName] || null;
-      await this.dhcp.setPool({ ...cfg, ...cfg.dhcp }, { leases });
+      if (cfg.dhcp?.enabled) {
+        const leases = this.data.leases[cfg.switchName] || null;
+        await this.dhcp.setPool({ ...cfg, ...cfg.dhcp }, { leases });
+      }
+      if (cfg.nat?.enabled && cfg.nat?.dnsForwarder) {
+        await this.dns.setForwarder(cfg.switchName, {
+          ipAddress: cfg.ipAddress,
+          prefixLength: cfg.prefixLength,
+          upstreams: cfg.nat.dnsUpstreams || [],
+        });
+      }
     }
     await this.dhcp.start();
+    await this.dns.start();
     this.started = true;
   }
 
   stop() {
     this.dhcp.stop();
+    this.dns.stop();
     this.started = false;
   }
 
@@ -186,10 +271,40 @@ export class SwitchNetworkService {
     if (existingKey && existingKey !== name) delete this.data.switches[existingKey];
 
     const dhcpInput = hostNetwork?.dhcp || { enabled: false };
+    const natInput =
+      hostNetwork?.nat && typeof hostNetwork.nat === 'object' ? hostNetwork.nat : { enabled: false };
+    let nat = { enabled: false, dnsForwarder: false, dnsUpstreams: [], ruleName: null };
+    if (natInput.enabled) {
+      const upstreams = [];
+      if (Array.isArray(natInput.dnsUpstreams)) {
+        for (const item of natInput.dnsUpstreams) {
+          const upstream = String(item ?? '');
+          if (
+            isValidIpv4(upstream) &&
+            upstream !== String(hostNetwork.ipAddress) &&
+            !upstreams.includes(upstream)
+          ) {
+            upstreams.push(upstream);
+          }
+        }
+      }
+      const existingRule = existing?.nat?.ruleName;
+      nat = {
+        enabled: true,
+        dnsForwarder: natInput.dnsForwarder !== false,
+        dnsUpstreams: upstreams.slice(0, DNS_MAX_UPSTREAMS),
+        ruleName: isValidNatRuleName(natInput.ruleName)
+          ? String(natInput.ruleName).trim()
+          : isValidNatRuleName(existingRule)
+            ? existingRule
+            : natRuleNameFor(name),
+      };
+    }
     const config = {
       switchName: name,
       ipAddress: String(hostNetwork.ipAddress),
       prefixLength: Number(hostNetwork.prefixLength),
+      nat,
       dhcp: dhcpInput.enabled
         ? {
             enabled: true,
@@ -201,6 +316,11 @@ export class SwitchNetworkService {
           }
         : { enabled: false },
     };
+    if (config.dhcp.enabled && nat.enabled) {
+      config.dhcp.gateway = config.ipAddress;
+      if (nat.dnsForwarder) config.dhcp.dnsServers = [config.ipAddress];
+      else config.dhcp.dnsServers = config.dhcp.dnsServers.filter((ip) => ip !== config.ipAddress);
+    }
     this.data.switches[name] = config;
 
     if (config.dhcp.enabled) {
@@ -216,6 +336,19 @@ export class SwitchNetworkService {
       this.dhcp.setPoolSuspended(name, false, null);
     } else {
       this.dhcp.removePool(name);
+    }
+    if (nat.enabled && nat.dnsForwarder) {
+      await this.dns.setForwarder(name, {
+        ipAddress: config.ipAddress,
+        prefixLength: config.prefixLength,
+        upstreams: nat.dnsUpstreams,
+      });
+    } else {
+      this.dns.removeForwarder(name);
+    }
+    if (existingKey && existingKey.toLowerCase() !== name.toLowerCase()) {
+      this.dns.removeForwarder(existingKey);
+      this.dhcp.removePool(existingKey);
     }
     this._suspended.delete(name.toLowerCase());
     this.data.leases = this.dhcp.exportLeases();
@@ -241,6 +374,7 @@ export class SwitchNetworkService {
       delete this.data.leases[oldKey];
     }
     this.dhcp.renamePool(oldKey, nextName);
+    this.dns.renameForwarder(oldKey, nextName);
     this._invalidateAdapterCache();
     this.save();
   }
@@ -251,6 +385,7 @@ export class SwitchNetworkService {
     delete this.data.leases[String(name ?? '')];
     if (key) delete this.data.leases[key];
     this.dhcp.removePool(name);
+    this.dns.removeForwarder(name);
     this._suspended.delete(String(name ?? '').trim().toLowerCase());
     this._invalidateAdapterCache();
     this.save();
@@ -334,7 +469,106 @@ export class SwitchNetworkService {
     });
   }
 
-  describeSwitch(sw) {
+  checkNat(sw) {
+    const name = String(sw?.name ?? '');
+    const hostAdapter = sw?.hostAdapter || null;
+    if (sw?.switchType !== 'Internal') {
+      return {
+        supported: false,
+        reserved: false,
+        reason: 'NAT and DNS forwarding are only available for Internal switches.',
+      };
+    }
+    if (isReservedSwitch(name)) {
+      return {
+        supported: false,
+        reserved: true,
+        reason: `Switch '${name}' is managed by Windows and cannot be configured here.`,
+      };
+    }
+    if (!hostAdapter) {
+      return {
+        supported: false,
+        reserved: false,
+        reason: `The host adapter for switch '${name}' was not found.`,
+      };
+    }
+    return { supported: true, reserved: false, reason: null };
+  }
+
+  describeNat(sw, natRules = []) {
+    const name = String(sw?.name ?? '');
+    const check = this.checkNat(sw);
+    const cfg = this.getConfig(name);
+    const natCfg = cfg?.nat || null;
+    const enabled = Boolean(natCfg?.enabled);
+    const dnsExpected = Boolean(enabled && natCfg?.dnsForwarder);
+    const dnsStatus = this.dns.getStatus(name);
+    const base = {
+      supported: check.supported,
+      enabled,
+      running: false,
+      status: 'disabled',
+      reason: check.reason || null,
+      error: null,
+      ruleName: enabled ? natCfg.ruleName : null,
+      network: cfg ? `${networkAddress(cfg.ipAddress, cfg.prefixLength)}/${cfg.prefixLength}` : null,
+      config: natCfg
+        ? {
+            enabled,
+            dnsForwarder: Boolean(natCfg.dnsForwarder),
+            dnsUpstreams: Array.isArray(natCfg.dnsUpstreams) ? [...natCfg.dnsUpstreams] : [],
+          }
+        : null,
+      dnsForwarder: {
+        enabled: dnsExpected,
+        running: dnsExpected ? Boolean(dnsStatus.running) : false,
+        listeningOn: dnsExpected ? dnsStatus.listeningOn : null,
+        upstreams: dnsExpected ? [...dnsStatus.upstreams] : [],
+        error: dnsExpected ? dnsStatus.error : null,
+      },
+    };
+    if (!check.supported) return { ...base, status: 'unsupported' };
+    if (!cfg) return { ...base, status: 'not-configured' };
+    if (!enabled) return base;
+
+    const list = Array.isArray(natRules) ? natRules : [];
+    const expectedPrefix = base.network;
+    const actual = list.find(
+      (rule) => String(rule?.name ?? '').toLowerCase() === natCfg.ruleName.toLowerCase(),
+    );
+    if (!actual) {
+      return {
+        ...base,
+        status: 'error',
+        error: 'Host NAT rule is not active. Save the host network configuration again to recreate it.',
+      };
+    }
+    if (!actual.active) {
+      return {
+        ...base,
+        status: 'error',
+        error: `Host NAT rule '${natCfg.ruleName}' is not active.`,
+      };
+    }
+    if (String(actual.prefix ?? '').toLowerCase() !== String(expectedPrefix).toLowerCase()) {
+      return {
+        ...base,
+        status: 'error',
+        error: `Host NAT rule uses ${actual.prefix || 'an unknown prefix'}, expected ${expectedPrefix}.`,
+      };
+    }
+    if (dnsExpected && !dnsStatus.running) {
+      return {
+        ...base,
+        status: 'error',
+        error: dnsStatus.error || 'The built-in DNS forwarder is not running.',
+      };
+    }
+    return { ...base, running: true, status: 'running' };
+  }
+
+  describeSwitch(sw, natRules = []) {
     const name = String(sw?.name ?? '');
     const check = this.checkSwitch(sw);
     const cfg = this.getConfig(name);
@@ -385,40 +619,68 @@ export class SwitchNetworkService {
       error,
       config,
       leases: this._attachVmNames(this.dhcp.listLeases(name)),
+      nat: this.describeNat(sw, natRules),
     };
   }
 
-  async sync(switches) {
+  async sync(switches, { natRules: _natRules = [] } = {}) {
     const list = Array.isArray(switches) ? switches : [];
     const byName = new Map(list.map((sw) => [String(sw?.name ?? '').toLowerCase(), sw]));
     for (const cfg of Object.values(this.data.switches)) {
       const key = cfg.switchName.toLowerCase();
+      const sw = byName.get(key);
       if (!cfg.dhcp?.enabled) {
         this.dhcp.removePool(cfg.switchName);
         this._suspended.delete(key);
-        continue;
-      }
-      const sw = byName.get(key);
-      let reason = null;
-      if (!sw) reason = 'Switch not found.';
-      else if (sw.switchType !== 'Internal') reason = 'Only Internal switches can be configured.';
-      else if (isReservedSwitch(sw.name)) reason = `Switch '${sw.name}' is managed by Windows.`;
-      else if (!sw.hostAdapter) reason = 'The host adapter for this switch was not found.';
-      else if (
-        String(sw.hostAdapter.ipAddress || '') !== cfg.ipAddress ||
-        Number(sw.hostAdapter.prefixLength || 0) !== cfg.prefixLength
-      ) {
-        reason = `The host adapter IP (${sw.hostAdapter.ipAddress || 'none'}/${sw.hostAdapter.prefixLength || 0}) does not match the DHCP configuration.`;
-      } else if (this._externalListeners(sw.hostAdapter).length > 0) {
-        reason = 'Another DHCP server is already using this host address.';
+      } else {
+        let reason = null;
+        if (!sw) reason = 'Switch not found.';
+        else if (sw.switchType !== 'Internal') reason = 'Only Internal switches can be configured.';
+        else if (isReservedSwitch(sw.name)) reason = `Switch '${sw.name}' is managed by Windows.`;
+        else if (!sw.hostAdapter) reason = 'The host adapter for this switch was not found.';
+        else if (
+          String(sw.hostAdapter.ipAddress || '') !== cfg.ipAddress ||
+          Number(sw.hostAdapter.prefixLength || 0) !== cfg.prefixLength
+        ) {
+          reason = `The host adapter IP (${sw.hostAdapter.ipAddress || 'none'}/${sw.hostAdapter.prefixLength || 0}) does not match the DHCP configuration.`;
+        } else if (this._externalListeners(sw.hostAdapter).length > 0) {
+          reason = 'Another DHCP server is already using this host address.';
+        }
+
+        if (reason) {
+          this._suspended.set(key, reason);
+          this.dhcp.setPoolSuspended(cfg.switchName, true, reason);
+        } else {
+          this._suspended.delete(key);
+          this.dhcp.setPoolSuspended(cfg.switchName, false, null);
+        }
       }
 
-      if (reason) {
-        this._suspended.set(key, reason);
-        this.dhcp.setPoolSuspended(cfg.switchName, true, reason);
+      if (cfg.nat?.enabled && cfg.nat?.dnsForwarder) {
+        const dnsReason =
+          !sw
+            ? 'Switch not found.'
+            : sw.switchType !== 'Internal'
+              ? 'Only Internal switches can be configured.'
+              : isReservedSwitch(sw.name)
+                ? `Switch '${sw.name}' is managed by Windows.`
+                : !sw.hostAdapter
+                  ? 'The host adapter for this switch was not found.'
+                  : String(sw.hostAdapter.ipAddress || '') !== cfg.ipAddress ||
+                      Number(sw.hostAdapter.prefixLength || 0) !== cfg.prefixLength
+                    ? `The host adapter IP (${sw.hostAdapter.ipAddress || 'none'}/${sw.hostAdapter.prefixLength || 0}) does not match the NAT configuration.`
+                    : null;
+        if (dnsReason) {
+          this.dns.removeForwarder(cfg.switchName);
+        } else if (!this.dns.getStatus(cfg.switchName).enabled) {
+          await this.dns.setForwarder(cfg.switchName, {
+            ipAddress: cfg.ipAddress,
+            prefixLength: cfg.prefixLength,
+            upstreams: cfg.nat.dnsUpstreams || [],
+          });
+        }
       } else {
-        this._suspended.delete(key);
-        this.dhcp.setPoolSuspended(cfg.switchName, false, null);
+        this.dns.removeForwarder(cfg.switchName);
       }
     }
   }
@@ -458,6 +720,7 @@ export class SwitchNetworkService {
         gateway: null,
         dnsServers: [],
         leaseSeconds: DHCP_LEASE_SECONDS_DEFAULT,
+        nat: { enabled: false, dnsForwarder: true, dnsUpstreams: [] },
       };
     }
     return null;

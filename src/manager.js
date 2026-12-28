@@ -27,6 +27,7 @@ import {
   DHCP_POOL_MAX_ADDRESSES,
   DHCP_PREFIX_MAX,
   DHCP_PREFIX_MIN,
+  DNS_MAX_UPSTREAMS,
   DISK_MAX_GB,
   DISK_MIN_GB,
   IMAGE_ID_MAX_LENGTH,
@@ -51,7 +52,12 @@ import {
   networkAddressInt,
   subnetsOverlap,
 } from './dhcp.js';
-import { isReservedSwitch, unsupportedDhcp } from './switch-network.js';
+import {
+  isReservedSwitch,
+  natRuleNameFor,
+  unsupportedDhcp,
+  unsupportedNat,
+} from './switch-network.js';
 
 export const ACTIONS = ['start', 'shutdown', 'turnoff', 'restart', 'reset', 'pause', 'resume', 'save'];
 
@@ -668,7 +674,7 @@ export function validateHostNetwork(input) {
     throw new UserError('Invalid host network data.', 400);
   }
   const keys = Object.keys(input).filter((key) => input[key] !== undefined);
-  const allowed = ['ipAddress', 'prefixLength', 'dhcp'];
+  const allowed = ['ipAddress', 'prefixLength', 'dhcp', 'nat'];
   const unknown = keys.filter((key) => !allowed.includes(key));
   if (unknown.length > 0) {
     throw new UserError(`Unknown host network field: ${unknown.join(', ')}.`, 400);
@@ -822,7 +828,77 @@ export function validateHostNetwork(input) {
     }
   }
 
-  return { ipAddress, prefixLength, dhcp };
+  let nat = { enabled: false, dnsForwarder: false, dnsUpstreams: [] };
+  if (input.nat !== undefined) {
+    const raw = input.nat;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new UserError('NAT configuration must be an object.', 400);
+    }
+    const natKeys = Object.keys(raw).filter((key) => raw[key] !== undefined);
+    const allowedNat = ['enabled', 'dnsForwarder', 'dnsUpstreams'];
+    const unknownNat = natKeys.filter((key) => !allowedNat.includes(key));
+    if (unknownNat.length > 0) {
+      throw new UserError(`Unknown NAT configuration field: ${unknownNat.join(', ')}.`, 400);
+    }
+    if (raw.enabled === undefined) {
+      throw new UserError('NAT enabled flag is required.', 400);
+    }
+    const enabled = requireBooleanField(raw.enabled, 'NAT enabled');
+    if (!enabled) {
+      if (raw.dnsForwarder !== undefined && requireBooleanField(raw.dnsForwarder, 'DNS forwarder')) {
+        throw new UserError('DNS forwarder requires NAT to be enabled.', 400);
+      }
+      if (raw.dnsUpstreams !== undefined && !Array.isArray(raw.dnsUpstreams)) {
+        throw new UserError('DNS upstream servers must be an array.', 400);
+      }
+      if (Array.isArray(raw.dnsUpstreams) && raw.dnsUpstreams.length > 0) {
+        throw new UserError('DNS upstream servers require NAT to be enabled.', 400);
+      }
+      nat = { enabled: false, dnsForwarder: false, dnsUpstreams: [] };
+    } else {
+      let dnsForwarder = true;
+      if (raw.dnsForwarder !== undefined) {
+        dnsForwarder = requireBooleanField(raw.dnsForwarder, 'DNS forwarder');
+      }
+      const dnsUpstreams = [];
+      if (raw.dnsUpstreams !== undefined) {
+        if (!Array.isArray(raw.dnsUpstreams)) {
+          throw new UserError('DNS upstream servers must be an array.', 400);
+        }
+        if (raw.dnsUpstreams.length > DNS_MAX_UPSTREAMS) {
+          throw new UserError(
+            `At most ${DNS_MAX_UPSTREAMS} DNS upstream servers can be set.`,
+            400,
+          );
+        }
+        for (const item of raw.dnsUpstreams) {
+          const upstream = normalizeIpField(item, 'DNS upstream server', { required: true });
+          if (upstream === ipAddress) {
+            throw new UserError(
+              'DNS upstream server must not be the switch host IP address.',
+              400,
+            );
+          }
+          if (!dnsUpstreams.includes(upstream)) dnsUpstreams.push(upstream);
+        }
+      }
+      nat = { enabled: true, dnsForwarder, dnsUpstreams };
+    }
+  }
+
+  if (nat.enabled && dhcp.enabled) {
+    dhcp.gateway = ipAddress;
+    if (nat.dnsForwarder) {
+      dhcp.dnsServers = [ipAddress];
+    } else if (dhcp.dnsServers.includes(ipAddress)) {
+      throw new UserError(
+        'DNS servers for VMs must not be the switch host IP address when the DNS forwarder is disabled.',
+        400,
+      );
+    }
+  }
+
+  return { ipAddress, prefixLength, dhcp, nat };
 }
 
 export function validateSwitchSpec(input) {
@@ -1495,6 +1571,8 @@ export class Manager extends EventEmitter {
 
   async createSwitch(input, user, ip) {
     const spec = validateSwitchSpec(input);
+    const natRuleName =
+      spec.hostNetwork && spec.hostNetwork.nat.enabled ? natRuleNameFor(spec.name) : '';
     if (spec.hostNetwork) {
       if (isReservedSwitch(spec.name)) {
         throw new UserError(
@@ -1505,11 +1583,17 @@ export class Manager extends EventEmitter {
       if (spec.hostNetwork.dhcp.enabled && !this.switchNetwork) {
         throw new UserError('Built-in DHCP is only available on the local host.', 400);
       }
+      if (spec.hostNetwork.nat.enabled && !this.switchNetwork) {
+        throw new UserError('Built-in NAT and DNS forwarder are only available on the local host.', 400);
+      }
       let switches = [];
       try {
         switches = await this.service.switches();
       } catch {}
       this._validateHostNetworkAgainstSwitches(switches, null, spec.hostNetwork);
+      if (spec.hostNetwork.nat.enabled) {
+        spec.hostNetwork.nat.ruleName = natRuleName;
+      }
     }
 
     const opsSpec = { ...spec };
@@ -1518,10 +1602,20 @@ export class Manager extends EventEmitter {
         ipAddress: spec.hostNetwork.ipAddress,
         prefixLength: spec.hostNetwork.prefixLength,
         dhcpEnabled: Boolean(spec.hostNetwork.dhcp.enabled),
+        natEnabled: Boolean(spec.hostNetwork.nat.enabled),
+        natRuleName,
+        dnsForwarderEnabled: Boolean(
+          spec.hostNetwork.nat.enabled && spec.hostNetwork.nat.dnsForwarder,
+        ),
       };
     }
+    const natDetail = spec.hostNetwork?.nat?.enabled
+      ? `; nat=on; dnsForwarder=${spec.hostNetwork.nat.dnsForwarder ? 'on' : 'off'}; natRule=${
+          natRuleName
+        }`
+      : '';
     const hostDetail = spec.hostNetwork
-      ? `; hostIp=${spec.hostNetwork.ipAddress}/${spec.hostNetwork.prefixLength}; dhcp=${spec.hostNetwork.dhcp.enabled ? 'on' : 'off'}`
+      ? `; hostIp=${spec.hostNetwork.ipAddress}/${spec.hostNetwork.prefixLength}; dhcp=${spec.hostNetwork.dhcp.enabled ? 'on' : 'off'}${natDetail}`
       : '';
     return this._executeSwitchOp({
       action: 'switch.create',
@@ -1538,6 +1632,11 @@ export class Manager extends EventEmitter {
             try {
               await this.service.deleteSwitch(spec.name);
             } catch {}
+            if (natRuleName && typeof this.service.removeHostNat === 'function') {
+              try {
+                await this.service.removeHostNat(natRuleName);
+              } catch {}
+            }
             throw err;
           }
         }
@@ -1574,6 +1673,9 @@ export class Manager extends EventEmitter {
     if (hostNetwork.dhcp.enabled && !this.switchNetwork) {
       throw new UserError('Built-in DHCP is only available on the local host.', 400);
     }
+    if (hostNetwork.nat.enabled && !this.switchNetwork) {
+      throw new UserError('Built-in NAT and DNS forwarder are only available on the local host.', 400);
+    }
 
     let switches;
     try {
@@ -1606,13 +1708,30 @@ export class Manager extends EventEmitter {
     }
     this._validateHostNetworkAgainstSwitches(switches, switchName, hostNetwork);
 
+    const existingConfig = this.switchNetwork?.getConfig(switchName) || null;
+    const existingRuleName =
+      existingConfig?.nat?.ruleName && /^HVWM-[0-9a-f]{12}$/i.test(existingConfig.nat.ruleName)
+        ? existingConfig.nat.ruleName
+        : '';
+    const natRuleName = hostNetwork.nat.enabled
+      ? existingRuleName || natRuleNameFor(switchName)
+      : existingRuleName;
+    if (hostNetwork.nat.enabled) {
+      hostNetwork.nat.ruleName = natRuleName;
+    }
+
+    const natDetail = hostNetwork.nat.enabled
+      ? `; nat=on; dnsForwarder=${hostNetwork.nat.dnsForwarder ? 'on' : 'off'}; natRule=${natRuleName}`
+      : existingRuleName
+        ? '; nat=off'
+        : '';
     const detail = `hostIp=${hostNetwork.ipAddress}/${hostNetwork.prefixLength}; dhcp=${
       hostNetwork.dhcp.enabled ? 'on' : 'off'
     }${
       hostNetwork.dhcp.enabled
         ? `; range=${hostNetwork.dhcp.rangeStart}-${hostNetwork.dhcp.rangeEnd}`
         : ''
-    }`;
+    }${natDetail}`;
     return this._executeSwitchOp({
       action: 'switch.host-network',
       target: switchName,
@@ -1624,6 +1743,9 @@ export class Manager extends EventEmitter {
           ipAddress: hostNetwork.ipAddress,
           prefixLength: hostNetwork.prefixLength,
           dhcpEnabled: hostNetwork.dhcp.enabled,
+          natEnabled: hostNetwork.nat.enabled,
+          natRuleName,
+          dnsForwarderEnabled: Boolean(hostNetwork.nat.enabled && hostNetwork.nat.dnsForwarder),
         });
         if (this.switchNetwork) {
           await this.switchNetwork.applyPool(switchName, hostNetwork);
@@ -1641,6 +1763,13 @@ export class Manager extends EventEmitter {
       user,
       ip,
       run: async () => {
+        const cfg = this.switchNetwork?.getConfig(switchName) || null;
+        if (cfg?.nat?.enabled && cfg.nat.ruleName) {
+          if (typeof this.service.removeHostNat !== 'function') {
+            throw new UserError('Built-in NAT cleanup is not available on this host.', 400);
+          }
+          await this.service.removeHostNat(cfg.nat.ruleName);
+        }
         const result = await this.service.deleteSwitch(switchName);
         if (this.switchNetwork) this.switchNetwork.removeSwitch(switchName);
         return result;
@@ -1669,10 +1798,26 @@ export class Manager extends EventEmitter {
       const switches = await this.service.switches();
       this.lastSwitches = switches;
       if (!this.switchNetwork) {
-        return switches.map((sw) => ({ ...sw, dhcp: unsupportedDhcp() }));
+        return switches.map((sw) => ({
+          ...sw,
+          dhcp: unsupportedDhcp(),
+          nat: unsupportedNat(),
+        }));
       }
-      await this.switchNetwork.sync(switches);
-      return switches.map((sw) => ({ ...sw, dhcp: this.switchNetwork.describeSwitch(sw) }));
+      let natRules = [];
+      if (typeof this.service.natRules === 'function') {
+        try {
+          natRules = await this.service.natRules();
+        } catch {
+          natRules = [];
+        }
+      }
+      await this.switchNetwork.sync(switches, { natRules });
+      return switches.map((sw) => ({
+        ...sw,
+        dhcp: this.switchNetwork.describeSwitch(sw, natRules),
+        nat: this.switchNetwork.describeNat(sw, natRules),
+      }));
     } catch (err) {
       throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
     }

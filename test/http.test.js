@@ -8,7 +8,7 @@ import { createRequestHandler, LOGIN_RATE_LIMITS, SSE_RETRY_MS } from '../src/ap
 import { UserStore, SessionStore } from '../src/auth.js';
 import { AuditLog } from '../src/audit.js';
 import { Manager } from '../src/manager.js';
-import { SwitchNetworkService } from '../src/switch-network.js';
+import { SwitchNetworkService, natRuleNameFor } from '../src/switch-network.js';
 import { VERSION } from '../src/config.js';
 import { makeTempDir, removeTempDir, makeTestConfig, delay } from './helpers.js';
 
@@ -53,11 +53,47 @@ function testHostAdapter(overrides = {}) {
   };
 }
 
+function makeFakeDnsForwarder() {
+  const pools = new Map();
+  return {
+    pools,
+    async setForwarder(name, options) {
+      pools.set(name.toLowerCase(), { ...options, switchName: name });
+    },
+    removeForwarder(name) {
+      pools.delete(name.toLowerCase());
+    },
+    renameForwarder(oldName, newName) {
+      const pool = pools.get(oldName.toLowerCase());
+      if (!pool) return;
+      pools.delete(oldName.toLowerCase());
+      pool.switchName = newName;
+      pools.set(newName.toLowerCase(), pool);
+    },
+    async start() {},
+    stop() {},
+    getStatus(name) {
+      const pool = pools.get(name.toLowerCase());
+      if (!pool) {
+        return { enabled: false, running: false, listeningOn: null, upstreams: [], error: null };
+      }
+      return {
+        enabled: true,
+        running: true,
+        listeningOn: pool.ipAddress,
+        upstreams: [...(pool.upstreams || [])],
+        error: null,
+      };
+    },
+  };
+}
+
 class TestVmService {
   constructor() {
     this.seed = 1;
     this.vms = new Map();
     this.switchCalls = [];
+    this.natRulesList = [];
     this.switchList = [
       {
         name: 'Default Switch',
@@ -280,8 +316,42 @@ class TestVmService {
     }));
   }
 
+  _upsertNatRule(name, ipAddress, prefixLength) {
+    const octets = String(ipAddress).split('.').map(Number);
+    const value =
+      ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+    const mask = prefixLength === 0 ? 0 : (0xffffffff << (32 - prefixLength)) >>> 0;
+    const net = (value & mask) >>> 0;
+    const prefix = `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${prefixLength}`;
+    const index = this.natRulesList.findIndex((rule) => rule.name === name);
+    const rule = { name, active: true, prefix };
+    if (index >= 0) this.natRulesList[index] = rule;
+    else this.natRulesList.push(rule);
+  }
+
+  _removeNatRule(name) {
+    this.natRulesList = this.natRulesList.filter((rule) => rule.name !== name);
+  }
+
+  async natRules() {
+    return this.natRulesList.map((rule) => ({ ...rule }));
+  }
+
+  async removeHostNat(name) {
+    this.switchCalls.push(['removeHostNat', name]);
+    this._removeNatRule(name);
+    return { message: `NAT rule '${name}' removed.`, removed: true, ruleName: name };
+  }
+
   async createSwitch(spec) {
     this.switchCalls.push(['createSwitch', spec]);
+    if (spec.hostNetwork?.natEnabled && spec.hostNetwork?.natRuleName) {
+      this._upsertNatRule(
+        spec.hostNetwork.natRuleName,
+        spec.hostNetwork.ipAddress,
+        spec.hostNetwork.prefixLength,
+      );
+    }
     this.switchList.push({
       name: spec.name,
       switchType: spec.switchType,
@@ -307,6 +377,15 @@ class TestVmService {
     return { message: `Virtual switch '${spec.name}' created.`, switchName: spec.name };
   }
 
+  async deleteSwitch(name) {
+    this.switchCalls.push(['deleteSwitch', name]);
+    const index = this.switchList.findIndex(
+      (entry) => entry.name.toLowerCase() === String(name).toLowerCase(),
+    );
+    if (index >= 0) this.switchList.splice(index, 1);
+    return { message: `Virtual switch '${name}' deleted.`, switchName: name };
+  }
+
   async configureHostNetwork(name, options) {
     this.switchCalls.push(['configureHostNetwork', name, options]);
     const item = this.switchList.find(
@@ -316,6 +395,11 @@ class TestVmService {
       const err = new Error(`Switch '${name}' not found.`);
       err.code = 'NOT_FOUND';
       throw err;
+    }
+    if (options.natEnabled && options.natRuleName) {
+      this._upsertNatRule(options.natRuleName, options.ipAddress, options.prefixLength);
+    } else if (options.natRuleName) {
+      this._removeNatRule(options.natRuleName);
     }
     item.hostAdapter = {
       ...(item.hostAdapter || testHostAdapter({ name: `vEthernet (${item.name})` })),
@@ -913,7 +997,14 @@ test('integration HTTP: host network switch Internal dan DHCP server bawaan', as
     assert.deepEqual(ctx.service.switchCalls[0], [
       'configureHostNetwork',
       'Lab-Net',
-      { ipAddress: '192.168.50.1', prefixLength: 24, dhcpEnabled: true },
+      {
+        ipAddress: '192.168.50.1',
+        prefixLength: 24,
+        dhcpEnabled: true,
+        natEnabled: false,
+        natRuleName: '',
+        dnsForwarderEnabled: false,
+      },
     ]);
     assert.equal(switchNetwork.getConfig('Lab-Net').dhcp.rangeStart, '192.168.50.100');
     assert.equal(switchNetwork.dhcp.hasPool('Lab-Net'), true);
@@ -959,6 +1050,9 @@ test('integration HTTP: host network switch Internal dan DHCP server bawaan', as
       ipAddress: '192.168.52.1',
       prefixLength: 24,
       dhcpEnabled: true,
+      natEnabled: false,
+      natRuleName: '',
+      dnsForwarderEnabled: false,
     });
     assert.equal(switchNetwork.getConfig('New-Net').dhcp.rangeStart, '192.168.52.100');
 
@@ -981,6 +1075,211 @@ test('integration HTTP: host network switch Internal dan DHCP server bawaan', as
     assert.ok(
       ctx.audit.entries.some((entry) => entry.action === 'switch.create' && entry.target === 'New-Net'),
     );
+  } finally {
+    await ctx.close();
+    switchNetwork.stop();
+    removeTempDir(snDir);
+  }
+});
+
+test('integration HTTP: NAT + DNS forwarder pada switch Internal', async () => {
+  const snDir = makeTempDir('hv-http-nat-');
+  const dnsForwarder = makeFakeDnsForwarder();
+  const switchNetwork = new SwitchNetworkService({
+    filePath: path.join(snDir, 'switch-network.json'),
+    logger: { error() {} },
+    dnsForwarder,
+  });
+  switchNetwork.load();
+  const ctx = await startTestServer({ switchNetwork });
+  try {
+    const admin = await login(ctx.port, 'admin', 'AdminPass123');
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+    const ruleName = natRuleNameFor('Lab-Net');
+
+    const payload = {
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      nat: { enabled: true, dnsForwarder: true, dnsUpstreams: ['1.1.1.1'] },
+      dhcp: {
+        enabled: true,
+        rangeStart: '192.168.50.100',
+        rangeEnd: '192.168.50.200',
+        gateway: null,
+        dnsServers: ['8.8.8.8'],
+        leaseSeconds: 3600,
+      },
+    };
+
+    const viewerPut = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { ...CSRF, cookie: viewer.cookie },
+      body: payload,
+    });
+    assert.equal(viewerPut.status, 403);
+
+    const invalidNat = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: {
+        ...payload,
+        nat: { enabled: true, dnsUpstreams: ['192.168.50.1'] },
+      },
+    });
+    assert.equal(invalidNat.status, 400);
+
+    const putRes = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: payload,
+    });
+    assert.equal(putRes.status, 200, putRes.text);
+    assert.equal(putRes.json.switchName, 'Lab-Net');
+    const configureCall = ctx.service.switchCalls.find(
+      (call) => call[0] === 'configureHostNetwork',
+    );
+    assert.deepEqual(configureCall[2], {
+      ipAddress: '192.168.50.1',
+      prefixLength: 24,
+      dhcpEnabled: true,
+      natEnabled: true,
+      natRuleName: ruleName,
+      dnsForwarderEnabled: true,
+    });
+    const cfg = switchNetwork.getConfig('Lab-Net');
+    assert.equal(cfg.dhcp.gateway, '192.168.50.1');
+    assert.deepEqual(cfg.dhcp.dnsServers, ['192.168.50.1']);
+    assert.equal(cfg.nat.ruleName, ruleName);
+
+    const listRes = await request(ctx.port, {
+      urlPath: '/api/hosts/local/switches',
+      headers: { cookie: admin.cookie },
+    });
+    assert.equal(listRes.status, 200);
+    const lab = listRes.json.switches.find((sw) => sw.name === 'Lab-Net');
+    assert.equal(lab.nat.supported, true);
+    assert.equal(lab.nat.enabled, true);
+    assert.equal(lab.nat.running, true);
+    assert.equal(lab.nat.status, 'running');
+    assert.equal(lab.nat.ruleName, ruleName);
+    assert.equal(lab.nat.network, '192.168.50.0/24');
+    assert.deepEqual(lab.nat.config, {
+      enabled: true,
+      dnsForwarder: true,
+      dnsUpstreams: ['1.1.1.1'],
+    });
+    assert.equal(lab.nat.dnsForwarder.enabled, true);
+    assert.equal(lab.nat.dnsForwarder.running, true);
+    assert.equal(lab.nat.dnsForwarder.listeningOn, '192.168.50.1');
+    assert.deepEqual(lab.nat.dnsForwarder.upstreams, ['1.1.1.1']);
+    assert.deepEqual(listRes.json.hostNetworkSuggestion.nat, {
+      enabled: false,
+      dnsForwarder: true,
+      dnsUpstreams: [],
+    });
+    const reserved = listRes.json.switches.find((sw) => sw.name === 'Default Switch');
+    assert.equal(reserved.nat.supported, false);
+    assert.equal(reserved.nat.status, 'unsupported');
+    const privateSwitch = listRes.json.switches.find((sw) => sw.name === 'Switch-B');
+    assert.equal(privateSwitch.nat.supported, false);
+    assert.equal(privateSwitch.nat.status, 'unsupported');
+
+    // PUT tanpa nat menonaktifkan NAT dan meneruskan nama rule lama untuk cleanup.
+    const disableRes = await request(ctx.port, {
+      method: 'PUT',
+      urlPath: '/api/hosts/local/switches/Lab-Net/host-network',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: {
+        ipAddress: '192.168.50.1',
+        prefixLength: 24,
+        dhcp: {
+          enabled: true,
+          rangeStart: '192.168.50.100',
+          rangeEnd: '192.168.50.200',
+        },
+      },
+    });
+    assert.equal(disableRes.status, 200, disableRes.text);
+    const disableCall = ctx.service.switchCalls.filter(
+      (call) => call[0] === 'configureHostNetwork',
+    ).at(-1);
+    assert.equal(disableCall[2].natEnabled, false);
+    assert.equal(disableCall[2].natRuleName, ruleName);
+    assert.equal(disableCall[2].dnsForwarderEnabled, false);
+    const afterDisable = await request(ctx.port, {
+      urlPath: '/api/hosts/local/switches',
+      headers: { cookie: admin.cookie },
+    });
+    const labDisabled = afterDisable.json.switches.find((sw) => sw.name === 'Lab-Net');
+    assert.equal(labDisabled.nat.enabled, false);
+    assert.equal(labDisabled.nat.status, 'disabled');
+    assert.equal(labDisabled.nat.dnsForwarder.enabled, false);
+
+    // POST switch baru dengan NAT.
+    const createRes = await request(ctx.port, {
+      method: 'POST',
+      urlPath: '/api/hosts/local/switches',
+      headers: { ...CSRF, cookie: admin.cookie },
+      body: {
+        name: 'Nat-Net',
+        switchType: 'Internal',
+        hostNetwork: {
+          ipAddress: '192.168.52.1',
+          prefixLength: 24,
+          nat: { enabled: true, dnsForwarder: true },
+          dhcp: {
+            enabled: true,
+            rangeStart: '192.168.52.100',
+            rangeEnd: '192.168.52.200',
+          },
+        },
+      },
+    });
+    assert.equal(createRes.status, 201, createRes.text);
+    const natRuleName = natRuleNameFor('Nat-Net');
+    const createCall = ctx.service.switchCalls.find((call) => call[0] === 'createSwitch');
+    assert.deepEqual(createCall[1].hostNetwork, {
+      ipAddress: '192.168.52.1',
+      prefixLength: 24,
+      dhcpEnabled: true,
+      natEnabled: true,
+      natRuleName,
+      dnsForwarderEnabled: true,
+    });
+    const afterCreate = await request(ctx.port, {
+      urlPath: '/api/hosts/local/switches',
+      headers: { cookie: admin.cookie },
+    });
+    const natNet = afterCreate.json.switches.find((sw) => sw.name === 'Nat-Net');
+    assert.equal(natNet.nat.status, 'running');
+    assert.equal(natNet.nat.ruleName, natRuleName);
+    assert.equal(natNet.nat.network, '192.168.52.0/24');
+
+    // DELETE switch memanggil switch-nat-remove lebih dulu.
+    const deleteRes = await request(ctx.port, {
+      method: 'DELETE',
+      urlPath: '/api/hosts/local/switches/Nat-Net',
+      headers: { ...CSRF, cookie: admin.cookie },
+    });
+    assert.equal(deleteRes.status, 200, deleteRes.text);
+    const deleteSequence = ctx.service.switchCalls
+      .filter((call) => call[0] === 'removeHostNat' || call[0] === 'deleteSwitch')
+      .map((call) => `${call[0]}:${call[1]}`);
+    assert.deepEqual(deleteSequence, [
+      `removeHostNat:${natRuleName}`,
+      'deleteSwitch:Nat-Net',
+    ]);
+    assert.equal(ctx.service.natRulesList.length, 0);
+
+    await delay(20);
+    const hostNetworkAudits = ctx.audit.entries.filter(
+      (entry) => entry.action === 'switch.host-network',
+    );
+    assert.ok(hostNetworkAudits.some((entry) => /nat=on; dnsForwarder=on; natRule=HVWM-/.test(entry.detail)));
+    assert.ok(hostNetworkAudits.some((entry) => /nat=off/.test(entry.detail)));
   } finally {
     await ctx.close();
     switchNetwork.stop();

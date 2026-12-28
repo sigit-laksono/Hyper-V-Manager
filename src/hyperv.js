@@ -739,7 +739,26 @@ export class HyperVService {
     }));
   }
 
-  async configureHostNetwork(name, { ipAddress, prefixLength, dhcpEnabled = false }) {
+  async natRules() {
+    const data = await this.agent.request('natrules', {}, 15000);
+    return toArray(data).map((rule) => ({
+      name: String(rule?.name ?? ''),
+      active: Boolean(rule?.active),
+      prefix: String(rule?.prefix ?? ''),
+    }));
+  }
+
+  async configureHostNetwork(
+    name,
+    {
+      ipAddress,
+      prefixLength,
+      dhcpEnabled = false,
+      natEnabled = false,
+      natRuleName = '',
+      dnsForwarderEnabled = false,
+    },
+  ) {
     return this.runOps(
       {
         op: 'switch-host-network',
@@ -747,6 +766,20 @@ export class HyperVService {
         ipAddress,
         prefixLength,
         dhcpEnabled: Boolean(dhcpEnabled),
+        natEnabled: Boolean(natEnabled),
+        natRuleName: String(natRuleName ?? ''),
+        dnsForwarderEnabled: Boolean(dnsForwarderEnabled),
+      },
+      120000,
+      { write: true },
+    );
+  }
+
+  async removeHostNat(natRuleName) {
+    return this.runOps(
+      {
+        op: 'switch-nat-remove',
+        natRuleName,
       },
       120000,
       { write: true },

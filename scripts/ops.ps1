@@ -80,7 +80,7 @@ function ConvertTo-HostNetworkRequest($Obj, [string[]]$Ignored = @()) {
   if ($null -eq $Obj -or $Obj -is [string] -or $Obj -is [ValueType]) {
     throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Konfigurasi jaringan host tidak valid.')
   }
-  $allowed = @('ipAddress', 'prefixLength', 'dhcpEnabled')
+  $allowed = @('ipAddress', 'prefixLength', 'dhcpEnabled', 'natEnabled', 'natRuleName', 'dnsForwarderEnabled')
   foreach ($prop in @($Obj.PSObject.Properties)) {
     if ($Ignored -contains [string]$prop.Name) { continue }
     if ($allowed -notcontains [string]$prop.Name) {
@@ -102,10 +102,34 @@ function ConvertTo-HostNetworkRequest($Obj, [string[]]$Ignored = @()) {
   if (Test-HasField $Obj 'dhcpEnabled') {
     $dhcpEnabled = Get-StrictBool $Obj 'dhcpEnabled'
   }
+  $natEnabled = $false
+  if (Test-HasField $Obj 'natEnabled') {
+    $natEnabled = Get-StrictBool $Obj 'natEnabled'
+  }
+  $dnsForwarderEnabled = $false
+  if (Test-HasField $Obj 'dnsForwarderEnabled') {
+    $dnsForwarderEnabled = Get-StrictBool $Obj 'dnsForwarderEnabled'
+  }
+  $natRuleName = ''
+  if (Test-HasField $Obj 'natRuleName') {
+    $natRuleName = ([string]$Obj.natRuleName).Trim()
+  }
+  if ($natRuleName -and $natRuleName -cnotmatch '^HVWM-[0-9a-f]{12}$') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama aturan NAT harus berformat HVWM-<12 karakter hex huruf kecil>.')
+  }
+  if ($natEnabled -and -not $natRuleName) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama aturan NAT wajib diisi bila NAT diaktifkan.')
+  }
+  if (-not $natEnabled -and $dnsForwarderEnabled) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'DNS forwarder hanya bisa diaktifkan bersama NAT.')
+  }
   return [ordered]@{
     ipAddress = $ipAddress
     prefixLength = $prefix
     dhcpEnabled = $dhcpEnabled
+    natEnabled = $natEnabled
+    natRuleName = $natRuleName
+    dnsForwarderEnabled = $dnsForwarderEnabled
   }
 }
 
@@ -134,22 +158,167 @@ function Resolve-SwitchHostAdapter([string]$SwitchName) {
   return $adapter
 }
 
-function Ensure-DhcpFirewallRule {
+function Test-IsPermissionError([string]$Message) {
+  return ($Message -match '(?i)access is denied|required permission|0x80070005|permission denied')
+}
+
+function Get-Ipv4NetworkPrefix([string]$IpAddress, [int]$PrefixLength) {
+  $addr = $null
+  if (-not [System.Net.IPAddress]::TryParse($IpAddress, [ref]$addr) -or $addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Alamat IP '$IpAddress' tidak valid.")
+  }
+  if ($PrefixLength -lt 0 -or $PrefixLength -gt 32) {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message "Prefix length '$PrefixLength' tidak valid.")
+  }
+  $bytes = $addr.GetAddressBytes()
+  $net = New-Object byte[] 4
+  for ($i = 0; $i -lt 4; $i++) {
+    $bits = [Math]::Max(0, [Math]::Min(8, $PrefixLength - ($i * 8)))
+    $mask = [int](256 - [Math]::Pow(2, 8 - $bits))
+    $net[$i] = [byte]([int]$bytes[$i] -band $mask)
+  }
+  return "$($net[0]).$($net[1]).$($net[2]).$($net[3])/$PrefixLength"
+}
+
+function ConvertTo-Ipv4Cidr([string]$Cidr) {
+  if ([string]::IsNullOrWhiteSpace($Cidr)) { return $null }
+  $parts = $Cidr.Trim().Split('/')
+  if ($parts.Count -ne 2) { return $null }
+  $addr = $null
+  if (-not [System.Net.IPAddress]::TryParse($parts[0], [ref]$addr) -or $addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+    return $null
+  }
+  $prefix = 0
+  if (-not [int]::TryParse($parts[1], [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
+    return $null
+  }
+  return @{ bytes = $addr.GetAddressBytes(); prefix = $prefix }
+}
+
+function Test-Ipv4PrefixOverlap([string]$A, [string]$B) {
+  $left = ConvertTo-Ipv4Cidr -Cidr $A
+  $right = ConvertTo-Ipv4Cidr -Cidr $B
+  if ($null -eq $left -or $null -eq $right) { return $false }
+  $minPrefix = [Math]::Min([int]$left.prefix, [int]$right.prefix)
+  for ($bit = 0; $bit -lt $minPrefix; $bit++) {
+    $byteIndex = [int][Math]::Floor($bit / 8)
+    $bitOffset = 7 - ($bit % 8)
+    $leftBit = ([int]$left.bytes[$byteIndex] -shr $bitOffset) -band 1
+    $rightBit = ([int]$right.bytes[$byteIndex] -shr $bitOffset) -band 1
+    if ($leftBit -ne $rightBit) { return $false }
+  }
+  return $true
+}
+
+function Ensure-UdpFirewallRule([string]$DisplayName, [int]$Port, [string]$Description, [string]$Label) {
   try {
-    $existing = @(Get-NetFirewallRule -DisplayName 'HyperV Web Manager DHCP' -ErrorAction SilentlyContinue)
+    $existing = @(Get-NetFirewallRule -DisplayName $DisplayName -ErrorAction SilentlyContinue)
     if ($existing.Count -eq 0) {
-      New-NetFirewallRule -DisplayName 'HyperV Web Manager DHCP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 67 -Profile Any -Description 'Izin DHCP server bawaan HyperV Web Manager untuk VM pada switch Internal.' -ErrorAction Stop | Out-Null
+      New-NetFirewallRule -DisplayName $DisplayName -Direction Inbound -Action Allow -Protocol UDP -LocalPort $Port -Profile Any -Description $Description -ErrorAction Stop | Out-Null
     }
   } catch {
     $message = $_.Exception.Message
-    if ($message -match '(?i)access is denied|required permission|0x80070005|permission denied') {
-      throw (New-OpsError -Code 'PERMISSION' -Message 'Membuat aturan firewall DHCP memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
+    if (Test-IsPermissionError -Message $message) {
+      throw (New-OpsError -Code 'PERMISSION' -Message "Membuat aturan firewall $Label memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.")
     }
-    throw (New-OpsError -Code 'INTERNAL' -Message "Gagal membuat aturan firewall DHCP: $message")
+    throw (New-OpsError -Code 'INTERNAL' -Message "Gagal membuat aturan firewall ${Label}: $message")
   }
 }
 
-function Set-HostSwitchIpAddress([string]$SwitchName, [string]$IpAddress, [int]$PrefixLength, [bool]$EnsureDhcpFirewall) {
+function Ensure-DhcpFirewallRule {
+  Ensure-UdpFirewallRule -DisplayName 'HyperV Web Manager DHCP' -Port 67 -Description 'Izin DHCP server bawaan HyperV Web Manager untuk VM pada switch Internal.' -Label 'DHCP'
+}
+
+function Ensure-DnsFirewallRule {
+  Ensure-UdpFirewallRule -DisplayName 'HyperV Web Manager DNS' -Port 53 -Description 'Izin DNS forwarder bawaan HyperV Web Manager untuk VM pada switch Internal.' -Label 'DNS'
+}
+
+function Set-HostSwitchNat([string]$IpAddress, [int]$PrefixLength, [bool]$NatEnabled, [string]$NatRuleName, [bool]$EnsureDnsFirewall) {
+  $networkPrefix = Get-Ipv4NetworkPrefix -IpAddress $IpAddress -PrefixLength $PrefixLength
+  if ($NatRuleName -and $NatRuleName -cnotmatch '^HVWM-[0-9a-f]{12}$') {
+    throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama aturan NAT harus berformat HVWM-<12 karakter hex huruf kecil>.')
+  }
+  if ($NatEnabled) {
+    if (-not $NatRuleName) {
+      throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama aturan NAT wajib diisi bila NAT diaktifkan.')
+    }
+    $existing = @()
+    try {
+      $existing = @(Get-NetNat -ErrorAction Stop)
+    } catch {
+      $message = $_.Exception.Message
+      if (Test-IsPermissionError -Message $message) {
+        throw (New-OpsError -Code 'PERMISSION' -Message 'Mengatur NAT host memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
+      }
+      throw (New-OpsError -Code 'INTERNAL' -Message "Gagal membaca aturan NAT host: $message")
+    }
+    foreach ($rule in $existing) {
+      $ruleName = [string]$rule.Name
+      if ($ruleName -ieq $NatRuleName) { continue }
+      $otherPrefix = [string]$rule.InternalIPInterfaceAddressPrefix
+      if (Test-Ipv4PrefixOverlap -A $networkPrefix -B $otherPrefix) {
+        throw (New-OpsError -Code 'CONFLICT' -Message "Subnet NAT $networkPrefix sudah dipakai oleh aturan NetNat '$ruleName'.")
+      }
+    }
+    $current = $existing | Where-Object { [string]$_.Name -ieq $NatRuleName } | Select-Object -First 1
+    $changed = $false
+    try {
+      if ($current) {
+        $currentPrefix = [string]$current.InternalIPInterfaceAddressPrefix
+        if ($currentPrefix -ine $networkPrefix) {
+          Remove-NetNat -Name ([string]$current.Name) -Confirm:$false -ErrorAction Stop
+          New-NetNat -Name $NatRuleName -InternalIPInterfaceAddressPrefix $networkPrefix -ErrorAction Stop | Out-Null
+          $changed = $true
+        }
+      } else {
+        New-NetNat -Name $NatRuleName -InternalIPInterfaceAddressPrefix $networkPrefix -ErrorAction Stop | Out-Null
+        $changed = $true
+      }
+    } catch {
+      $message = $_.Exception.Message
+      if (Test-IsPermissionError -Message $message) {
+        throw (New-OpsError -Code 'PERMISSION' -Message 'Mengatur NAT host memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
+      }
+      throw (New-OpsError -Code 'INTERNAL' -Message "Gagal mengatur NAT: $message")
+    }
+    if ($EnsureDnsFirewall) {
+      Ensure-DnsFirewallRule
+    }
+    return [ordered]@{
+      enabled = $true
+      ruleName = $NatRuleName
+      network = $networkPrefix
+      changed = $changed
+      removed = $false
+    }
+  }
+
+  $removed = $false
+  if ($NatRuleName) {
+    try {
+      $found = @(Get-NetNat -Name $NatRuleName -ErrorAction SilentlyContinue)
+      if ($found.Count -gt 0) {
+        Remove-NetNat -Name $NatRuleName -Confirm:$false -ErrorAction Stop
+        $removed = $true
+      }
+    } catch {
+      $message = $_.Exception.Message
+      if (Test-IsPermissionError -Message $message) {
+        throw (New-OpsError -Code 'PERMISSION' -Message 'Menghapus NAT host memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
+      }
+      throw (New-OpsError -Code 'INTERNAL' -Message "Gagal menghapus NAT: $message")
+    }
+  }
+  return [ordered]@{
+    enabled = $false
+    ruleName = $NatRuleName
+    network = $networkPrefix
+    changed = $false
+    removed = $removed
+  }
+}
+
+function Set-HostSwitchIpAddress([string]$SwitchName, [string]$IpAddress, [int]$PrefixLength, [bool]$EnsureDhcpFirewall, [bool]$NatEnabled = $false, [string]$NatRuleName = '', [bool]$EnsureDnsFirewall = $false) {
   $sw = Find-VMSwitchByName -Name $SwitchName
   $canonicalName = [string]$sw.Name
   $switchType = $sw.SwitchType.ToString()
@@ -163,12 +332,12 @@ function Set-HostSwitchIpAddress([string]$SwitchName, [string]$IpAddress, [int]$
   $adapter = Resolve-SwitchHostAdapter -SwitchName $canonicalName
   $ifIndex = [int]$adapter.ifIndex
   $current = @(Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+  $old = @($current | ForEach-Object { [pscustomobject]@{ IPAddress = [string]$_.IPAddress; PrefixLength = [int]$_.PrefixLength } })
   $alreadySet = $false
   if ($current.Count -eq 1 -and [string]$current[0].IPAddress -eq $IpAddress -and [int]$current[0].PrefixLength -eq $PrefixLength) {
     $alreadySet = $true
   }
   if (-not $alreadySet) {
-    $old = @($current | ForEach-Object { [pscustomobject]@{ IPAddress = [string]$_.IPAddress; PrefixLength = [int]$_.PrefixLength } })
     try {
       Set-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -Dhcp Disabled -ErrorAction Stop
       if ($current.Count -gt 0) {
@@ -186,21 +355,68 @@ function Set-HostSwitchIpAddress([string]$SwitchName, [string]$IpAddress, [int]$
           }
         }
       } catch {}
-      if ($message -match '(?i)access is denied|required permission|0x80070005|permission denied') {
+      if (Test-IsPermissionError -Message $message) {
         throw (New-OpsError -Code 'PERMISSION' -Message 'Konfigurasi IP adapter host memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
       }
       throw (New-OpsError -Code 'INTERNAL' -Message "Gagal mengatur IP adapter host: $message")
     }
   }
-  if ($EnsureDhcpFirewall) {
-    Ensure-DhcpFirewallRule
+
+  $oldNat = $null
+  if ($NatRuleName) {
+    try {
+      $existingNat = @(Get-NetNat -Name $NatRuleName -ErrorAction SilentlyContinue) | Select-Object -First 1
+      if ($existingNat) {
+        $oldNat = @{
+          name = [string]$existingNat.Name
+          prefix = [string]$existingNat.InternalIPInterfaceAddressPrefix
+        }
+      }
+    } catch {}
   }
+
+  $natResult = $null
+  try {
+    if ($EnsureDhcpFirewall) {
+      Ensure-DhcpFirewallRule
+    }
+    $natResult = Set-HostSwitchNat -IpAddress $IpAddress -PrefixLength $PrefixLength -NatEnabled $NatEnabled -NatRuleName $NatRuleName -EnsureDnsFirewall $EnsureDnsFirewall
+  } catch {
+    $originalError = $_
+    if (-not $alreadySet) {
+      try {
+        $now = @(Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+        if ($now.Count -gt 0) { $now | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue }
+        foreach ($item in $old) {
+          if ($item.IPAddress -and $item.PrefixLength -gt 0) {
+            New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress $item.IPAddress -PrefixLength $item.PrefixLength -ErrorAction SilentlyContinue | Out-Null
+          }
+        }
+      } catch {}
+    }
+    if ($NatRuleName) {
+      try {
+        $nowNat = @(Get-NetNat -Name $NatRuleName -ErrorAction SilentlyContinue) | Select-Object -First 1
+        if ($oldNat) {
+          if (-not $nowNat -or [string]$nowNat.InternalIPInterfaceAddressPrefix -ine $oldNat.prefix) {
+            if ($nowNat) { Remove-NetNat -Name ([string]$nowNat.Name) -Confirm:$false -ErrorAction SilentlyContinue }
+            New-NetNat -Name $oldNat.name -InternalIPInterfaceAddressPrefix $oldNat.prefix -ErrorAction SilentlyContinue | Out-Null
+          }
+        } elseif ($nowNat) {
+          Remove-NetNat -Name ([string]$nowNat.Name) -Confirm:$false -ErrorAction SilentlyContinue
+        }
+      } catch {}
+    }
+    throw $originalError
+  }
+
   return [ordered]@{
     adapterName = [string]$adapter.Name
     switchName = $canonicalName
     ipAddress = $IpAddress
     prefixLength = $PrefixLength
     changed = (-not $alreadySet)
+    nat = $natResult
   }
 }
 
@@ -1810,10 +2026,35 @@ try {
         try { Set-VMSwitch -VMSwitch $sw -Notes $notes -ErrorAction Stop } catch {}
       }
       if ($null -ne $hostNetwork) {
+        $snapshotNat = $null
+        if ($hostNetwork.natRuleName) {
+          try {
+            $existingNat = @(Get-NetNat -Name $hostNetwork.natRuleName -ErrorAction SilentlyContinue) | Select-Object -First 1
+            if ($existingNat) {
+              $snapshotNat = @{
+                name = [string]$existingNat.Name
+                prefix = [string]$existingNat.InternalIPInterfaceAddressPrefix
+              }
+            }
+          } catch {}
+        }
         try {
-          Set-HostSwitchIpAddress -SwitchName $switchName -IpAddress $hostNetwork.ipAddress -PrefixLength $hostNetwork.prefixLength -EnsureDhcpFirewall $hostNetwork.dhcpEnabled | Out-Null
+          Set-HostSwitchIpAddress -SwitchName $switchName -IpAddress $hostNetwork.ipAddress -PrefixLength $hostNetwork.prefixLength -EnsureDhcpFirewall $hostNetwork.dhcpEnabled -NatEnabled $hostNetwork.natEnabled -NatRuleName $hostNetwork.natRuleName -EnsureDnsFirewall $hostNetwork.dnsForwarderEnabled | Out-Null
         } catch {
           try { Remove-VMSwitch -VMSwitch $sw -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+          if ($hostNetwork.natRuleName) {
+            try {
+              $nowNat = @(Get-NetNat -Name $hostNetwork.natRuleName -ErrorAction SilentlyContinue) | Select-Object -First 1
+              if ($snapshotNat) {
+                if (-not $nowNat -or [string]$nowNat.InternalIPInterfaceAddressPrefix -ine $snapshotNat.prefix) {
+                  if ($nowNat) { Remove-NetNat -Name ([string]$nowNat.Name) -Confirm:$false -ErrorAction SilentlyContinue }
+                  New-NetNat -Name $snapshotNat.name -InternalIPInterfaceAddressPrefix $snapshotNat.prefix -ErrorAction SilentlyContinue | Out-Null
+                }
+              } elseif ($nowNat) {
+                Remove-NetNat -Name ([string]$nowNat.Name) -Confirm:$false -ErrorAction SilentlyContinue
+              }
+            } catch {}
+          }
           throw
         }
       }
@@ -1822,7 +2063,7 @@ try {
 
     'switch-host-network' {
       $request = ConvertTo-HostNetworkRequest $p -Ignored @('op', 'name')
-      $result = Set-HostSwitchIpAddress -SwitchName ([string]$p.name) -IpAddress $request.ipAddress -PrefixLength $request.prefixLength -EnsureDhcpFirewall $request.dhcpEnabled
+      $result = Set-HostSwitchIpAddress -SwitchName ([string]$p.name) -IpAddress $request.ipAddress -PrefixLength $request.prefixLength -EnsureDhcpFirewall $request.dhcpEnabled -NatEnabled $request.natEnabled -NatRuleName $request.natRuleName -EnsureDnsFirewall $request.dnsForwarderEnabled
       $data = [ordered]@{
         message = "Konfigurasi jaringan host untuk switch '$($result.switchName)' diatur ke $($result.ipAddress)/$($result.prefixLength)."
         switchName = $result.switchName
@@ -1830,6 +2071,37 @@ try {
         ipAddress = $result.ipAddress
         prefixLength = $result.prefixLength
         changed = $result.changed
+        nat = $result.nat
+      }
+    }
+
+    'switch-nat-remove' {
+      $ruleName = ''
+      if (Test-HasField $p 'natRuleName') { $ruleName = ([string]$p.natRuleName).Trim() }
+      if (-not $ruleName) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama aturan NAT wajib diisi.')
+      }
+      if ($ruleName -cnotmatch '^HVWM-[0-9a-f]{12}$') {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Nama aturan NAT harus berformat HVWM-<12 karakter hex huruf kecil>.')
+      }
+      $removed = $false
+      try {
+        $found = @(Get-NetNat -Name $ruleName -ErrorAction SilentlyContinue)
+        if ($found.Count -gt 0) {
+          Remove-NetNat -Name $ruleName -Confirm:$false -ErrorAction Stop
+          $removed = $true
+        }
+      } catch {
+        $message = $_.Exception.Message
+        if (Test-IsPermissionError -Message $message) {
+          throw (New-OpsError -Code 'PERMISSION' -Message 'Menghapus NAT host memerlukan hak Administrator. Jalankan server melalui start.ps1 atau PowerShell sebagai Administrator.')
+        }
+        throw (New-OpsError -Code 'INTERNAL' -Message "Gagal menghapus NAT: $message")
+      }
+      $data = [ordered]@{
+        message = if ($removed) { "Aturan NAT '$ruleName' dihapus." } else { "Aturan NAT '$ruleName' tidak ditemukan." }
+        removed = $removed
+        ruleName = $ruleName
       }
     }
 

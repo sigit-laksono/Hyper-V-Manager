@@ -201,7 +201,7 @@ export class MultiHostManager extends EventEmitter {
         .start()
         .catch((err) =>
           this.switchNetworkLogger?.error?.(
-            `[dhcp] Failed to start the built-in DHCP server: ${err?.message || err}`,
+            `[dhcp] Failed to start the built-in DHCP/DNS services: ${err?.message || err}`,
           ),
         );
     }

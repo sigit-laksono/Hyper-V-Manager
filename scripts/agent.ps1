@@ -776,6 +776,22 @@ function Get-VmAdapterSwitchMap {
   return @($items)
 }
 
+function Get-NetNatRuleList {
+  $items = @()
+  try {
+    $items = @(Get-NetNat -ErrorAction Stop | ForEach-Object {
+      [ordered]@{
+        name   = [string]$_.Name
+        active = [bool]$_.Active
+        prefix = [string]$_.InternalIPInterfaceAddressPrefix
+      }
+    })
+  } catch {
+    $items = @()
+  }
+  return @($items)
+}
+
 function Get-NetAdapterList {
   $adapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object {
     [string]$_.Name -notlike 'vEthernet*' -and [string]$_.Status -ne 'Not Present'
@@ -826,6 +842,10 @@ function Invoke-AgentRequest($req) {
       'netadapters' {
         Assert-Module
         $data = Get-NetAdapterList
+      }
+      'natrules' {
+        Assert-Module
+        $data = Get-NetNatRuleList
       }
       'action' {
         Assert-Module

@@ -306,6 +306,76 @@ test('HyperVService menormalkan daftar switch dengan hostAdapter dan menjalankan
         ipAddress: '192.168.50.1',
         prefixLength: 24,
         dhcpEnabled: true,
+        natEnabled: false,
+        natRuleName: '',
+        dnsForwarderEnabled: false,
+      },
+      timeoutMs: 120000,
+      options: { write: true },
+    },
+  ]);
+});
+
+test('HyperVService membaca natRules, meneruskan field NAT ke ops, dan removeHostNat', async () => {
+  const requests = [];
+  const opsCalls = [];
+  const service = new HyperVService('scripts', {
+    agent: {
+      request: async (cmd, args, timeoutMs) => {
+        requests.push({ cmd, args, timeoutMs });
+        if (cmd === 'natrules') {
+          return [
+            { name: 'HVWM-0123456789ab', active: true, prefix: '192.168.50.0/24' },
+            { name: 123, active: 0, prefix: null },
+          ];
+        }
+        return [];
+      },
+      dispose() {},
+    },
+    runOps: async (payload, timeoutMs, options) => {
+      opsCalls.push({ payload, timeoutMs, options });
+      return { message: 'ok' };
+    },
+  });
+
+  const rules = await service.natRules();
+  assert.equal(requests[0].cmd, 'natrules');
+  assert.equal(requests[0].timeoutMs, 15000);
+  assert.deepEqual(rules, [
+    { name: 'HVWM-0123456789ab', active: true, prefix: '192.168.50.0/24' },
+    { name: '123', active: false, prefix: '' },
+  ]);
+
+  await service.configureHostNetwork('Lab-Net', {
+    ipAddress: '192.168.50.1',
+    prefixLength: 24,
+    dhcpEnabled: true,
+    natEnabled: true,
+    natRuleName: 'HVWM-0123456789ab',
+    dnsForwarderEnabled: true,
+  });
+  await service.removeHostNat('HVWM-0123456789ab');
+
+  assert.deepEqual(opsCalls, [
+    {
+      payload: {
+        op: 'switch-host-network',
+        name: 'Lab-Net',
+        ipAddress: '192.168.50.1',
+        prefixLength: 24,
+        dhcpEnabled: true,
+        natEnabled: true,
+        natRuleName: 'HVWM-0123456789ab',
+        dnsForwarderEnabled: true,
+      },
+      timeoutMs: 120000,
+      options: { write: true },
+    },
+    {
+      payload: {
+        op: 'switch-nat-remove',
+        natRuleName: 'HVWM-0123456789ab',
       },
       timeoutMs: 120000,
       options: { write: true },

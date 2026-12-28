@@ -147,3 +147,136 @@ Describe 'ops.ps1 - validasi dan resolusi target' {
     Remove-Item Function:\Get-VMSwitch -ErrorAction SilentlyContinue
   }
 }
+
+Describe 'ops.ps1 - NAT dan DNS forwarder' {
+  It 'ConvertTo-HostNetworkRequest memvalidasi field NAT' {
+    $req = ConvertTo-HostNetworkRequest ([pscustomobject]@{
+      ipAddress = '192.168.50.1'
+      prefixLength = 24
+      dhcpEnabled = $true
+      natEnabled = $true
+      natRuleName = 'HVWM-0123456789ab'
+      dnsForwarderEnabled = $true
+    })
+    $req.natEnabled | Should Be $true
+    $req.natRuleName | Should Be 'HVWM-0123456789ab'
+    $req.dnsForwarderEnabled | Should Be $true
+
+    $default = ConvertTo-HostNetworkRequest ([pscustomobject]@{
+      ipAddress = '192.168.50.1'
+      prefixLength = 24
+    })
+    $default.natEnabled | Should Be $false
+    $default.natRuleName | Should Be ''
+    $default.dnsForwarderEnabled | Should Be $false
+
+    $cleanup = ConvertTo-HostNetworkRequest ([pscustomobject]@{
+      ipAddress = '192.168.50.1'
+      prefixLength = 24
+      natEnabled = $false
+      natRuleName = 'HVWM-0123456789ab'
+    })
+    $cleanup.natEnabled | Should Be $false
+    $cleanup.natRuleName | Should Be 'HVWM-0123456789ab'
+
+    { ConvertTo-HostNetworkRequest ([pscustomobject]@{ ipAddress = '192.168.50.1'; prefixLength = 24; natEnabled = 'true' }) } | Should Throw
+    { ConvertTo-HostNetworkRequest ([pscustomobject]@{ ipAddress = '192.168.50.1'; prefixLength = 24; natEnabled = $true }) } | Should Throw
+    { ConvertTo-HostNetworkRequest ([pscustomobject]@{ ipAddress = '192.168.50.1'; prefixLength = 24; natEnabled = $true; natRuleName = 'bad' }) } | Should Throw
+    { ConvertTo-HostNetworkRequest ([pscustomobject]@{ ipAddress = '192.168.50.1'; prefixLength = 24; natEnabled = $false; natRuleName = 'HVWM-0123456789AB' }) } | Should Throw
+    { ConvertTo-HostNetworkRequest ([pscustomobject]@{ ipAddress = '192.168.50.1'; prefixLength = 24; natEnabled = $false; dnsForwarderEnabled = $true }) } | Should Throw
+  }
+
+  It 'Get-Ipv4NetworkPrefix dan Test-Ipv4PrefixOverlap menghitung network dan overlap' {
+    (Get-Ipv4NetworkPrefix -IpAddress '192.168.50.254' -PrefixLength 24) | Should Be '192.168.50.0/24'
+    (Get-Ipv4NetworkPrefix -IpAddress '10.1.2.3' -PrefixLength 16) | Should Be '10.1.0.0/16'
+    (Get-Ipv4NetworkPrefix -IpAddress '172.26.40.5' -PrefixLength 20) | Should Be '172.26.32.0/20'
+    (Test-Ipv4PrefixOverlap -A '192.168.50.0/24' -B '192.168.50.128/25') | Should Be $true
+    (Test-Ipv4PrefixOverlap -A '192.168.50.0/24' -B '192.168.51.0/24') | Should Be $false
+    (Test-Ipv4PrefixOverlap -A '192.168.50.0/24' -B '192.168.0.0/16') | Should Be $true
+    (Test-Ipv4PrefixOverlap -A '192.168.50.0/24' -B 'invalid') | Should Be $false
+  }
+
+  It 'Set-HostSwitchNat membuat, idempoten, mendeteksi konflik, dan menghapus rule miliknya' {
+    $script:natRules = @()
+    $script:natCalls = @()
+    $script:firewallRules = @()
+    function script:Get-NetNat {
+      [CmdletBinding()]
+      param([string]$Name)
+      if ($Name) { return @($script:natRules | Where-Object { [string]$_.Name -ieq $Name }) }
+      return @($script:natRules)
+    }
+    function script:New-NetNat {
+      [CmdletBinding()]
+      param([string]$Name, [string]$InternalIPInterfaceAddressPrefix)
+      $script:natRules = @($script:natRules | Where-Object { [string]$_.Name -ine $Name }) + [pscustomobject]@{
+        Name = $Name
+        Active = $true
+        InternalIPInterfaceAddressPrefix = $InternalIPInterfaceAddressPrefix
+      }
+      $script:natCalls += "new:$Name`:$InternalIPInterfaceAddressPrefix"
+    }
+    function script:Remove-NetNat {
+      [CmdletBinding(SupportsShouldProcess = $true)]
+      param([string]$Name)
+      $script:natRules = @($script:natRules | Where-Object { [string]$_.Name -ine $Name })
+      $script:natCalls += "remove:$Name"
+    }
+    function script:Get-NetFirewallRule {
+      [CmdletBinding()]
+      param([string]$DisplayName)
+      return @($script:firewallRules | Where-Object { [string]$_.DisplayName -like [string]$DisplayName })
+    }
+    function script:New-NetFirewallRule {
+      [CmdletBinding()]
+      param([string]$DisplayName, $Direction, $Action, $Protocol, $LocalPort, $Profile, $Description)
+      $script:firewallRules = @($script:firewallRules) + [pscustomobject]@{
+        DisplayName = [string]$DisplayName
+        LocalPort = [string]$LocalPort
+      }
+    }
+
+    $ruleName = 'HVWM-0123456789ab'
+    $first = Set-HostSwitchNat -IpAddress '192.168.50.254' -PrefixLength 24 -NatEnabled $true -NatRuleName $ruleName -EnsureDnsFirewall $true
+    $first.enabled | Should Be $true
+    $first.changed | Should Be $true
+    $first.network | Should Be '192.168.50.0/24'
+    $script:natRules.Count | Should Be 1
+    $script:natCalls | Should Be @("new:$ruleName`:192.168.50.0/24")
+    $script:firewallRules.Count | Should Be 1
+    $script:firewallRules[0].DisplayName | Should Be 'HyperV Web Manager DNS'
+    $script:firewallRules[0].LocalPort | Should Be '53'
+
+    $again = Set-HostSwitchNat -IpAddress '192.168.50.254' -PrefixLength 24 -NatEnabled $true -NatRuleName $ruleName -EnsureDnsFirewall $true
+    $again.changed | Should Be $false
+    $script:natCalls.Count | Should Be 1
+
+    $script:natRules = @($script:natRules) + [pscustomobject]@{
+      Name = 'HVWM-aaaaaaaaaaaa'
+      Active = $true
+      InternalIPInterfaceAddressPrefix = '192.168.60.0/24'
+    }
+    $conflict = $false
+    try {
+      Set-HostSwitchNat -IpAddress '192.168.60.10' -PrefixLength 24 -NatEnabled $true -NatRuleName $ruleName -EnsureDnsFirewall $false | Out-Null
+    } catch {
+      $conflict = $true
+      $_.Exception.Message | Should Match 'sudah dipakai oleh aturan NetNat'
+    }
+    $conflict | Should Be $true
+
+    $removed = Set-HostSwitchNat -IpAddress '192.168.50.254' -PrefixLength 24 -NatEnabled $false -NatRuleName $ruleName -EnsureDnsFirewall $false
+    $removed.removed | Should Be $true
+    $script:natRules.Count | Should Be 1
+    $script:natRules[0].Name | Should Be 'HVWM-aaaaaaaaaaaa'
+
+    $missing = Set-HostSwitchNat -IpAddress '192.168.50.254' -PrefixLength 24 -NatEnabled $false -NatRuleName $ruleName -EnsureDnsFirewall $false
+    $missing.removed | Should Be $false
+
+    Remove-Item Function:\Get-NetNat -ErrorAction SilentlyContinue
+    Remove-Item Function:\New-NetNat -ErrorAction SilentlyContinue
+    Remove-Item Function:\Remove-NetNat -ErrorAction SilentlyContinue
+    Remove-Item Function:\Get-NetFirewallRule -ErrorAction SilentlyContinue
+    Remove-Item Function:\New-NetFirewallRule -ErrorAction SilentlyContinue
+  }
+}
