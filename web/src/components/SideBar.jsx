@@ -1,22 +1,36 @@
-import { memo } from 'react';
+import { memo, useSyncExternalStore } from 'react';
 import {
   SideNav,
-  SideNavCollapseButton,
+  SideNavHeading,
   SideNavItem,
   SideNavSection,
   useSideNavCollapse,
 } from '@astryxdesign/core/SideNav';
+import { Button } from '@astryxdesign/core/Button';
+import { IconButton } from '@astryxdesign/core/IconButton';
 import { Text } from '@astryxdesign/core/Text';
-import { HStack } from '@astryxdesign/core/Layout';
-import { LayoutDashboard, Network, Server, Settings, Users, HardDrive } from 'lucide-react';
+import { VStack } from '@astryxdesign/core/Layout';
+import {
+  HardDrive,
+  LayoutDashboard,
+  Moon,
+  Network,
+  Server,
+  Settings,
+  Sun,
+  Users,
+} from 'lucide-react';
 import { pageHash } from '../navigation.js';
 import { store } from '../store.js';
+import { getThemeMode, subscribeThemeMode, toggleThemeMode } from '../themeMode.js';
+import BrandMark from './BrandMark.jsx';
 import { shallowEqual, useStoreSelector } from './useStoreState.js';
 
 const selectNav = (state) => ({
   page: state.page,
   role: state.me?.role || '',
   vmCount: Array.isArray(state.state.vms) ? state.state.vms.length : 0,
+  version: state.version || '',
 });
 
 function navClick(page) {
@@ -29,37 +43,65 @@ function navClick(page) {
   };
 }
 
-// Baris atas sidebar: judul menu + tombol ciutkan. Saat diciutkan hanya tombol yang tampil.
-function SideNavTop() {
+function SidebarFooter({ version }) {
   const { isCollapsed } = useSideNavCollapse();
+  const mode = useSyncExternalStore(subscribeThemeMode, getThemeMode, getThemeMode);
+  const label = mode === 'dark' ? 'Light mode' : 'Dark mode';
+
+  if (isCollapsed) {
+    return (
+      <VStack className="sidebar-footer" gap={1} hAlign="center">
+        <IconButton
+          className="sidebar-mode-btn"
+          label={label}
+          tooltip={label}
+          variant="ghost"
+          size="sm"
+          icon={mode === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+          onClick={toggleThemeMode}
+        />
+      </VStack>
+    );
+  }
+
   return (
-    <HStack
-      className="sidenav-top"
-      gap={2}
-      vAlign="center"
-      hAlign={isCollapsed ? 'center' : 'between'}
-    >
-      {isCollapsed ? null : (
-        <Text as="span" type="supporting" weight="medium">
-          Menu
-        </Text>
-      )}
-      <SideNavCollapseButton label="Collapse or expand sidebar" size="sm" />
-    </HStack>
+    <VStack className="sidebar-footer" gap={1}>
+      <Button
+        className="sidebar-mode-btn"
+        label={label}
+        variant="ghost"
+        size="sm"
+        width="100%"
+        icon={mode === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+        onClick={toggleThemeMode}
+      />
+      <Text as="span" type="supporting" className="sidebar-version">
+        {version ? `v${version}` : 'HyperV Web Manager'}
+      </Text>
+    </VStack>
   );
 }
 
 export default memo(function SideBar() {
-  const { page, role, vmCount } = useStoreSelector(selectNav, shallowEqual);
+  const { page, role, vmCount, version } = useStoreSelector(selectNav, shallowEqual);
   const isAdmin = role === 'admin';
 
   return (
     <SideNav
+      className="app-sidebar"
       aria-label="Page navigation"
-      collapsible={{ defaultIsCollapsed: false, hasButton: false }}
-      header={<SideNavTop />}
+      collapsible={{ defaultIsCollapsed: false, hasButton: true }}
+      header={
+        <SideNavHeading
+          icon={<BrandMark size={36} />}
+          heading="HyperV"
+          subheading="Web Manager"
+          headingHref={pageHash('dashboard')}
+        />
+      }
+      footer={<SidebarFooter version={version} />}
     >
-      <SideNavSection title="Menu" isHeaderHidden>
+      <SideNavSection title="Platform">
         <SideNavItem
           label="Dashboard"
           icon={<LayoutDashboard size={16} />}
@@ -68,14 +110,14 @@ export default memo(function SideBar() {
           onClick={navClick('dashboard')}
         />
         <SideNavItem
-          label="Virtual Machine"
+          label="Virtual machines"
           icon={<Server size={16} />}
           href={pageHash('vms')}
           isSelected={page === 'vms'}
           onClick={navClick('vms')}
           endContent={
             vmCount ? (
-              <Text as="span" type="supporting">
+              <Text as="span" className="nav-count">
                 {vmCount}
               </Text>
             ) : null
@@ -88,7 +130,9 @@ export default memo(function SideBar() {
           isSelected={page === 'network'}
           onClick={navClick('network')}
         />
-        {isAdmin ? (
+      </SideNavSection>
+      {isAdmin ? (
+        <SideNavSection title="Manage">
           <SideNavItem
             label="Images"
             icon={<HardDrive size={16} />}
@@ -96,17 +140,13 @@ export default memo(function SideBar() {
             isSelected={page === 'images'}
             onClick={navClick('images')}
           />
-        ) : null}
-        {isAdmin ? (
           <SideNavItem
-            label="User management"
+            label="Users"
             icon={<Users size={16} />}
             href={pageHash('users')}
             isSelected={page === 'users'}
             onClick={navClick('users')}
           />
-        ) : null}
-        {isAdmin ? (
           <SideNavItem
             label="Settings"
             icon={<Settings size={16} />}
@@ -114,8 +154,8 @@ export default memo(function SideBar() {
             isSelected={page === 'settings'}
             onClick={navClick('settings')}
           />
-        ) : null}
-      </SideNavSection>
+        </SideNavSection>
+      ) : null}
     </SideNav>
   );
 });

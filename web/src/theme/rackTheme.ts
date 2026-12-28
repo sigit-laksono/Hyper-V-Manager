@@ -1,7 +1,7 @@
 import { defineTheme } from '@astryxdesign/core/theme';
 import { neutralTheme } from '@astryxdesign/theme-neutral/built';
 
-// Rack telemetry: ink blue-slate surfaces, one cobalt signal, IBM Plex instrumentation.
+// Rack signal: charcoal-and-bone surfaces, orange signal accent, violet/sky/peach state tiles.
 export const rackTheme = defineTheme({
   name: 'rack',
   extends: neutralTheme,
@@ -14,7 +14,7 @@ export const rackTheme = defineTheme({
     },
     heading: {
       weight: 'medium',
-      weights: { 1: 'medium', 2: 'medium', 3: 'medium', 4: 'medium', 5: 'medium', 6: 'medium' },
+      weights: { 1: 'semibold', 2: 'semibold', 3: 'medium', 4: 'medium', 5: 'medium', 6: 'medium' },
     },
     code: {
       family: 'IBM Plex Mono',
@@ -25,56 +25,77 @@ export const rackTheme = defineTheme({
   motion: { fast: 140, medium: 280, slow: 700, ratio: 0.75 },
 
   localTokens: {
-    '--color-surface-raised': ['#ffffff', '#1a1e28'],
-    '--color-surface-deep': ['#e9eef5', '#07080d'],
+    '--color-surface-raised': ['#ffffff', '#20231c'],
+    '--color-surface-deep': ['#0a0b09', '#070806'],
+
+    // Login brand pane stays ink-dark in both modes; app sidebar uses body tokens.
+    '--color-sidebar-bg': ['#0a0b09', '#070806'],
+    '--color-sidebar-border': ['#1e211a', '#191b16'],
+    '--color-sidebar-text': ['#f2f4ec', '#f2f4ec'],
+    '--color-sidebar-muted': ['#989e8e', '#8d9384'],
+    '--color-sidebar-hover': ['#ffffff0f', '#ffffff0f'],
+    '--color-sidebar-active': ['#f78630', '#f78630'],
+    '--color-sidebar-active-ink': ['#0b0f06', '#0b0f06'],
+
+    // Signal tiles on the dashboard and login accent.
+    '--color-tile-orange': ['#f78630', '#f78630'],
+    '--color-brand-glyph': ['#ffffff', '#ffffff'],
+    '--color-tile-lilac': ['#cfbcff', '#b9a4ff'],
+    '--color-tile-sky': ['#b9e4ff', '#93d5ff'],
+    '--color-tile-peach': ['#ffb28c', '#ff9d78'],
+    '--color-tile-ink': ['#0b0e08', '#0b0e08'],
+    '--color-tile-ink-muted': ['#0b0e08b8', '#0b0e08b8'],
+    '--color-tile-charcoal': ['#171a13', '#1e211a'],
+    '--color-tile-charcoal-text': ['#f4f5ef', '#f4f5ef'],
+    '--color-hero-accent': ['#c2410c', '#f78630'],
   },
 
   tokens: {
-    // Weight: 400 body, 500 interface emphasis, 600 only for rare moments.
-    '--font-weight-semibold': '500',
-    '--font-weight-bold': '600',
+    '--font-weight-semibold': '600',
+    '--font-weight-bold': '700',
     '--font-size-2xs': '0.625rem',
     '--font-size-xs': '0.6875rem',
-    '--text-heading-1-size': '1.75rem',
-    '--text-heading-1-leading': '1.2',
+    '--text-heading-1-size': '1.875rem',
+    '--text-heading-1-leading': '1.15',
 
     // Ink ramp.
-    '--color-background-body': ['#f5f7fa', '#0b0d14'],
-    '--color-background-surface': ['#ffffff', '#0f1219'],
-    '--color-background-card': ['#ffffff', '#11141c'],
-    '--color-background-popover': ['#ffffff', '#151a24'],
-    '--color-background-muted': ['#eef2f7', '#151a23'],
-    '--color-neutral': ['#0b1a2a14', '#eef0f514'],
-    '--color-text-primary': ['#111827', '#eef0f5'],
-    '--color-text-secondary': ['#475569', '#a3a9b8'],
-    '--color-text-disabled': ['#94a3b8', '#5b6577'],
-    '--color-text-accent': ['#111827', '#eef0f5'],
-    '--color-icon-primary': ['#111827', '#eef0f5'],
-    '--color-icon-secondary': ['#475569', '#a3a9b8'],
-    '--color-icon-disabled': ['#94a3b8', '#5b6577'],
-    '--color-border': ['#0b1a2a14', '#eef0f514'],
-    '--color-border-emphasized': ['#cbd5e1', '#2b3342'],
-    '--color-border-control': ['#7b8798', '#5b6b82'],
-    '--color-skeleton': ['#dfe5ee', '#1c2230'],
-    '--color-track': ['#e2e8f0', '#202737'],
+    '--color-background-body': ['#f1f2ec', '#080907'],
+    '--color-background-surface': ['#ffffff', '#11120f'],
+    '--color-background-card': ['#ffffff', '#181a16'],
+    '--color-background-popover': ['#ffffff', '#1f221c'],
+    '--color-background-muted': ['#eef0e6', '#1d1f1a'],
+    '--color-neutral': ['#12150d14', '#f4f5ef12'],
+    '--color-text-primary': ['#12150d', '#f4f5ef'],
+    '--color-text-secondary': ['#59604f', '#a4aa9a'],
+    '--color-text-disabled': ['#909786', '#5f6558'],
+    '--color-text-accent': ['#12150d', '#f4f5ef'],
+    '--color-icon-primary': ['#12150d', '#f4f5ef'],
+    '--color-icon-secondary': ['#59604f', '#a4aa9a'],
+    '--color-icon-disabled': ['#909786', '#5f6558'],
+    '--color-border': ['#12150d1a', '#f4f5ef14'],
+    '--color-border-emphasized': ['#cdd3c2', '#2e3229'],
+    '--color-border-control': ['#7a826e', '#6c7364'],
+    '--color-skeleton': ['#e4e7dc', '#20231c'],
+    '--color-track': ['#e3e6da', '#262a22'],
     '--color-shadow': ['rgba(15, 23, 42, 0.12)', 'rgba(0, 0, 0, 0.35)'],
 
-    // Accent: the ramp's off-white drives primary actions; cobalt is the signal.
-    '--color-accent': ['#111827', '#eef0f5'],
-    '--color-accent-muted': ['#dbe3ec', '#232a36'],
-    '--color-on-accent': ['#ffffff', '#0b0d14'],
-    '--color-info': ['#1d5fc4', '#6cb2ff'],
-    '--color-info-muted': ['#dbeafe', '#6cb2ff24'],
-    '--color-on-info': ['#ffffff', '#06101d'],
-    '--color-text-info': ['#1d5fc4', '#7cbcff'],
-    '--color-text-blue': ['#1d5fc4', '#7cbcff'],
-    '--color-icon-info': ['#1d5fc4', '#7cbcff'],
-    '--color-icon-blue': ['#1d5fc4', '#7cbcff'],
-    '--color-border-info': ['#1d5fc4', '#6cb2ff'],
-    '--color-border-blue': ['#1d5fc4', '#6cb2ff'],
-    '--color-background-blue': ['#dbeafe', '#6cb2ff1f'],
+    // Signal orange drives primary actions, selection, and chart focus.
+    '--color-accent': ['#f78630', '#f78630'],
+    '--color-accent-muted': ['#ffe4cc', '#3a2414'],
+    '--color-on-accent': ['#0b0f06', '#0b0f06'],
+    '--color-info': ['#c2410c', '#f78630'],
+    '--color-info-muted': ['#ffe4cc', '#f7863024'],
+    '--color-on-info': ['#ffffff', '#0b0f06'],
+    '--color-text-info': ['#c2410c', '#f78630'],
+    '--color-text-blue': ['#c2410c', '#f78630'],
+    '--color-icon-info': ['#c2410c', '#f78630'],
+    '--color-icon-blue': ['#c2410c', '#f78630'],
+    '--color-border-info': ['#e06a12', '#f78630'],
+    '--color-border-blue': ['#e06a12', '#f78630'],
+    '--color-background-blue': ['#ffe4cc', '#f786301f'],
+    '--color-on-info-muted': ['#8a3606', '#ffd3ad'],
 
-    // Status: toned to sit inside the ink ramp.
+    // Status: semantic only.
     '--color-success': ['#15803d', '#4cc38a'],
     '--color-success-muted': ['#dcfce7', '#4cc38a24'],
     '--color-on-success': ['#ffffff', '#07130d'],
@@ -111,21 +132,21 @@ export const rackTheme = defineTheme({
     '--color-border-red': ['#dc2626', '#e5484d'],
     '--color-background-red': ['#fee2e2', '#e5484d1f'],
 
-    '--color-background-gray': ['#eef2f7', '#1f2530'],
-    '--color-border-gray': ['#cbd5e1', '#2c3444'],
-    '--color-text-gray': ['#334155', '#c4cad6'],
-    '--color-icon-gray': ['#475569', '#9aa3b4'],
+    '--color-background-gray': ['#eef1e6', '#20231c'],
+    '--color-border-gray': ['#cbd0c2', '#30342b'],
+    '--color-text-gray': ['#3f4638', '#c6cbbd'],
+    '--color-icon-gray': ['#59604f', '#9aa190'],
 
     // Shape.
-    '--radius-inner': '4px',
-    '--radius-element': '8px',
-    '--radius-container': '12px',
-    '--radius-page': '16px',
+    '--radius-inner': '5px',
+    '--radius-element': '10px',
+    '--radius-container': '20px',
+    '--radius-page': '24px',
 
     // Focus and motion: one curve, calm durations.
     '--focus-outline-width': '2px',
     '--focus-outline-offset': '2px',
-    '--focus-outline-color': ['#1d5fc4', '#6cb2ff'],
+    '--focus-outline-color': ['#c2410c', '#f78630'],
     '--ease-standard': 'cubic-bezier(0.22, 1, 0.36, 1)',
     '--ease-entrance': 'cubic-bezier(0.22, 1, 0.36, 1)',
     '--ease-move': 'cubic-bezier(0.22, 1, 0.36, 1)',
@@ -142,7 +163,7 @@ export const rackTheme = defineTheme({
       base: { borderRadius: '6px', fontWeight: '500' },
     },
     dialog: {
-      base: { borderRadius: '16px' },
+      base: { borderRadius: '20px' },
     },
     drawer: {
       base: { backgroundColor: 'var(--color-background-card)' },
@@ -154,10 +175,10 @@ export const rackTheme = defineTheme({
       base: { borderRadius: '9999px' },
     },
     'segmented-control': {
-      base: { borderRadius: '10px', padding: '2px' },
+      base: { borderRadius: '12px', padding: '2px' },
     },
     'segmented-control-item': {
-      base: { borderRadius: '8px' },
+      base: { borderRadius: '10px' },
     },
     'text-input': {
       base: { borderRadius: 'var(--radius-element)' },
@@ -166,17 +187,17 @@ export const rackTheme = defineTheme({
       base: { borderRadius: 'var(--radius-element)' },
     },
     'side-nav': {
-      base: { backgroundColor: 'var(--color-surface-deep)' },
+      base: { backgroundColor: 'transparent' },
     },
     'side-nav-item': {
-      base: { borderRadius: '8px', height: '36px' },
+      base: { borderRadius: '12px', height: '42px' },
       selected: {
-        backgroundColor: 'var(--color-surface-raised)',
-        boxShadow: 'inset 2px 0 0 var(--color-text-info)',
+        backgroundColor: 'var(--color-sidebar-active)',
+        boxShadow: 'none',
       },
     },
     'status-dot': {
-      base: { borderRadius: '2px' },
+      base: { borderRadius: '9999px' },
     },
     'table-header-cell': {
       base: {

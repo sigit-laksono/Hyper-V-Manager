@@ -98,40 +98,21 @@ const selectVmToolbar = (state) => ({
 });
 
 const selectPageActions = (state) => ({
-  updatedAt: state.state.updatedAt || null,
   role: state.me?.role || '',
 });
 
-// Kepala halaman Virtual Machine: waktu pembaruan + tombol Buat VM (admin).
+// Kepala halaman Virtual Machine: tombol Buat VM (admin).
 export function VmPageActions() {
-  const { updatedAt, role } = useStoreSelector(selectPageActions, shallowEqual);
-  const time = updatedAt
-    ? new Date(updatedAt).toLocaleTimeString('en-GB', {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      })
-    : null;
+  const { role } = useStoreSelector(selectPageActions, shallowEqual);
+  if (role !== 'admin') return null;
   return (
-    <HStack gap={4} vAlign="center">
-      {time ? (
-        <Text as="span" type="supporting" className="toolbar-updated">
-          Updated{' '}
-          <Text as="span" type="supporting" className="mono">
-            {time}
-          </Text>
-        </Text>
-      ) : null}
-      {role === 'admin' ? (
-        <Button
-          label="Create VM"
-          variant="primary"
-          size="sm"
-          icon={<Plus size={16} />}
-          onClick={() => store.openCreateModal()}
-        />
-      ) : null}
-    </HStack>
+    <Button
+      label="Create VM"
+      variant="primary"
+      size="sm"
+      icon={<Plus size={16} />}
+      onClick={() => store.openCreateModal()}
+    />
   );
 }
 
@@ -263,10 +244,13 @@ function CardSkeleton({ index = 0 }) {
     <Card padding={5}>
       <VStack gap={4}>
         <HStack hAlign="between" vAlign="center" gap={2}>
-          <VStack gap={1.5}>
-            <Skeleton width={140} height={14} index={index + 1} />
-            <Skeleton width={160} height={10} index={index + 2} />
-          </VStack>
+          <HStack gap={3} vAlign="center">
+            <Skeleton width={56} height={56} radius={3} index={index} />
+            <VStack gap={1.5}>
+              <Skeleton width={140} height={14} index={index + 1} />
+              <Skeleton width={160} height={10} index={index + 2} />
+            </VStack>
+          </HStack>
           <Skeleton width={68} height={12} index={index + 3} />
         </HStack>
         <VStack gap={2}>

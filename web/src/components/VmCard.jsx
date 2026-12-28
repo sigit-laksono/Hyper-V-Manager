@@ -9,11 +9,12 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
-import { Camera, ChevronRight, Clock, Ellipsis, Network } from 'lucide-react';
+import { Camera, ChevronRight, Clock, Ellipsis, Monitor, Network } from 'lucide-react';
 import { ACTION_UI, CARD_ACTIONS, stateMeta } from '../constants.js';
 import { clampPct, fmtBytes, fmtUptime } from '../format.js';
 import { vmMemoryInfo } from '../memory.js';
 import { store } from '../store.js';
+import { VmVisual } from './VmVisual.jsx';
 
 function BusyNote({ lock, username }) {
   let content;
@@ -54,11 +55,20 @@ function MetaRow({ vm }) {
   const adapters = Array.isArray(vm.adapters) ? vm.adapters : [];
   const ips = adapters.flatMap((a) => (Array.isArray(a.ipAddresses) ? a.ipAddresses : []));
   const hasUptime = Number(vm.uptimeMs) > 0;
+  const guestOs = String(vm.guestOs || '').trim();
 
-  if (!ips.length && !hasUptime) return null;
+  if (!ips.length && !hasUptime && !guestOs) return null;
 
   return (
-    <HStack className="vm-meta" gap={4} vAlign="center">
+    <HStack className="vm-meta" gap={3} vAlign="center" wrap="wrap">
+      {guestOs ? (
+        <HStack gap={1.5} vAlign="center" className="meta-inline vm-meta-os">
+          <Monitor size={14} />
+          <Text as="span" type="supporting" className="vm-meta-os-text" maxLines={1}>
+            {guestOs}
+          </Text>
+        </HStack>
+      ) : null}
       {ips.length ? (
         <HStack gap={1.5} vAlign="center" className="meta-inline vm-meta-ip">
           <Network size={14} />
@@ -103,15 +113,17 @@ export const VmCard = memo(function VmCard({
   const primary = (PRIMARY_ACTIONS[vm.state] || []).filter((act) => actions.includes(act));
   const secondary = actions.filter((act) => !primary.includes(act));
 
-  const cpuPct = vm.state === 'Running' ? clampPct(vm.cpuUsage) : 0;
-  const cpuText =
-    vm.state === 'Running'
-      ? `${cpuPct}%`
-      : vm.state === 'Paused' || vm.state === 'PausedCritical'
-        ? 'Paused'
-        : '—';
+  const showMetrics = vm.state === 'Running';
+  const cpuPct = showMetrics ? clampPct(vm.cpuUsage) : 0;
+  const cpuText = `${cpuPct}%`;
   const mem = vmMemoryInfo(vm);
-  const memText = mem.assigned > 0 ? fmtBytes(mem.assigned) : '—';
+  let memText = '—';
+  if (mem.assigned > 0) {
+    memText =
+      mem.startup > 0 && mem.assigned !== mem.startup
+        ? `${fmtBytes(mem.assigned)} / ${fmtBytes(mem.startup)}`
+        : fmtBytes(mem.assigned);
+  }
 
   function openDrawer() {
     store.openDrawer(vm.name);
@@ -160,6 +172,7 @@ export const VmCard = memo(function VmCard({
                 disabledMessage={busy ? "This VM is busy and can't be selected." : undefined}
               />
             ) : null}
+            <VmVisual state={vm.state} guestOsType={vm.guestOsType} />
             <VStack gap={1} className="vm-title-wrap">
               <Text as="h2" weight="medium" className="vm-name">
                 {vm.name}
@@ -177,32 +190,34 @@ export const VmCard = memo(function VmCard({
           </HStack>
         </HStack>
 
-        <VStack gap={3} className="vm-metrics">
-          <VStack gap={1.5}>
+        {showMetrics ? (
+          <VStack gap={3} className="vm-metrics">
+            <VStack gap={1.5}>
+              <HStack hAlign="between" gap={2} vAlign="center">
+                <Text as="span" type="supporting">
+                  CPU
+                </Text>
+                <Text as="span" weight="medium" className="mono">
+                  {cpuText}
+                </Text>
+              </HStack>
+              <ProgressBar
+                label="CPU usage"
+                isLabelHidden
+                hasValueLabel={false}
+                value={cpuPct}
+              />
+            </VStack>
             <HStack hAlign="between" gap={2} vAlign="center">
               <Text as="span" type="supporting">
-                CPU
+                Memory
               </Text>
               <Text as="span" weight="medium" className="mono">
-                {cpuText}
+                {memText}
               </Text>
             </HStack>
-            <ProgressBar
-              label="CPU usage"
-              isLabelHidden
-              hasValueLabel={false}
-              value={cpuPct}
-            />
           </VStack>
-          <HStack hAlign="between" gap={2} vAlign="center">
-            <Text as="span" type="supporting">
-              Memory
-            </Text>
-            <Text as="span" weight="medium" className="mono">
-              {memText}
-            </Text>
-          </HStack>
-        </VStack>
+        ) : null}
 
         <MetaRow vm={vm} />
 

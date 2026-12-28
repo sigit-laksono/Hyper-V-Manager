@@ -6,7 +6,7 @@ import { Divider } from '@astryxdesign/core/Divider';
 import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
-import { Spinner } from '@astryxdesign/core/Spinner';
+import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { RefreshCw, Save } from 'lucide-react';
@@ -27,8 +27,8 @@ function PathValue({ label, value }) {
   return (
     <VStack gap={0.5}>
       <Text type="supporting">{label}</Text>
-      <Text as="span" className="mono" maxLines={2}>
-        {value || '-'}
+      <Text as="span" className="mono settings-path-value">
+        {value || '—'}
       </Text>
     </VStack>
   );
@@ -100,7 +100,11 @@ export default function SettingsPage() {
   }
 
   const preview = storagePathsForRoot(rootPath);
+  const savedRoot = storagePathsForRoot(settings?.rootPath || '').rootPath;
+  const hasChangedRoot =
+    Boolean(preview.rootPath) && preview.rootPath.toLowerCase() !== savedRoot.toLowerCase();
   const volume = settings?.volume;
+  const volumeLabel = volume?.name ? `Volume ${volume.name}` : 'Volume';
 
   return (
     <VStack gap={5}>
@@ -123,16 +127,10 @@ export default function SettingsPage() {
           <VStack gap={1}>
             <Heading level={2}>Storage</Heading>
             <Text type="supporting">
-              Set one folder for new VMs. Hyper-V will use its VM configuration, virtual hard
-              disk, and image subfolders automatically.
+              New VMs are stored under one root folder; subfolders are created automatically.
+              Applies to new VMs only; existing VMs are not moved.
             </Text>
           </VStack>
-
-          <Banner
-            status="info"
-            title="Applies to new VMs"
-            description="Existing VMs stay where they are. Their files are not moved."
-          />
 
           {loadError ? (
             <Banner
@@ -151,10 +149,14 @@ export default function SettingsPage() {
           ) : null}
 
           {loading && !settings ? (
-            <HStack gap={2} vAlign="center">
-              <Spinner size="sm" aria-label="Loading storage settings" />
-              <Text type="supporting">Loading storage settings…</Text>
-            </HStack>
+            <VStack gap={4} className="settings-skeleton" aria-label="Loading storage settings">
+              {[0, 1, 2].map((i) => (
+                <VStack key={i} gap={1}>
+                  <Skeleton width={120} height={10} index={i} />
+                  <Skeleton width="70%" height={14} index={i + 1} />
+                </VStack>
+              ))}
+            </VStack>
           ) : (
             <>
               {settings ? (
@@ -174,7 +176,7 @@ export default function SettingsPage() {
                   />
                   {volume ? (
                     <Text type="supporting">
-                      {`${volume.name} · ${fmtBytes(volume.free)} free of ${fmtBytes(volume.total)}`}
+                      {`${volumeLabel} · ${fmtBytes(volume.free)} free of ${fmtBytes(volume.total)}`}
                     </Text>
                   ) : null}
                   {settings.isManagedRoot ? null : (
@@ -196,7 +198,7 @@ export default function SettingsPage() {
                     value={rootPath}
                     onChange={setRootPath}
                     placeholder="D:\Hyper-V"
-                    description="For example, D:\Hyper-V creates VMs, Virtual Hard Disks, and Images subfolders."
+                    description="For example, D:\Hyper-V"
                     maxLength={400}
                     autoComplete="off"
                     hasSpellCheck={false}
@@ -205,7 +207,7 @@ export default function SettingsPage() {
                     width="100%"
                   />
 
-                  {preview.rootPath ? (
+                  {hasChangedRoot ? (
                     <VStack gap={3}>
                       <Text weight="medium">New default paths</Text>
                       <PathValue

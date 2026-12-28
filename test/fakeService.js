@@ -40,6 +40,8 @@ function seedVms(hostId) {
       mac: `00155D${String(hostId).replace(/[^0-9a-f]/gi, '').padEnd(6, '0').slice(0, 6)}01`.toUpperCase(),
       ips: ['192.168.10.21'],
       notes: 'Web server (uji)',
+      guestOs: 'Windows Server 2022',
+      guestOsType: 'windows',
       diskGB: 40,
       isoPath: null,
       adapterName: 'Ethernet',
@@ -128,6 +130,7 @@ export class FakeVmService {
   _view(vm) {
     const running = vm.state === 'Running';
     const assigned = running ? (vm.dynamic ? vm.minMB : vm.memoryStartupMB) * MB : 0;
+    const hasGuestData = running || vm.state === 'Paused' || vm.state === 'Saved';
     return {
       id: `fake-${this.hostId}-${vm.name}`,
       name: vm.name,
@@ -145,6 +148,8 @@ export class FakeVmService {
       generation: vm.generation,
       version: '9.0',
       notes: vm.notes || '',
+      guestOs: hasGuestData ? vm.guestOs || '' : '',
+      guestOsType: hasGuestData ? vm.guestOsType || '' : '',
       adapters: [
         {
           name: vm.adapterName || 'Ethernet',

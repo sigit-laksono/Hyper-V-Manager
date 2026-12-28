@@ -52,6 +52,7 @@ export default function AppShell() {
   return (
     <>
       <Shell
+        className="app-shell"
         topNav={<TopBar />}
         sideNav={<SideBar />}
         mobileNav={{ breakpoint: 'lg' }}

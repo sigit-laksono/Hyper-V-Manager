@@ -259,6 +259,93 @@ function Get-VMAdapterMap {
   return @{ ById = $byId; ByName = $byName }
 }
 
+# Nama sistem operasi guest dibagikan lewat KVP Exchange. Dibaca sekali per snapshot
+# dengan kunci id VM (SystemName), lalu VM Off atau tanpa Integration Services
+# dibiarkan tanpa data guestOs.
+function Get-VmGuestOsMap {
+  $map = @{}
+  try {
+    $components = @(Get-CimInstance -Namespace 'root\virtualization\v2' -ClassName 'Msvm_KvpExchangeComponent' -ErrorAction Stop)
+  } catch {
+    return $map
+  }
+  foreach ($component in $components) {
+    $vmId = ([string]$component.SystemName).Trim().ToLowerInvariant()
+    if (-not $vmId) { continue }
+    $items = @{}
+    $rawItems = @($component.GuestIntrinsicExchangeItems) + @($component.GuestExchangeItems) + @($component.GuestIntrinsicExchangeItemsHypervisorOnly)
+    foreach ($raw in $rawItems) {
+      $xmlText = [string]$raw
+      if ([string]::IsNullOrWhiteSpace($xmlText)) { continue }
+      try {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
+        $doc.LoadXml($xmlText)
+        $name = ''
+        $data = ''
+        foreach ($node in @($doc.DocumentElement.SelectNodes('PROPERTY'))) {
+          $propName = [string]$node.GetAttribute('NAME')
+          if ($propName -eq 'Name') { $name = [string]$node.InnerText }
+          elseif ($propName -eq 'Data') { $data = [string]$node.InnerText }
+        }
+        if ($name -and -not $items.ContainsKey($name)) { $items[$name] = $data }
+      } catch {}
+    }
+    if ($items.Count -gt 0) { $map[$vmId] = $items }
+  }
+  return $map
+}
+
+function Resolve-GuestOsInfo($items) {
+  $info = [ordered]@{ guestOs = ''; guestOsType = '' }
+  if ($null -eq $items) { return $info }
+
+  $osName = ([string]$items['OSName']).Trim()
+  $osMajor = ([string]$items['OSMajorVersion']).Trim()
+  $osVersion = ([string]$items['OSVersion']).Trim()
+  $platformId = ([string]$items['OSPlatformId']).Trim()
+  $kernelRaw = ([string]$items['OSKernelVersion']).Trim()
+  $distroName = ([string]$items['OSDistributionName']).Trim()
+
+  if ($osName) {
+    if ($osName -match '(?i)windows' -or $platformId -eq '2') {
+      $info.guestOsType = 'windows'
+      $info.guestOs = $osName
+      return $info
+    }
+    if ($platformId -eq '129' -or $osName -match '(?i)linux|ubuntu|debian|centos|red hat|rhel|fedora|suse|arch|alma|rocky|oracle|alpine|proxmox|mint|manjaro|kali|gentoo|nixos|elementary|zorin|pop!_os|deepin|void') {
+      $info.guestOsType = 'linux'
+      $label = $osName
+      if ($osMajor -and ($label -notmatch ('(?<!\d)' + [regex]::Escape($osMajor) + '(?!\d)'))) {
+        $label = "$label $osMajor"
+      } elseif (-not $osMajor -and $osVersion -and $osVersion -match '^\d+(\.\d+){1,2}$') {
+        $label = "$label $osVersion"
+      }
+      $info.guestOs = $label
+      return $info
+    }
+    $info.guestOsType = 'other'
+    $info.guestOs = $osName
+    return $info
+  }
+
+  # Guest Linux dengan hv_kvp_daemon versi baru hanya mengirim field kernel/distribusi.
+  if ($platformId -eq '129' -or $kernelRaw -or ($distroName -and $distroName -notmatch '^\d+$')) {
+    $info.guestOsType = 'linux'
+    $label = if ($distroName -and $distroName -notmatch '^\d+$') { $distroName } else { 'Linux' }
+    $kernel = 0
+    if ([int]::TryParse($kernelRaw, [ref]$kernel) -and $kernel -gt 0) {
+      $major = [int]($kernel / 65536)
+      $minor = [int](($kernel % 65536) / 256)
+      $patch = [int]($kernel % 256)
+      if ($major -gt 0) { $label = "$label $major.$minor.$patch" }
+    }
+    $info.guestOs = $label
+    return $info
+  }
+  return $info
+}
+
 # Hyper-V hanya tahu IP guest lewat KVP (Key-Value Pair Exchange). Bila KVP tidak
 # aktif di guest, cocokkan MAC adapter dengan tabel tetangga/ARP host sebagai
 # cadangan untuk switch eksternal. Hasilnya di-cache agar polling tetap ringan.
@@ -317,7 +404,7 @@ function Add-FallbackIpAddresses($adapters, $NeighborMap) {
   }
 }
 
-function Convert-VmToObject($vm, [switch]$WithAdapters, $AdapterList = $null) {
+function Convert-VmToObject($vm, [switch]$WithAdapters, $AdapterList = $null, $GuestOsMap = $null) {
   $adapters = @()
   if ($WithAdapters) {
     if ($PSBoundParameters.ContainsKey('AdapterList')) {
@@ -327,6 +414,13 @@ function Convert-VmToObject($vm, [switch]$WithAdapters, $AdapterList = $null) {
         Convert-AdapterToObject $_
       })
       $adapters = @($adapterList)
+    }
+  }
+  $guestOsInfo = Resolve-GuestOsInfo $null
+  if ($null -ne $GuestOsMap) {
+    $vmKey = ([string]$vm.Id).ToLowerInvariant()
+    if ($GuestOsMap.ContainsKey($vmKey)) {
+      $guestOsInfo = Resolve-GuestOsInfo $GuestOsMap[$vmKey]
     }
   }
   return [ordered]@{
@@ -346,6 +440,8 @@ function Convert-VmToObject($vm, [switch]$WithAdapters, $AdapterList = $null) {
     generation             = [int]$vm.Generation
     version                = [string]$vm.Version
     notes                  = [string]$vm.Notes
+    guestOs                = [string]$guestOsInfo.guestOs
+    guestOsType            = [string]$guestOsInfo.guestOsType
     adapters               = $adapters
   }
 }
@@ -354,6 +450,7 @@ function Get-SnapshotData {
   $hostInfo = Get-HostSummary
   $vmList = @(Get-VM -ErrorAction Stop | Sort-Object Name)
   $adapterMap = Get-VMAdapterMap
+  $guestOsMap = Get-VmGuestOsMap
   $neighborMap = $null
   $vms = [System.Collections.Generic.List[object]]::new()
   foreach ($vm in $vmList) {
@@ -372,7 +469,7 @@ function Get-SnapshotData {
       if ($null -eq $neighborMap) { $neighborMap = Get-NeighborIpMap }
       Add-FallbackIpAddresses $vmAdapters $neighborMap
     }
-    $vms.Add((Convert-VmToObject -vm $vm -WithAdapters -AdapterList $vmAdapters))
+    $vms.Add((Convert-VmToObject -vm $vm -WithAdapters -AdapterList $vmAdapters -GuestOsMap $guestOsMap))
   }
   return [ordered]@{
     host = $hostInfo
@@ -457,7 +554,7 @@ function Get-VmDetails([string]$Name) {
     } catch {}
   }
 
-  $obj = Convert-VmToObject -vm $vm -WithAdapters
+  $obj = Convert-VmToObject -vm $vm -WithAdapters -GuestOsMap (Get-VmGuestOsMap)
   $state = $vm.State.ToString()
   if ($state -in @('Running', 'Paused', 'PausedCritical') -and @($obj['adapters'] | Where-Object { @($_.ipAddresses).Count -eq 0 }).Count -gt 0) {
     Add-FallbackIpAddresses $obj['adapters'] (Get-NeighborIpMap)

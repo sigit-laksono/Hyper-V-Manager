@@ -56,6 +56,8 @@ function normalizeVm(vm) {
     generation: num(vm?.generation),
     version: String(vm?.version ?? ''),
     notes: String(vm?.notes ?? ''),
+    guestOs: String(vm?.guestOs ?? ''),
+    guestOsType: String(vm?.guestOsType ?? ''),
     adapters: toArray(vm?.adapters).map(normalizeAdapter),
   };
 }

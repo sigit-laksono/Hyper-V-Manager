@@ -150,7 +150,6 @@ function CreateVmDialog({ state }) {
   const [sshKeyText, setSshKeyText] = useState('');
   const [useSshKey, setUseSshKey] = useState(false);
   const [password, setPassword] = useState('');
-  const [passwordConfirm, setPasswordConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [generation, setGeneration] = useState('2');
   const [cpuCount, setCpuCount] = useState(defaultCpu);
@@ -171,7 +170,6 @@ function CreateVmDialog({ state }) {
     try {
       const next = generateCloudInitPassword(16);
       setPassword(next);
-      setPasswordConfirm(next);
       setShowPassword(true);
     } catch (err) {
       store.setModalError(err.message || "Couldn't generate a password.");
@@ -310,7 +308,6 @@ function CreateVmDialog({ state }) {
         username,
         authMethod: useSshKey ? 'ssh' : 'password',
         password,
-        passwordConfirm,
         sshKeyText,
       });
       if (cloudInitResult.error) {
@@ -351,7 +348,6 @@ function CreateVmDialog({ state }) {
   }
 
   const advancedSummary = [
-    selectedImage ? 'Cloud-init' : null,
     dynamicMemory ? 'Dynamic memory' : null,
     generation === '2' ? (secureBoot ? 'Secure Boot on' : 'Secure Boot off') : null,
   ]
@@ -389,7 +385,6 @@ function CreateVmDialog({ state }) {
                     onChange={handleImageChange}
                     options={imageOptions}
                     isLoading={images.loading && !images.loaded}
-                    description="Start from a prepared disk image, or choose a blank disk."
                   />
                   {images.error ? (
                     <Banner
@@ -409,7 +404,7 @@ function CreateVmDialog({ state }) {
                   ) : null}
                   {selectedImage ? (
                     <Text type="supporting">
-                      {`A new disk will be copied from ${selectedImage.name}. The master image is not changed.`}
+                      {`Copies ${selectedImage.name}. The master image stays unchanged.`}
                     </Text>
                   ) : null}
                 </FormSection>
@@ -442,7 +437,7 @@ function CreateVmDialog({ state }) {
                       autoComplete="off"
                       hasSpellCheck={false}
                       isRequired
-                      description="Lowercase letters, digits, and hyphens. This becomes the guest hostname."
+                      description="Lowercase letters, digits, and hyphens."
                       width="100%"
                     />
                   ) : null}
@@ -450,15 +445,11 @@ function CreateVmDialog({ state }) {
 
                 {selectedImage ? (
                   <FormSection title="Linux access">
-                    <Banner
-                      status="info"
-                      title="Cloud-init configures the first boot"
-                      description={
-                        useSshKey
-                          ? 'A sudo user is created with your SSH public key. SSH password login is disabled.'
-                          : 'A sudo user is created with the password you set. SSH password login is enabled.'
-                      }
-                    />
+                    <Text type="supporting">
+                      {useSshKey
+                        ? 'Creates a sudo user with your SSH key; SSH password login is disabled.'
+                        : 'Creates a sudo user with this password; SSH password login is enabled.'}
+                    </Text>
                     <TextInput
                       label="Username"
                       value={username}
@@ -468,7 +459,6 @@ function CreateVmDialog({ state }) {
                       autoComplete="off"
                       hasSpellCheck={false}
                       isRequired
-                      description="The Linux account used to sign in over SSH."
                       width="100%"
                     />
                     <CheckboxInput
@@ -500,17 +490,7 @@ function CreateVmDialog({ state }) {
                           autoComplete="new-password"
                           hasSpellCheck={false}
                           isRequired
-                          description={`Use this password for SSH and sudo. Minimum ${CLOUD_INIT_PASSWORD_MIN_LENGTH} characters.`}
-                          width="100%"
-                        />
-                        <TextInput
-                          label="Confirm password"
-                          type={showPassword ? 'text' : 'password'}
-                          value={passwordConfirm}
-                          onChange={setPasswordConfirm}
-                          autoComplete="new-password"
-                          hasSpellCheck={false}
-                          isRequired
+                          description={`Used for SSH and sudo. Minimum ${CLOUD_INIT_PASSWORD_MIN_LENGTH} characters.`}
                           width="100%"
                         />
                         <HStack gap={3} vAlign="center" wrap="wrap">
@@ -532,17 +512,18 @@ function CreateVmDialog({ state }) {
                 ) : null}
 
                 <FormSection title="Resources">
-                  <Grid columns={{ minWidth: 150, max: 2 }} gap={3}>
-                  <Selector
-                    label="Generation"
-                    value={generation}
-                    onChange={setGeneration}
-                    options={[
-                      { value: '2', label: 'Gen 2 (UEFI)' },
-                      { value: '1', label: 'Gen 1 (BIOS)' },
-                    ]}
-                    isDisabled={Boolean(selectedImage)}
-                  />
+                  <Grid columns={{ minWidth: 150, max: selectedImage ? 3 : 2 }} gap={3}>
+                  {selectedImage ? null : (
+                    <Selector
+                      label="Generation"
+                      value={generation}
+                      onChange={setGeneration}
+                      options={[
+                        { value: '2', label: 'Gen 2 (UEFI)' },
+                        { value: '1', label: 'Gen 1 (BIOS)' },
+                      ]}
+                    />
+                  )}
                   <NumberInput
                     label="vCPU"
                     value={cpuCount}
@@ -550,7 +531,6 @@ function CreateVmDialog({ state }) {
                     min={1}
                     max={hostLp || 240}
                     step={1}
-                    description={hostLp ? `Host has ${hostLp}` : undefined}
                   />
                   <NumberInput
                     label="Memory (MB)"
@@ -578,11 +558,6 @@ function CreateVmDialog({ state }) {
                     onChange={setSwitchName}
                     options={switchOptions}
                     isLoading={sw.loading && !sw.loaded}
-                    description={
-                      selectedImage
-                        ? 'The guest requests an IPv4 address with DHCP.'
-                        : 'Choose a switch, or leave the VM disconnected.'
-                    }
                   />
                   {sw.error ? (
                     <Banner
@@ -613,12 +588,6 @@ function CreateVmDialog({ state }) {
                     width="100%"
                   />
                 ) : null}
-
-                <Text type="supporting">
-                  {selectedImage
-                    ? 'The VM receives a per-VM cloud-init seed ISO. It is stored beside Images and removed with the VM.'
-                    : 'VM configuration and virtual disk use the host default storage.'}
-                </Text>
 
                 <Collapsible
                   isOpen={isAdvancedOpen}

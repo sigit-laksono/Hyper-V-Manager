@@ -1,6 +1,6 @@
 // Preferensi mode terang/gelap disimpan lokal di browser; mengikuti sistem bila belum dipilih.
 const STORAGE_KEY = 'hv-theme-mode';
-const THEME_COLORS = { light: '#f5f7fa', dark: '#0b0d14' };
+const THEME_COLORS = { light: '#f1f2ec', dark: '#080907' };
 const listeners = new Set();
 
 function readStored() {

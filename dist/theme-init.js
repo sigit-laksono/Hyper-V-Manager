@@ -10,6 +10,6 @@
           : 'light';
     document.documentElement.setAttribute('data-theme', mode);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', mode === 'dark' ? '#0b0d14' : '#f5f7fa');
+    if (meta) meta.setAttribute('content', mode === 'dark' ? '#080907' : '#f1f2ec');
   } catch (e) {}
 })();

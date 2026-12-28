@@ -42,3 +42,16 @@ export function storageUsedPct(volume) {
   const used = Number.isFinite(usedRaw) ? Math.min(total, Math.max(0, usedRaw)) : total - free;
   return clampPct((used / total) * 100);
 }
+
+/**
+ * Sisa ruang bebas volume dalam byte; `used` diutamakan bila tersedia.
+ */
+export function storageFreeBytes(volume) {
+  const total = Math.max(0, finite(volume?.total, 0));
+  if (total <= 0) return 0;
+  const usedRaw = Number(volume?.used);
+  const used = Number.isFinite(usedRaw)
+    ? Math.min(total, Math.max(0, usedRaw))
+    : total - Math.min(total, Math.max(0, finite(volume?.free, 0)));
+  return Math.max(0, total - used);
+}

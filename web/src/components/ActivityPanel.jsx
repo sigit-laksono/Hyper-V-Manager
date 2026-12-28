@@ -4,7 +4,6 @@ import { Card } from '@astryxdesign/core/Card';
 import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
-import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Text } from '@astryxdesign/core/Text';
 import {
   Camera,
@@ -40,22 +39,6 @@ const ACTION_ICON = {
   'vm.create': Server,
   'vm.delete': Trash2,
 };
-
-const ACTIVITY_FILTERS = [
-  { value: 'all', label: 'All' },
-  { value: 'vm', label: 'VM' },
-  { value: 'auth', label: 'Login' },
-  { value: 'error', label: 'Error' },
-];
-
-function matchActivityFilter(entry, filter) {
-  if (filter === 'all') return true;
-  const action = String(entry.action || '');
-  if (filter === 'auth') return action.startsWith('auth.');
-  if (filter === 'vm') return action.startsWith('vm.') || action.startsWith('checkpoint.');
-  if (filter === 'error') return entry.result === 'error';
-  return true;
-}
 
 function csvCell(value) {
   const s = value == null ? '' : String(value);
@@ -161,7 +144,7 @@ function activityView(entry) {
   return { Icon, text, isError };
 }
 
-const PAGE_SIZE = 12;
+const PAGE_SIZE = 4;
 
 export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = [] }) {
   const entries = useMemo(() => (Array.isArray(list) ? list : []), [list]);
@@ -169,25 +152,15 @@ export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = []
     () => new Map((Array.isArray(hosts) ? hosts : []).map((h) => [h.id, h.name])),
     [hosts],
   );
-  const [filter, setFilter] = useState('all');
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const visible = useMemo(
-    () => (filter === 'all' ? entries : entries.filter((entry) => matchActivityFilter(entry, filter))),
-    [entries, filter],
-  );
-  const shown = visible.slice(0, limit);
-
-  function changeFilter(value) {
-    setFilter(value);
-    setLimit(PAGE_SIZE);
-  }
+  const shown = entries.slice(0, limit);
 
   return (
-    <Card className="activity-panel" padding={5}>
+    <Card className="activity-panel panel-card" padding={5}>
       <VStack gap={4}>
         <HStack gap={2} vAlign="center" hAlign="between">
           <Text as="h2" weight="medium" className="section-title">
-            Activity
+            Recent activity
           </Text>
           <DropdownMenu
             button={{
@@ -196,8 +169,8 @@ export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = []
               icon: <Download size={16} />,
               variant: 'ghost',
               size: 'sm',
-              tooltip: 'Download shown activity',
-              isDisabled: !visible.length,
+              tooltip: 'Download activity',
+              isDisabled: !entries.length,
             }}
             placement="below"
             alignment="end"
@@ -205,34 +178,19 @@ export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = []
               {
                 label: 'Download CSV',
                 icon: <FileSpreadsheet size={16} />,
-                onClick: () => exportActivity(visible, 'csv'),
+                onClick: () => exportActivity(entries, 'csv'),
               },
               {
                 label: 'Download JSON',
                 icon: <FileJson size={16} />,
-                onClick: () => exportActivity(visible, 'json'),
+                onClick: () => exportActivity(entries, 'json'),
               },
             ]}
           />
         </HStack>
-        <SegmentedControl
-          label="Activity filter"
-          value={filter}
-          onChange={changeFilter}
-          size="sm"
-          layout="fill"
-        >
-          {ACTIVITY_FILTERS.map((item) => (
-            <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
-          ))}
-        </SegmentedControl>
         {!entries.length ? (
           <Text type="supporting" className="activity-empty">
             No activity yet.
-          </Text>
-        ) : !visible.length ? (
-          <Text type="supporting" className="activity-empty">
-            No activity for this filter.
           </Text>
         ) : (
           <VStack gap={2}>
@@ -284,9 +242,9 @@ export const ActivityPanel = memo(function ActivityPanel({ list = [], hosts = []
                 );
               })}
             </List>
-            {visible.length > shown.length ? (
+            {entries.length > shown.length ? (
               <Button
-                label={`Show more (${visible.length - shown.length})`}
+                label={`Show more (${entries.length - shown.length})`}
                 variant="ghost"
                 size="sm"
                 width="100%"

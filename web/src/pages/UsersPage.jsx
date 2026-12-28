@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
+import { Avatar } from '@astryxdesign/core/Avatar';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -10,7 +11,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Layout, LayoutContent, LayoutFooter, HStack, VStack } from '@astryxdesign/core/Layout';
 import { Selector } from '@astryxdesign/core/Selector';
-import { Spinner } from '@astryxdesign/core/Spinner';
+import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { pixel, proportional, Table } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -26,13 +27,6 @@ const USER_ROLE_OPTIONS = [
   { value: 'admin', label: 'Administrator', description: 'Full access' },
   { value: 'viewer', label: 'Viewer', description: 'Read-only' },
 ];
-
-function formatDate(value) {
-  if (!value) return '-';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
-}
 
 async function copyToClipboard(text) {
   try {
@@ -339,9 +333,10 @@ export default function UsersPage() {
     {
       key: 'username',
       header: 'Username',
-      width: proportional(3, { minWidth: 160 }),
+      width: proportional(3, { minWidth: 180 }),
       renderCell: (user) => (
         <HStack gap={2} vAlign="center" wrap="nowrap">
+          <Avatar name={user.username || '?'} size="sm" />
           <Text as="span" weight="medium" maxLines={1}>
             {user.username}
           </Text>
@@ -356,7 +351,7 @@ export default function UsersPage() {
     {
       key: 'role',
       header: 'Role',
-      width: pixel(200),
+      width: pixel(180),
       renderCell: (user) => {
         const isLastAdmin = user.role === 'admin' && adminCount <= 1;
         return (
@@ -373,16 +368,6 @@ export default function UsersPage() {
           />
         );
       },
-    },
-    {
-      key: 'createdAt',
-      header: 'Created',
-      width: proportional(2, { minWidth: 170 }),
-      renderCell: (user) => (
-        <Text as="span" type="supporting" maxLines={1}>
-          {formatDate(user.createdAt)}
-        </Text>
-      ),
     },
     {
       key: 'actions',
@@ -444,7 +429,7 @@ export default function UsersPage() {
   return (
     <VStack gap={5}>
       <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap">
-        <Heading level={1}>User management</Heading>
+        <Heading level={1}>Users</Heading>
         <HStack gap={2} vAlign="center">
           <IconButton
             label="Reload"
@@ -488,17 +473,26 @@ export default function UsersPage() {
       ) : null}
 
       {loading && users.length === 0 ? (
-        <HStack gap={2} vAlign="center">
-          <Spinner size="sm" aria-label="Loading users" />
-          <Text type="supporting">Loading users…</Text>
-        </HStack>
+        <Card padding={5} className="users-table-card">
+          <VStack gap={4} className="users-skeleton" aria-label="Loading users">
+            {[0, 1, 2, 3].map((i) => (
+              <HStack key={i} gap={3} vAlign="center">
+                <Skeleton width={28} height={28} radius={9999} index={i} />
+                <Skeleton width={140} height={14} index={i + 1} />
+                <HStack className="users-skeleton-role">
+                  <Skeleton width={180} height={28} radius={2} index={i + 2} />
+                </HStack>
+              </HStack>
+            ))}
+          </VStack>
+        </Card>
       ) : (
         <Card padding={0} className="users-table-card">
           <Table
             data={users}
             columns={columns}
             idKey="username"
-            density="compact"
+            density="balanced"
             hasHover
             emptyState={
               <EmptyState

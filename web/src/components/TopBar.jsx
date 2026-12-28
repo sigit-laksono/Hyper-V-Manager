@@ -7,15 +7,15 @@ import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
-import { TopNav, TopNavHeading } from '@astryxdesign/core/TopNav';
+import { TopNav, TopNavHeading, useTopNavRenderMode } from '@astryxdesign/core/TopNav';
 import { KeyRound, LogOut, MoreVertical, Users } from 'lucide-react';
 import { ROLE_LABELS } from '../constants.js';
 import { pageHash } from '../navigation.js';
 import { store } from '../store.js';
+import BrandMark from './BrandMark.jsx';
 import { useStoreSelector } from './useStoreState.js';
-import ThemeToggle from './ThemeToggle.jsx';
 
-const EMPTY_USERS = [];
+const EMPTY_LIST = [];
 
 const CONN = {
   online: { variant: 'success', label: 'Connected', dot: 'Online' },
@@ -23,40 +23,32 @@ const CONN = {
   offline: { variant: 'error', label: 'Disconnected', dot: 'Disconnected' },
 };
 
-const selectSubtitle = (state) => {
+const selectHostPill = (state) => {
   const host = state.state.host;
-  const multi = state.hosts.length > 1;
-  const hostMeta = state.hosts.find((h) => h.id === state.selectedHostId) || null;
-  if (host) {
-    const computerName = host.computerName || 'Host';
-    const os = host.osCaption || 'Hyper-V';
-    if (multi && hostMeta && hostMeta.name === computerName) return `${hostMeta.name} - ${os}`;
-    const prefix = multi && hostMeta ? `${hostMeta.name} - ` : '';
-    return `${prefix}${computerName} - ${os}`;
-  }
-  const prefix = multi && hostMeta ? `${hostMeta.name} - ` : '';
-  if (state.state.agentError) return `${prefix}Hyper-V host disconnected`;
-  return `${prefix}Connecting to host`;
+  const meta = state.hosts.find((h) => h.id === state.selectedHostId) || null;
+  const name = host?.computerName || meta?.name || 'Hyper-V host';
+  const status = state.state.agentError ? 'error' : state.state.agentOk ? 'success' : 'warning';
+  return { name, status };
 };
 
 const selectOnline = (state) => Number(state.presence?.online) || 0;
-const selectOnlineUsers = (state) => state.presence?.users || EMPTY_USERS;
-const selectHosts = (state) => state.hosts || EMPTY_USERS;
+const selectOnlineUsers = (state) => state.presence?.users || EMPTY_LIST;
+const selectHosts = (state) => state.hosts || EMPTY_LIST;
 const selectSelectedHostId = (state) => state.selectedHostId || '';
-
 const selectConn = (state) => state.conn;
 const selectMe = (state) => state.me;
 
 export default memo(function TopBar() {
-  const subtitle = useStoreSelector(selectSubtitle);
+  const hostPill = useStoreSelector(selectHostPill);
   const online = useStoreSelector(selectOnline);
   const onlineUsers = useStoreSelector(selectOnlineUsers);
   const hosts = useStoreSelector(selectHosts);
   const selectedHostId = useStoreSelector(selectSelectedHostId);
   const connKey = useStoreSelector(selectConn);
   const me = useStoreSelector(selectMe);
+  const renderMode = useTopNavRenderMode();
   const conn = CONN[connKey] || CONN.connecting;
-  const selectedHost = hosts.find((h) => h.id === selectedHostId) || null;
+  const isCompact = renderMode !== 'default';
   const hostOptions = hosts.map((h) => ({
     value: h.id,
     label: `${h.name}${h.agentOk ? '' : ' (offline)'}`,
@@ -64,18 +56,32 @@ export default memo(function TopBar() {
 
   return (
     <TopNav
+      className="app-topbar"
       label="App navigation"
       heading={
-        <TopNavHeading
-          heading="HyperV Web Manager"
-          subheading={subtitle}
-          headingHref={pageHash('dashboard')}
-        />
+        isCompact ? (
+          <TopNavHeading
+            logo={<BrandMark size={26} />}
+            heading="HyperV"
+            subheading={hostPill.name}
+            headingHref={pageHash('dashboard')}
+          />
+        ) : undefined
       }
       endContent={
-        <HStack gap={4} vAlign="center" className="topbar-end">
-          {hosts.length > 1 ? (
-            <HStack gap={2} vAlign="center" className="topbar-host">
+        <HStack gap={3} vAlign="center" className="topbar-end">
+          <HStack gap={2} vAlign="center" className="host-pill">
+            <StatusDot
+              variant={hostPill.status}
+              label={
+                hostPill.status === 'success'
+                  ? 'Host connected'
+                  : hostPill.status === 'error'
+                    ? 'Host disconnected'
+                    : 'Host connecting'
+              }
+            />
+            {hosts.length > 1 ? (
               <Selector
                 label="Select Hyper-V host"
                 isLabelHidden
@@ -83,16 +89,16 @@ export default memo(function TopBar() {
                 onChange={(value) => store.selectHost(value)}
                 options={hostOptions}
                 size="sm"
-                width={180}
+                width={160}
+                className="host-pill-selector"
               />
-              {selectedHost ? (
-                <StatusDot
-                  variant={selectedHost.agentOk ? 'success' : 'error'}
-                  label={selectedHost.agentOk ? 'Host connected' : 'Host disconnected'}
-                />
-              ) : null}
-            </HStack>
-          ) : null}
+            ) : (
+              <Text as="span" weight="medium" className="host-pill-name" maxLines={1}>
+                {hostPill.name}
+              </Text>
+            )}
+          </HStack>
+
           <Popover
             label="Online users"
             placement="below"
@@ -140,19 +146,12 @@ export default memo(function TopBar() {
             </Text>
           </HStack>
 
-          <ThemeToggle />
-
           {me ? (
-            <HStack gap={3} vAlign="center" className="user-menu">
+            <HStack gap={2} vAlign="center" className="user-pill">
+              <Text as="span" weight="medium" className="topbar-user-name" maxLines={1}>
+                {me.username}
+              </Text>
               <Avatar name={me.username || '?'} size="sm" />
-              <VStack gap={0} className="user-info">
-                <Text weight="medium" className="user-name">
-                  {me.username}
-                </Text>
-                <Text type="supporting" className="user-role">
-                  {ROLE_LABELS[me.role] || me.role}
-                </Text>
-              </VStack>
               <DropdownMenu
                 button={{
                   label: 'User menu',

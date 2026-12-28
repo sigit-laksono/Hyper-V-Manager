@@ -10,6 +10,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { Eye, EyeOff, Lock, LockOpen } from 'lucide-react';
 import { store } from '../store.js';
 import { useStoreState } from './useStoreState.js';
+import BrandMark from './BrandMark.jsx';
 import ThemeToggle from './ThemeToggle.jsx';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -37,91 +38,108 @@ export default function LoginScreen() {
   }
 
   return (
-    <VStack className="login-shell" gap={6} hAlign="center" vAlign="center">
+    <VStack className="login-shell" gap={0} hAlign="center" vAlign="center">
       <ThemeToggle className="login-theme-toggle" />
 
-      <Card className="login-card" padding={8} elevation="low">
-        <VStack gap={6}>
-          <VStack gap={1}>
-            <Text as="span" type="supporting" className="login-wordmark">
-              HyperV Web Manager
-            </Text>
-            <Heading level={1} className="login-form-title">
-              Sign in
-            </Heading>
+      <Card className="login-frame" padding={0} elevation="low">
+        <HStack className="login-layout">
+          <VStack className="login-brand-pane" gap={6}>
+            <HStack gap={2} vAlign="center">
+              <BrandMark size={36} />
+              <VStack gap={0}>
+                <Text as="span" weight="semibold" className="login-brand-name">
+                  HyperV
+                </Text>
+                <Text as="span" type="supporting" className="login-brand-sub">
+                  Web Manager
+                </Text>
+              </VStack>
+            </HStack>
+
+            <VStack className="login-brand-copy" vAlign="center">
+              <Text as="p" type="display-2" className="login-brand-title">
+                Your Hyper-V host,{' '}
+                <Text as="span" type="inherit" className="login-brand-accent">
+                  under control.
+                </Text>
+              </Text>
+            </VStack>
           </VStack>
 
-          {state.loginError ? (
-            <Banner status="error" title={state.loginError} />
-          ) : state.loginInfo ? (
-            <Banner status="info" title={state.loginInfo} />
-          ) : null}
+          <VStack className="login-form-pane" gap={6}>
+            <VStack gap={5}>
+              <Heading level={1} className="login-form-title">
+                Sign in
+              </Heading>
 
-          <form className="login-form" onSubmit={handleSubmit} noValidate>
-            <VStack gap={4}>
-              <TextInput
-                ref={usernameRef}
-                label="Username"
-                value={username}
-                onChange={setUsername}
-                autoComplete="username"
-                autoCapitalize="none"
-                hasSpellCheck={false}
-                width="100%"
-                isDisabled={state.loggingIn}
-              />
-              <Stack className="password-field" width="100%">
-                <TextInput
-                  ref={passwordRef}
-                  label="Password"
-                  type={showPw ? 'text' : 'password'}
-                  value={password}
-                  onChange={setPassword}
-                  autoComplete="current-password"
-                  width="100%"
-                  controlClassName="password-control"
-                  isDisabled={state.loggingIn}
-                />
-                <IconButton
-                  className="password-toggle"
-                  label={showPw ? 'Hide password' : 'Show password'}
-                  tooltip={showPw ? 'Hide password' : 'Show password'}
-                  icon={showPw ? <EyeOff size={16} /> : <Eye size={16} />}
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setShowPw((v) => !v)}
-                />
-              </Stack>
-              <Button
-                type="submit"
-                label="Sign in"
-                variant="primary"
-                size="lg"
-                isLoading={state.loggingIn}
-                isDisabled={state.loggingIn}
-                width="100%"
-              />
+              {state.loginError ? (
+                <Banner status="error" title={state.loginError} />
+              ) : state.loginInfo ? (
+                <Banner status="info" title={state.loginInfo} />
+              ) : null}
+
+              <form className="login-form" onSubmit={handleSubmit} noValidate>
+                <VStack gap={4}>
+                  <TextInput
+                    ref={usernameRef}
+                    label="Username"
+                    value={username}
+                    onChange={setUsername}
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    hasSpellCheck={false}
+                    width="100%"
+                    isDisabled={state.loggingIn}
+                  />
+                  <Stack className="password-field" width="100%">
+                    <TextInput
+                      ref={passwordRef}
+                      label="Password"
+                      type={showPw ? 'text' : 'password'}
+                      value={password}
+                      onChange={setPassword}
+                      autoComplete="current-password"
+                      width="100%"
+                      controlClassName="password-control"
+                      isDisabled={state.loggingIn}
+                    />
+                    <IconButton
+                      className="password-toggle"
+                      label={showPw ? 'Hide password' : 'Show password'}
+                      tooltip={showPw ? 'Hide password' : 'Show password'}
+                      icon={showPw ? <EyeOff size={16} /> : <Eye size={16} />}
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowPw((v) => !v)}
+                    />
+                  </Stack>
+                  <Button
+                    type="submit"
+                    label="Sign in"
+                    variant="primary"
+                    size="lg"
+                    isLoading={state.loggingIn}
+                    isDisabled={state.loggingIn}
+                    width="100%"
+                  />
+                </VStack>
+              </form>
             </VStack>
-          </form>
-        </VStack>
-      </Card>
 
-      <HStack as="footer" gap={2} vAlign="center" className="login-footer">
-        {isInsecure ? <LockOpen size={14} /> : <Lock size={14} />}
-        <Text as="span" type="supporting" className="mono">
-          {location.host}
-        </Text>
-        {isInsecure ? (
-          <Text as="span" type="supporting">
-            · Unencrypted HTTP
-          </Text>
-        ) : null}
-        {state.version ? (
-          <Text as="span" type="supporting" className="mono">
-            {`· v${state.version}`}
-          </Text>
-        ) : null}
-      </HStack>
+            <HStack as="footer" gap={2} vAlign="center" wrap="wrap" className="login-footer">
+              {isInsecure ? <LockOpen size={14} /> : <Lock size={14} />}
+              <Text as="span" type="supporting" className="mono">
+                {location.host}
+              </Text>
+              {isInsecure ? (
+                <Text as="span" type="supporting" className="login-insecure">
+                  · Unencrypted HTTP
+                </Text>
+              ) : null}
+            </HStack>
+          </VStack>
+        </HStack>
+      </Card>
     </VStack>
   );
 }

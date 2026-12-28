@@ -30,6 +30,8 @@ test('normalizeSnapshot mengisi default dan menormalkan host, VM, serta adapter'
         memoryAssigned: '1073741824',
         dynamicMemoryEnabled: 1,
         uptimeMs: '12345',
+        guestOs: 'Windows Server 2022',
+        guestOsType: 'windows',
         adapters: [
           {
             name: 'Ethernet',
@@ -57,6 +59,8 @@ test('normalizeSnapshot mengisi default dan menormalkan host, VM, serta adapter'
   assert.equal(vm.memoryAssigned, 1073741824);
   assert.equal(vm.dynamicMemoryEnabled, true);
   assert.equal(vm.processorCount, 0);
+  assert.equal(vm.guestOs, 'Windows Server 2022');
+  assert.equal(vm.guestOsType, 'windows');
   assert.equal(vm.adapters.length, 2);
   assert.deepEqual(vm.adapters[0], {
     name: 'Ethernet',
@@ -68,6 +72,8 @@ test('normalizeSnapshot mengisi default dan menormalkan host, VM, serta adapter'
   });
   assert.deepEqual(vm.adapters[1].ipAddresses, ['10.0.0.6', '7']);
   assert.equal(minimal.state, 'Unknown');
+  assert.equal(minimal.guestOs, '');
+  assert.equal(minimal.guestOsType, '');
   assert.deepEqual(minimal.adapters, []);
 });
 

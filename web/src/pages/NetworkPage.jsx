@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -11,17 +11,30 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Layout, LayoutContent, LayoutFooter, HStack, VStack } from '@astryxdesign/core/Layout';
 import { Selector } from '@astryxdesign/core/Selector';
-import { Spinner } from '@astryxdesign/core/Spinner';
+import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { pixel, proportional, Table } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Ellipsis, Network, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Ellipsis,
+  Globe,
+  Lock,
+  Network,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../api.js';
 import { store } from '../store.js';
 import { useStoreSelector } from '../components/useStoreState.js';
 
+const EMPTY_LIST = [];
+const EMPTY_VALUE = '—';
+
 const selectHostId = (state) => state.selectedHostId || state.state?.hostId || 'local';
 const selectRole = (state) => state.me?.role || '';
+const selectVms = (state) => state.state.vms || EMPTY_LIST;
 
 const SWITCH_TYPE_OPTIONS = [
   { value: 'External', label: 'External', description: 'Bound to a physical adapter' },
@@ -33,6 +46,12 @@ const SWITCH_TYPE_LABELS = {
   External: 'External',
   Internal: 'Internal',
   Private: 'Private',
+};
+
+const SWITCH_TYPE_ICONS = {
+  External: Globe,
+  Internal: Network,
+  Private: Lock,
 };
 
 const NAME_HINT = 'No \\ / : * ? " < > | characters';
@@ -168,9 +187,10 @@ function CreateSwitchDialog({ adapters, adaptersLoading, busy, error, onClose, o
             isDisabled={busy}
           />
           <CheckboxInput
-            label="Share with the host (management OS)"
+            label="Allow host access"
             value={allowManagementOS}
             onChange={setAllowManagementOS}
+            description="The host keeps network access through this adapter."
             isDisabled={busy}
           />
         </>
@@ -220,10 +240,12 @@ function EditSwitchDialog({ item, adapters, busy, error, onClose, onSubmit }) {
     onSubmit(patch);
   }
 
+  const typeLabel = SWITCH_TYPE_LABELS[item.switchType] || item.switchType || '-';
+
   return (
     <SwitchDialog
       title="Edit switch"
-      subtitle={item.name}
+      subtitle={`${item.name} · ${typeLabel}`}
       formId="edit-switch-form"
       submitLabel="Save changes"
       busy={busy}
@@ -243,17 +265,6 @@ function EditSwitchDialog({ item, adapters, busy, error, onClose, onSubmit }) {
         isDisabled={busy}
         width="100%"
       />
-      <Selector
-        label="Type"
-        value={item.switchType}
-        options={
-          SWITCH_TYPE_LABELS[item.switchType]
-            ? SWITCH_TYPE_OPTIONS
-            : [{ value: item.switchType, label: item.switchType || '-' }]
-        }
-        isDisabled
-        disabledMessage="The switch type can't be changed."
-      />
       {isExternal ? (
         <>
           <Selector
@@ -266,9 +277,10 @@ function EditSwitchDialog({ item, adapters, busy, error, onClose, onSubmit }) {
             isDisabled={busy}
           />
           <CheckboxInput
-            label="Share with the host (management OS)"
+            label="Allow host access"
             value={allowManagementOS}
             onChange={setAllowManagementOS}
+            description="The host keeps network access through this adapter."
             isDisabled={busy}
           />
         </>
@@ -291,7 +303,28 @@ function EditSwitchDialog({ item, adapters, busy, error, onClose, onSubmit }) {
 export default function NetworkPage() {
   const hostId = useStoreSelector(selectHostId);
   const role = useStoreSelector(selectRole);
+  const vms = useStoreSelector(selectVms);
   const isAdmin = role === 'admin';
+
+  const vmCounts = useMemo(() => {
+    const counts = new Map();
+    for (const vm of vms || []) {
+      const adapters = Array.isArray(vm.adapters) ? vm.adapters : [];
+      const seen = new Set();
+      for (const adapter of adapters) {
+        const key = String(adapter?.switchName || '').trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        if (!counts.has(key)) counts.set(key, new Set());
+        counts.get(key).add(vm.name);
+      }
+    }
+    return counts;
+  }, [vms]);
+
+  function switchVmCount(name) {
+    return vmCounts.get(String(name || '').trim().toLowerCase())?.size || 0;
+  }
 
   const [switches, setSwitches] = useState([]);
   const [adapters, setAdapters] = useState([]);
@@ -415,7 +448,7 @@ export default function NetworkPage() {
     {
       key: 'name',
       header: 'Name',
-      width: proportional(3, { minWidth: 180 }),
+      width: proportional(3, { minWidth: 200 }),
       renderCell: (sw) => (
         <VStack gap={0}>
           <Text as="span" weight="medium" maxLines={1}>
@@ -432,30 +465,59 @@ export default function NetworkPage() {
     {
       key: 'switchType',
       header: 'Type',
-      width: pixel(110),
-      renderCell: (sw) => (
-        <Text as="span">{SWITCH_TYPE_LABELS[sw.switchType] || sw.switchType || '-'}</Text>
-      ),
+      width: pixel(130),
+      renderCell: (sw) => {
+        const TypeIcon = SWITCH_TYPE_ICONS[sw.switchType] || null;
+        return (
+          <HStack gap={2} vAlign="center" className="switch-type-cell">
+            {TypeIcon ? <TypeIcon size={16} aria-hidden="true" className="switch-type-icon" /> : null}
+            <Text as="span">{SWITCH_TYPE_LABELS[sw.switchType] || sw.switchType || EMPTY_VALUE}</Text>
+          </HStack>
+        );
+      },
     },
     {
       key: 'netAdapter',
       header: 'Physical adapter',
-      width: proportional(4, { minWidth: 200 }),
-      renderCell: (sw) => (
-        <Text as="span" type="supporting" maxLines={1}>
-          {sw.netAdapter || '-'}
-        </Text>
-      ),
+      width: proportional(4, { minWidth: 220 }),
+      renderCell: (sw) => {
+        if (!sw.netAdapter) {
+          return (
+            <Text as="span" type="supporting">
+              {EMPTY_VALUE}
+            </Text>
+          );
+        }
+        return (
+          <VStack gap={0}>
+            <Text as="span" maxLines={1}>
+              {sw.netAdapter}
+            </Text>
+            {sw.switchType === 'External' ? (
+              <Text as="span" type="supporting">
+                {sw.allowManagementOS ? 'Shared' : 'Not shared'}
+              </Text>
+            ) : null}
+          </VStack>
+        );
+      },
     },
     {
-      key: 'allowManagementOS',
-      header: 'Host access',
-      width: pixel(120),
-      renderCell: (sw) => (
-        <Text as="span" type="supporting">
-          {sw.switchType === 'External' ? (sw.allowManagementOS ? 'Shared' : 'Not shared') : '-'}
-        </Text>
-      ),
+      key: 'vms',
+      header: 'VMs',
+      width: pixel(84),
+      renderCell: (sw) => {
+        const count = switchVmCount(sw.name);
+        return count > 0 ? (
+          <Text as="span" weight="medium" className="mono">
+            {count}
+          </Text>
+        ) : (
+          <Text as="span" type="supporting">
+            {EMPTY_VALUE}
+          </Text>
+        );
+      },
     },
   ];
 
@@ -500,6 +562,15 @@ export default function NetworkPage() {
       ),
     });
   }
+
+  const deleteVmCount = confirmDelete ? switchVmCount(confirmDelete.name) : 0;
+  const deleteDescription = !confirmDelete
+    ? ''
+    : deleteVmCount > 0
+      ? `'${confirmDelete.name}' is used by ${deleteVmCount} VM${
+          deleteVmCount === 1 ? '' : 's'
+        }. Disconnect ${deleteVmCount === 1 ? 'its adapter' : 'their adapters'} first.`
+      : `'${confirmDelete.name}' will be removed from the host.`;
 
   return (
     <VStack gap={5}>
@@ -550,17 +621,25 @@ export default function NetworkPage() {
       ) : null}
 
       {loading && switches.length === 0 ? (
-        <HStack gap={2} vAlign="center">
-          <Spinner size="sm" aria-label="Loading virtual switches" />
-          <Text type="supporting">Loading virtual switches…</Text>
-        </HStack>
+        <Card padding={5} className="network-table-card">
+          <VStack gap={4} className="network-skeleton">
+            {[0, 1, 2, 3].map((i) => (
+              <HStack key={i} gap={4} vAlign="center">
+                <Skeleton width="32%" height={14} index={i} />
+                <Skeleton width={72} height={12} index={i + 1} />
+                <Skeleton width="30%" height={12} index={i + 2} />
+                <Skeleton width={32} height={12} index={i + 3} />
+              </HStack>
+            ))}
+          </VStack>
+        </Card>
       ) : (
-        <Card padding={0} className="users-table-card">
+        <Card padding={0} className="network-table-card">
           <Table
             data={switches}
             columns={columns}
             idKey="name"
-            density="compact"
+            density="balanced"
             hasHover
             emptyState={
               <EmptyState
@@ -627,7 +706,7 @@ export default function NetworkPage() {
             if (!open && busy !== 'delete') setConfirmDelete(null);
           }}
           title="Delete switch?"
-          description={`'${confirmDelete.name}' will be removed from the host. Disconnect any VM adapters that use it first.`}
+          description={deleteDescription}
           actionLabel="Delete"
           actionVariant="destructive"
           isActionLoading={busy === 'delete'}

@@ -712,7 +712,7 @@ function VmDetailContent({ state }) {
               close();
             }}
           >
-            Virtual Machine
+            Virtual machines
           </BreadcrumbItem>
           <BreadcrumbItem isCurrent>{displayName}</BreadcrumbItem>
         </Breadcrumbs>
