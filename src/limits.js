@@ -13,6 +13,7 @@ export const STORAGE_PATH_MAX_LENGTH = 500;
 // Root storage dibatasi lebih pendek karena subfolder ditambahkan di belakangnya.
 export const STORAGE_ROOT_MAX_LENGTH = 400;
 export const IMAGE_ID_MAX_LENGTH = 160;
+export const STORAGE_LABEL_MAX_LENGTH = 32;
 export const CLOUD_INIT_HOSTNAME_MAX_LENGTH = 63;
 export const CLOUD_INIT_USERNAME_MAX_LENGTH = 32;
 export const CLOUD_INIT_PASSWORD_MIN_LENGTH = 8;
@@ -59,6 +60,7 @@ export const LIMITS = Object.freeze({
   STORAGE_PATH_MAX_LENGTH,
   STORAGE_ROOT_MAX_LENGTH,
   IMAGE_ID_MAX_LENGTH,
+  STORAGE_LABEL_MAX_LENGTH,
   CLOUD_INIT_HOSTNAME_MAX_LENGTH,
   CLOUD_INIT_USERNAME_MAX_LENGTH,
   CLOUD_INIT_PASSWORD_MIN_LENGTH,

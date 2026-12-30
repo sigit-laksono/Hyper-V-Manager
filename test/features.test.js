@@ -59,6 +59,10 @@ function makeService(vms, initialSwitches = []) {
       calls.push(['resizeDisk', name, disk]);
       return { message: 'resized', vmName: name };
     },
+    async makeDiskStandalone(name, disk) {
+      calls.push(['makeDiskStandalone', name, disk]);
+      return { message: 'standalone', vmName: name };
+    },
     async switches() {
       return switches.map((item) => ({ ...item }));
     },
@@ -259,6 +263,39 @@ test('Manager.resizeDisk mensyaratkan VM Off lalu memanggil service, lock, dan a
   }
 });
 
+test('Manager.makeDiskStandalone mensyaratkan VM Off, memvalidasi disk, lalu mencatat audit', async () => {
+  const service = makeService([
+    { name: 'Off-1', state: 'Off', generation: 2 },
+    { name: 'Run-1', state: 'Running', generation: 2 },
+  ]);
+  const audit = makeAudit();
+  const manager = new Manager({ service, audit, config: { pollIntervalMs: 60000 } });
+  await manager.poll();
+  const disk = { controllerType: 'scsi', controllerNumber: 0, controllerLocation: 0 };
+  try {
+    await assert.rejects(
+      manager.makeDiskStandalone('Run-1', disk, admin, '127.0.0.1'),
+      (err) => err instanceof UserError && err.status === 409,
+    );
+    await assert.rejects(
+      manager.makeDiskStandalone('Off-1', { controllerType: 'NVME', controllerNumber: 0, controllerLocation: 0 }, admin, '127.0.0.1'),
+      (err) => err instanceof UserError && err.status === 400,
+    );
+    assert.equal(service.calls.length, 0);
+    const result = await manager.makeDiskStandalone('off-1', disk, admin, '127.0.0.1');
+    assert.equal(result.ok, true);
+    assert.deepEqual(service.calls[0], [
+      'makeDiskStandalone',
+      'Off-1',
+      { controllerType: 'SCSI', controllerNumber: 0, controllerLocation: 0 },
+    ]);
+    assert.equal(audit.entries.at(-1).action, 'vm.make-standalone');
+    assert.equal(audit.entries.at(-1).result, 'ok');
+    assert.equal(manager.locks.size, 0);
+  } finally {
+    manager.stop();
+  }
+});
 test('Manager mengelola virtual switch dan mencatat audit', async () => {
   const service = makeService([{ name: 'Vm-1', state: 'Off', generation: 2 }]);
   const audit = makeAudit();

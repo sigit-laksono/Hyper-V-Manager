@@ -125,6 +125,8 @@ export function normalizeImageCatalog(data) {
       sizeBytes: Math.max(0, num(image?.sizeBytes)),
       diskSizeGB: Math.max(0, num(image?.diskSizeGB)),
       updatedAt: image?.updatedAt ? String(image.updatedAt) : null,
+    isReadOnly: Boolean(image?.isReadOnly),
+    usedBy: toArray(image?.usedBy).map((vm) => String(vm ?? '').trim()).filter(Boolean),
     })),
   };
 }
@@ -171,6 +173,7 @@ export function normalizeDetails(data) {
       size: d?.size == null ? null : num(d.size),
       fileSize: d?.fileSize == null ? null : num(d.fileSize),
       vhdType: d?.vhdType == null ? null : String(d.vhdType),
+      parentPath: d?.parentPath ? String(d.parentPath) : null,
     })),
     dvdDrives: toArray(data?.dvdDrives).map((d) => ({
       controllerNumber: num(d?.controllerNumber),
@@ -813,6 +816,10 @@ export class HyperVService {
     return this.runOps({ op: 'resize-disk', vmName, ...disk }, 300000, { write: true });
   }
 
+  async makeDiskStandalone(vmName, disk) {
+    return this.runOps({ op: 'disk-make-standalone', vmName, ...disk }, 1800000, { write: true });
+  }
+
   async action(vmName, action) {
     return this.agent.request('action', { vmName, action }, 60000);
   }
@@ -836,9 +843,47 @@ export class HyperVService {
     return normalizeStorageSettings(data);
   }
 
-  async getImages() {
-    const data = await this.runOps({ op: 'image-list' }, 30000, { write: false });
+  async getImages(rootPath = '') {
+    const root = String(rootPath ?? '').trim();
+    const payload = root ? { op: 'image-list', rootPath: root } : { op: 'image-list' };
+    const data = await this.runOps(payload, 30000, { write: false });
     return normalizeImageCatalog(data);
+  }
+
+  async prepareStorageLocation(rootPath) {
+    const data = await this.runOps({ op: 'storage-location-prepare', rootPath }, 120000, { write: true });
+    return {
+      rootPath: String(data?.rootPath ?? rootPath ?? ''),
+      volume: data?.volume ? normalizeStorageVolume(data.volume) : null,
+    };
+  }
+
+  async getStorageLocationFacts(rootPaths) {
+    const roots = toArray(rootPaths).map((item) => String(item ?? ''));
+    const data = await this.runOps({ op: 'storage-location-facts', rootPaths: roots }, 30000, { write: false });
+    return toArray(data?.locations ?? data).map((item) => ({
+      rootPath: String(item?.rootPath ?? ''),
+      exists: Boolean(item?.exists),
+      volume: item?.volume ? normalizeStorageVolume(item.volume) : null,
+    }));
+  }
+
+  async getStorageLocationUsage(rootPath) {
+    const data = await this.runOps({ op: 'storage-location-usage', rootPath }, 60000, { write: false });
+    return {
+      vmNames: toArray(data?.vmNames)
+        .map((name) => String(name ?? '').trim())
+        .filter(Boolean),
+    };
+  }
+
+  async replicateImage({ imageId, sourceRoot, targetRoot }) {
+    const data = await this.runOps(
+      { op: 'image-replicate', imageId, sourceRoot, targetRoot },
+      1800000,
+      { write: true },
+    );
+    return { message: String(data?.message ?? '') };
   }
 
   async setStorageSettings(rootPath) {

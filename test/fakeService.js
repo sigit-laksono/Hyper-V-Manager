@@ -109,6 +109,9 @@ export class FakeVmService {
     this.seed = 0;
     this.checkpointSeq = 1;
     this.storageSettings = storageSettings(`D:\\Hyper-V\\${this.hostId}`);
+    this.extraImages = new Map();
+    this.preparedRoots = new Map();
+    this.lastCreateSpec = null;
     this.vms = new Map();
     for (const vm of seedVms(this.hostId)) {
       this.vms.set(vm.name.toLowerCase(), vm);
@@ -311,21 +314,83 @@ export class FakeVmService {
     return { ...this.storageSettings };
   }
 
-  async getImages() {
-    await this._delay();
+  _rootKey(rootPath) {
+    return String(rootPath || '').replace(/[\\/]+$/, '').toLowerCase();
+  }
+
+  _imagesFor(rootPath) {
+    const key = this._rootKey(rootPath);
+    if (!key || key === this._rootKey(this.storageSettings.rootPath)) {
+      const imagePath = this.storageSettings.imagePath;
+      return {
+        imagePath,
+        images: [
+          {
+            id: 'ubuntu-server-24.04-lts/disk.vhdx',
+            name: 'ubuntu-server-24.04-lts',
+            path: `${imagePath}\\ubuntu-server-24.04-lts\\disk.vhdx`,
+            sizeBytes: 6 * GB,
+            diskSizeGB: 60,
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          },
+          ...(this.extraImages.get(key || this._rootKey(this.storageSettings.rootPath)) || []),
+        ],
+      };
+    }
     return {
-      imagePath: this.storageSettings.imagePath,
-      images: [
-        {
-          id: 'ubuntu-server-24.04-lts/disk.vhdx',
-          name: 'ubuntu-server-24.04-lts',
-          path: `${this.storageSettings.imagePath}\\ubuntu-server-24.04-lts\\disk.vhdx`,
-          sizeBytes: 6 * GB,
-          diskSizeGB: 60,
-          updatedAt: '2026-01-01T00:00:00.000Z',
-        },
-      ],
+      imagePath: `${String(rootPath).replace(/[\\/]+$/, '')}\\Images`,
+      images: clone(this.extraImages.get(key) || []),
     };
+  }
+
+  async getImages(rootPath = '') {
+    await this._delay();
+    return this._imagesFor(rootPath);
+  }
+
+  async prepareStorageLocation(rootPath) {
+    await this._delay();
+    const root = String(rootPath || '').trim().replace(/[\\/]+$/, '');
+    if (!/^[A-Za-z]:/.test(root)) throw error('INVALID_INPUT', 'Folder root harus berupa path absolut.');
+    const letter = root[0].toUpperCase();
+    if (letter === 'E') throw error('INVALID_INPUT', 'Drive E: terlalu kecil untuk lokasi VM (minimal 10 GB).');
+    const volume = { name: `${letter}:`, label: 'Fake', total: 1000 * GB, free: 400 * GB, used: 600 * GB };
+    this.preparedRoots.set(this._rootKey(root), { rootPath: root, volume });
+    return { rootPath: root, volume };
+  }
+
+  async getStorageLocationFacts(rootPaths) {
+    await this._delay();
+    return (rootPaths || []).map((rootPath) => {
+      const found = this.preparedRoots.get(this._rootKey(rootPath));
+      return { rootPath, exists: Boolean(found), volume: found ? found.volume : null };
+    });
+  }
+
+  async getStorageLocationUsage(rootPath) {
+    await this._delay();
+    const key = this._rootKey(rootPath);
+    const vmNames = [...this.vms.values()]
+      .filter((vm) => vm.storageRoot && this._rootKey(vm.storageRoot) === key)
+      .map((vm) => vm.name);
+    return { vmNames };
+  }
+
+  async replicateImage({ imageId, sourceRoot, targetRoot }) {
+    await this._delay();
+    const source = this._imagesFor(sourceRoot).images.find((item) => item.id === imageId);
+    if (!source) throw error('NOT_FOUND', `Image '${imageId}' tidak ditemukan di folder Images.`);
+    const targetKey = this._rootKey(targetRoot);
+    if (this._imagesFor(targetRoot).images.some((item) => item.id === imageId)) {
+      throw error('CONFLICT', `Image '${source.name}' sudah ada di lokasi tujuan.`);
+    }
+    const list = this.extraImages.get(targetKey) || [];
+    list.push({
+      ...clone(source),
+      path: `${String(targetRoot).replace(/[\\/]+$/, '')}\\Images\\${imageId.replace(/\//g, '\\')}`,
+    });
+    this.extraImages.set(targetKey, list);
+    return { message: `Image '${source.name}' disalin ke '${targetRoot}'.` };
   }
 
   async setStorageSettings(rootPath) {
@@ -339,6 +404,7 @@ export class FakeVmService {
 
   async createVm(spec) {
     await this._delay();
+    this.lastCreateSpec = clone(spec);
     const key = String(spec.name || '').toLowerCase();
     if (this.vms.has(key)) throw error('CONFLICT', `A VM named '${spec.name}' already exists.`);
     const vm = {
@@ -377,6 +443,7 @@ export class FakeVmService {
       uptimeMs: 0,
       checkpoints: [],
       createdAt: new Date().toISOString(),
+      storageRoot: spec.locationRoot || '',
     };
     this.vms.set(key, vm);
     return { vmName: vm.name, message: `VM '${vm.name}' was created.` };

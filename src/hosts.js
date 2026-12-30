@@ -4,6 +4,7 @@ import { SCRIPTS_DIR, VERSION, normalizeHostConfigs, DEFAULT_HOST } from './conf
 import { Manager, UserError } from './manager.js';
 import { HyperVService, WinrmService } from './hyperv.js';
 import { SwitchNetworkService } from './switch-network.js';
+import { StorageLocationStore } from './storage-locations.js';
 
 /**
  * Registry daftar host dari konfigurasi. Bila config lama tidak punya `hosts`,
@@ -80,6 +81,8 @@ export class MultiHostManager extends EventEmitter {
     scriptsDir,
     switchNetwork = null,
     switchNetworkPath = null,
+    storageLocations = null,
+    storageLocationsPath = null,
     logger = console,
   } = {}) {
     super();
@@ -91,6 +94,12 @@ export class MultiHostManager extends EventEmitter {
     this.switchNetwork = null;
     this.switchNetworkLogger = logger;
     let localContext = null;
+    const locationStore =
+      storageLocations ||
+      new StorageLocationStore({
+        filePath: storageLocationsPath ? path.resolve(storageLocationsPath) : null,
+      });
+    this.storageLocations = locationStore;
 
     for (const hostConfig of this.registry.list()) {
       let service = pickInjectedService(services, hostConfig.id);
@@ -106,6 +115,7 @@ export class MultiHostManager extends EventEmitter {
         audit,
         config: hostConfigForManager,
         hostId: hostConfig.id,
+        storageLocations: locationStore,
       });
       manager.on('state', (state) => this.emit('state', state));
       manager.on('vmChanged', (vmName) =>

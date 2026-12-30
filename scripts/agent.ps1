@@ -500,6 +500,7 @@ function Get-VmDetails([string]$Name) {
     $size = $null
     $fileSize = $null
     $vhdType = $null
+    $parentPath = $null
     $exists = $false
     if ($d.Path -and (Test-Path -LiteralPath $d.Path)) {
       $exists = $true
@@ -508,6 +509,7 @@ function Get-VmDetails([string]$Name) {
         $size = [int64]$vhd.Size
         $fileSize = [int64]$vhd.FileSize
         $vhdType = $vhd.VhdType.ToString()
+        if ($vhd.ParentPath) { $parentPath = [string]$vhd.ParentPath }
       } catch {
         $vhdType = 'unknown'
       }
@@ -521,6 +523,7 @@ function Get-VmDetails([string]$Name) {
       size               = $size
       fileSize           = $fileSize
       vhdType            = $vhdType
+      parentPath         = $parentPath
     }
   })
 

@@ -143,11 +143,13 @@ async function main() {
     maxFiles: config.auditMaxFiles,
   });
   const switchNetworkPath = path.join(DATA_DIR, 'switch-network.json');
+  const storageLocationsPath = path.join(DATA_DIR, 'storage-locations.json');
   const manager = new MultiHostManager({
     config,
     audit,
     scriptsDir: SCRIPTS_DIR,
     switchNetworkPath,
+    storageLocationsPath,
   });
 
   console.log('');

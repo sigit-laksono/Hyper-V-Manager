@@ -37,6 +37,7 @@ import {
   MEMORY_MIN_MB,
   NOTES_MAX_LENGTH,
   SECURE_BOOT_TEMPLATES,
+  STORAGE_LABEL_MAX_LENGTH,
   STORAGE_PATH_MAX_LENGTH,
   STORAGE_ROOT_MAX_LENGTH,
   SWITCH_NAME_MAX_LENGTH,
@@ -59,8 +60,20 @@ import {
   unsupportedNat,
 } from './switch-network.js';
 
+import {
+  StorageLocationStore,
+  pathKey,
+  rootsOverlap,
+  storageLocationPaths,
+} from './storage-locations.js';
+
+export const DEFAULT_STORAGE_LOCATION_ID = 'default';
+const STORAGE_LOCATION_ID_MAX_LENGTH = 64;
+const STORAGE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 _-]*$/;
+
 export const ACTIONS = ['start', 'shutdown', 'turnoff', 'restart', 'reset', 'pause', 'resume', 'save'];
 const MAX_JOBS = 50;
+const CLONE_MODES = Object.freeze(['copy', 'linked']);
 
 export const ACTION_LABELS = {
   start: 'Start',
@@ -318,11 +331,32 @@ export function validateCreateSpec(input) {
 
   const storagePath = String(input.storagePath ?? '').trim();
   if (storagePath.length > STORAGE_PATH_MAX_LENGTH) throw new UserError('Storage path is too long.', 400);
+  const locationId = String(input.locationId ?? '').trim();
+  if (locationId.length > STORAGE_LOCATION_ID_MAX_LENGTH || hasControlCharacter(locationId)) {
+    throw new UserError('Storage location is not valid.', 400);
+  }
   const imageId = String(input.imageId ?? '').trim();
   if (imageId.length > IMAGE_ID_MAX_LENGTH) {
     throw new UserError(`Image ID must be at most ${IMAGE_ID_MAX_LENGTH} characters.`, 400);
   }
   if (hasControlCharacter(imageId)) throw new UserError('Image ID contains characters that aren\'t allowed.', 400);
+
+  let cloneMode = 'copy';
+  if (input.cloneMode !== undefined && input.cloneMode !== null && input.cloneMode !== '') {
+    if (typeof input.cloneMode !== 'string' || !CLONE_MODES.includes(input.cloneMode.trim())) {
+      throw new UserError(`Deploy mode must be one of: ${CLONE_MODES.join(', ')}.`, 400);
+    }
+    cloneMode = input.cloneMode.trim();
+  }
+  if (cloneMode === 'linked') {
+    if (!imageId) throw new UserError('Linked clone is only available when deploying from an image.', 400);
+    if (input.acknowledgeLinkedRisk !== true) {
+      throw new UserError(
+        'Linked clone requires you to acknowledge that the VM depends on its image and stops working if the image is deleted, moved, or changed.',
+        400,
+      );
+    }
+  }
 
   let cloudInit;
   if (imageId) {
@@ -406,7 +440,9 @@ export function validateCreateSpec(input) {
     isoPath,
     startAfterCreate: optionalBooleanField(input, 'startAfterCreate', 'Start after creation'),
   };
+  if (locationId && locationId !== DEFAULT_STORAGE_LOCATION_ID) spec.locationId = locationId;
   if (imageId) spec.imageId = imageId;
+  if (imageId && cloneMode === 'linked') spec.cloneMode = cloneMode;
   if (cloudInit) spec.cloudInit = cloudInit;
   if (secureBoot !== undefined) spec.secureBoot = secureBoot;
   if (secureBootTemplate) spec.secureBootTemplate = secureBootTemplate;
@@ -432,6 +468,74 @@ export function validateStorageRootInput(input) {
     throw new UserError('Storage root contains characters that aren\'t allowed.', 400);
   }
   return rootPath;
+}
+
+export function validateStorageLocationInput(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('Invalid storage location.', 400);
+  }
+  if (typeof input.label !== 'string') throw new UserError('Location label must be text.', 400);
+  const label = input.label.trim();
+  if (!label) throw new UserError('Location label is required.', 400);
+  if (label.length > STORAGE_LABEL_MAX_LENGTH) {
+    throw new UserError(`Location label must be at most ${STORAGE_LABEL_MAX_LENGTH} characters.`, 400);
+  }
+  if (!STORAGE_LABEL_RE.test(label)) {
+    throw new UserError(
+      'Location label can only contain letters, digits, spaces, "-" and "_", and must start with a letter or digit.',
+      400,
+    );
+  }
+  if (label.toLowerCase() === DEFAULT_STORAGE_LOCATION_ID) {
+    throw new UserError("'Default' is reserved for the host's default storage.", 400);
+  }
+  const rootPath = validateStorageRootInput({ rootPath: input.rootPath });
+  return { label, rootPath };
+}
+
+function requireLocationId(value, label) {
+  if (typeof value !== 'string') throw new UserError(`${label} is required.`, 400);
+  const id = value.trim();
+  if (!id) throw new UserError(`${label} is required.`, 400);
+  if (id.length > STORAGE_LOCATION_ID_MAX_LENGTH || hasControlCharacter(id)) {
+    throw new UserError(`${label} is not valid.`, 400);
+  }
+  return id;
+}
+
+export function validateImageReplicateInput(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('Invalid image copy request.', 400);
+  }
+  if (typeof input.imageId !== 'string' || !input.imageId.trim()) {
+    throw new UserError('Image is required.', 400);
+  }
+  const imageId = input.imageId.trim();
+  if (imageId.length > IMAGE_ID_MAX_LENGTH) {
+    throw new UserError(`Image ID must be at most ${IMAGE_ID_MAX_LENGTH} characters.`, 400);
+  }
+  if (hasControlCharacter(imageId)) {
+    throw new UserError("Image ID contains characters that aren't allowed.", 400);
+  }
+  const sourceLocationId = requireLocationId(input.sourceLocationId, 'Source location');
+  const targetLocationId = requireLocationId(input.targetLocationId, 'Target location');
+  if (sourceLocationId === targetLocationId) {
+    throw new UserError('Source and target locations must be different.', 400);
+  }
+  return { imageId, sourceLocationId, targetLocationId };
+}
+
+function defaultLocationLabel(rootPath) {
+  const drive = /^([A-Za-z]):/.exec(String(rootPath ?? '').trim());
+  return drive ? `Default (${drive[1].toUpperCase()}:)` : 'Default';
+}
+
+function imageDisplayName(imageId) {
+  const parts = String(imageId ?? '').split('/').filter(Boolean);
+  const file = parts.pop() || '';
+  const base = file.replace(/\.vhdx$/i, '');
+  if (base.toLowerCase() === 'disk' && parts.length > 0) return parts[parts.length - 1];
+  return base || String(imageId ?? '');
 }
 
 function hasControlCharacter(value) {
@@ -640,8 +744,14 @@ function requireNonNegativeInt(value, label) {
 }
 
 export function validateDiskResize(input) {
+  const { controllerType, controllerNumber, controllerLocation } = validateDiskRef(input, 'Invalid disk resize data.');
+  const sizeGB = requireIntegerInRange(input.sizeGB, DISK_MIN_GB, DISK_MAX_GB, 'Disk size');
+  return { controllerType, controllerNumber, controllerLocation, sizeGB };
+}
+
+export function validateDiskRef(input, invalidMessage = 'Invalid disk data.') {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new UserError('Invalid disk resize data.', 400);
+    throw new UserError(invalidMessage, 400);
   }
   const controllerType = requireStringField(input.controllerType, 'Controller type').trim().toUpperCase();
   if (controllerType !== 'IDE' && controllerType !== 'SCSI') {
@@ -649,8 +759,7 @@ export function validateDiskResize(input) {
   }
   const controllerNumber = requireNonNegativeInt(input.controllerNumber, 'Controller number');
   const controllerLocation = requireNonNegativeInt(input.controllerLocation, 'Controller location');
-  const sizeGB = requireIntegerInRange(input.sizeGB, DISK_MIN_GB, DISK_MAX_GB, 'Disk size');
-  return { controllerType, controllerNumber, controllerLocation, sizeGB };
+  return { controllerType, controllerNumber, controllerLocation };
 }
 
 function normalizeIpField(value, label, { required = false } = {}) {
@@ -1001,8 +1110,18 @@ export function summarizeConfigChanges(patch) {
 }
 
 export class Manager extends EventEmitter {
-  constructor({ service, audit, config, metrics = null, hostId = null, switchNetwork = null }) {
+  constructor({
+    service,
+    audit,
+    config,
+    metrics = null,
+    hostId = null,
+    switchNetwork = null,
+    storageLocations = null,
+  }) {
     super();
+    this.storageLocations = storageLocations || new StorageLocationStore();
+    this.replicateTargets = new Set();
     this.service = service;
     this.audit = audit;
     this.config = config;
@@ -1374,6 +1493,11 @@ export class Manager extends EventEmitter {
     if (this.pendingNames.has(key)) {
       throw new UserError(`VM '${spec.name}' is already being created.`, 409);
     }
+    if (spec.locationId && !this.storageLocations.find(this._locationKey(), spec.locationId)) {
+      throw new UserError('Storage location not found. Reload the page and pick a location again.', 400, {
+        code: 'INVALID_INPUT',
+      });
+    }
     const hostLp = Number(this.host?.logicalProcessors) || 0;
     if (hostLp > 0 && spec.cpuCount > hostLp) {
       throw new UserError(`Virtual CPU count (${spec.cpuCount}) exceeds the host's logical processors (${hostLp}).`, 400);
@@ -1386,8 +1510,18 @@ export class Manager extends EventEmitter {
     this.pendingNames.add(key);
     try {
       let result;
+      let serviceSpec = spec;
+      if (spec.locationId) {
+        const location = await this._resolveLocation(spec.locationId);
+        const { locationId: _locationId, ...rest } = spec;
+        serviceSpec = {
+          ...rest,
+          storagePath: location.virtualHardDiskPath,
+          locationRoot: location.rootPath,
+        };
+      }
       try {
-        result = await this.service.createVm(spec);
+        result = await this.service.createVm(serviceSpec);
       } catch (err) {
         const message = indeterminateMessage(err, cleanError(err));
         this.audit.add({
@@ -1452,7 +1586,9 @@ export class Manager extends EventEmitter {
       startedAt: new Date().toISOString(),
       finishedAt: null,
       message: spec.imageId
-        ? `Copying image disk and creating VM '${spec.name}'…`
+        ? (spec.cloneMode === 'linked'
+          ? `Creating linked disk and VM '${spec.name}'…`
+          : `Copying image disk and creating VM '${spec.name}'…`)
         : `Creating VM '${spec.name}'…`,
       error: null,
       code: null,
@@ -1517,6 +1653,27 @@ export class Manager extends EventEmitter {
       auditAction: 'vm.resize-disk',
       auditDetail: `disk=${disk.controllerType}:${disk.controllerNumber}:${disk.controllerLocation}; sizeGB=${disk.sizeGB}`,
       run: (canonical) => this.service.resizeDisk(canonical, disk),
+    });
+  }
+
+  async makeDiskStandalone(vmName, input, user, ip) {
+    const vm = this._findVm(vmName);
+    const disk = validateDiskRef(input, 'Invalid disk data.');
+    if (vm.state !== 'Off') {
+      throw new UserError(
+        `Turn off VM '${vm.name}' to make its disk standalone (state: ${vm.state}).`,
+        409,
+      );
+    }
+    return this._executeLocked({
+      vmName: vm.name,
+      lockAction: 'make-standalone',
+      lockLabel: 'Make Disk Standalone',
+      user,
+      ip,
+      auditAction: 'vm.make-standalone',
+      auditDetail: `disk=${disk.controllerType}:${disk.controllerNumber}:${disk.controllerLocation}`,
+      run: (canonical) => this.service.makeDiskStandalone(canonical, disk),
     });
   }
 
@@ -1900,12 +2057,287 @@ export class Manager extends EventEmitter {
     }
   }
 
-  async getImages() {
+  async getImages(locationId = '') {
+    const id = String(locationId ?? '').trim();
+    const entry = id && id !== DEFAULT_STORAGE_LOCATION_ID ? this._customLocation(id) : null;
     try {
-      return await this.service.getImages();
+      if (!entry) {
+        const catalog = await this.service.getImages();
+        return { ...catalog, locationId: DEFAULT_STORAGE_LOCATION_ID };
+      }
+      const catalog = await this.service.getImages(storageLocationPaths(entry.rootPath).rootPath);
+      return { ...catalog, locationId: entry.id };
     } catch (err) {
       throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
     }
+  }
+
+  _locationKey() {
+    return this.hostId || 'local';
+  }
+
+  _customLocation(id) {
+    const entry = this.storageLocations.find(this._locationKey(), id);
+    if (!entry) throw new UserError('Storage location not found.', 404, { code: 'NOT_FOUND' });
+    return entry;
+  }
+
+  async _resolveLocation(id) {
+    const key = String(id ?? '').trim();
+    if (!key || key === DEFAULT_STORAGE_LOCATION_ID) {
+      const settings = await this.getStorageSettings();
+      if (!settings.isManagedRoot || !settings.rootPath) {
+        throw new UserError('Set a storage root in Settings before using the default location.', 409, {
+          code: 'CONFLICT',
+        });
+      }
+      return {
+        id: DEFAULT_STORAGE_LOCATION_ID,
+        label: defaultLocationLabel(settings.rootPath),
+        isDefault: true,
+        ...storageLocationPaths(settings.rootPath),
+      };
+    }
+    const entry = this._customLocation(key);
+    return { id: entry.id, label: entry.label, isDefault: false, ...storageLocationPaths(entry.rootPath) };
+  }
+
+  async listStorageLocations() {
+    const settings = await this.getStorageSettings();
+    const custom = this.storageLocations.list(this._locationKey());
+    let facts = [];
+    if (custom.length > 0) {
+      try {
+        facts = await this.service.getStorageLocationFacts(custom.map((item) => item.rootPath));
+      } catch {
+        facts = [];
+      }
+    }
+    const factFor = (rootPath) => facts.find((fact) => pathKey(fact.rootPath) === pathKey(rootPath)) || null;
+    const managed = Boolean(settings.isManagedRoot && settings.rootPath);
+    const locations = [
+      {
+        id: DEFAULT_STORAGE_LOCATION_ID,
+        label: managed ? defaultLocationLabel(settings.rootPath) : 'Default',
+        isDefault: true,
+        isAvailable: managed,
+        ...storageLocationPaths(managed ? settings.rootPath : ''),
+        volume: managed ? settings.volume : null,
+      },
+      ...custom.map((item) => {
+        const fact = factFor(item.rootPath);
+        return {
+          id: item.id,
+          label: item.label,
+          isDefault: false,
+          isAvailable: Boolean(fact?.exists),
+          ...storageLocationPaths(item.rootPath),
+          volume: fact?.volume || null,
+        };
+      }),
+    ];
+    return { locations };
+  }
+
+  _auditStorage(user, ip, { action, target, result = 'ok', message, detail = null }) {
+    this.audit.add({
+      user: user.username,
+      role: user.role,
+      host: this.hostId || null,
+      action,
+      target,
+      ...(detail ? { detail } : {}),
+      result,
+      message,
+      ip,
+    });
+  }
+
+  _assertLocationFree({ label, rootPath, defaultRoot }) {
+    const list = this.storageLocations.list(this._locationKey());
+    if (list.some((item) => item.label.toLowerCase() === label.toLowerCase())) {
+      throw new UserError(`A location labeled '${label}' already exists.`, 409, { code: 'CONFLICT' });
+    }
+    if (defaultRoot && rootsOverlap(rootPath, defaultRoot)) {
+      throw new UserError(
+        `'${rootPath}' overlaps the default storage root '${defaultRoot}'.`,
+        409,
+        { code: 'CONFLICT' },
+      );
+    }
+    const clash = list.find((item) => rootsOverlap(rootPath, item.rootPath));
+    if (clash) {
+      throw new UserError(
+        `'${rootPath}' overlaps the location '${clash.label}' (${clash.rootPath}).`,
+        409,
+        { code: 'CONFLICT' },
+      );
+    }
+  }
+
+  async addStorageLocation(input, user, ip) {
+    const { label, rootPath } = validateStorageLocationInput(input);
+    if (this.storageBusy) {
+      throw new UserError('Another storage settings update is running. Wait for it to finish.', 409);
+    }
+    this.storageBusy = true;
+    try {
+      const settings = await this.getStorageSettings();
+      const defaultRoot = settings.isManagedRoot ? settings.rootPath : '';
+      this._assertLocationFree({ label, rootPath, defaultRoot });
+      let prepared;
+      try {
+        prepared = await this.service.prepareStorageLocation(rootPath);
+      } catch (err) {
+        const message = cleanError(err);
+        this._auditStorage(user, ip, {
+          action: 'settings.storage-location.add',
+          target: rootPath,
+          result: 'error',
+          message,
+        });
+        throw new UserError(message, httpStatusForError(err, 500), errorExtra(err));
+      }
+      this._assertLocationFree({ label, rootPath: prepared.rootPath, defaultRoot });
+      const entry = this.storageLocations.add(this._locationKey(), { label, rootPath: prepared.rootPath });
+      const message = `Storage location '${label}' was added (${entry.rootPath}).`;
+      this._auditStorage(user, ip, {
+        action: 'settings.storage-location.add',
+        target: entry.rootPath,
+        detail: `label=${label}`,
+        message,
+      });
+      return {
+        ok: true,
+        message,
+        location: {
+          id: entry.id,
+          label: entry.label,
+          isDefault: false,
+          isAvailable: true,
+          ...storageLocationPaths(entry.rootPath),
+          volume: prepared.volume,
+        },
+      };
+    } finally {
+      this.storageBusy = false;
+    }
+  }
+
+  async removeStorageLocation(id, user, ip) {
+    const entry = this._customLocation(String(id ?? '').trim());
+    if (this.replicateTargets.has(pathKey(entry.rootPath))) {
+      throw new UserError(
+        `An image is being copied to '${entry.label}'. Wait for it to finish before removing the location.`,
+        409,
+        { code: 'CONFLICT' },
+      );
+    }
+    let usage;
+    try {
+      usage = await this.service.getStorageLocationUsage(entry.rootPath);
+    } catch (err) {
+      throw new UserError(cleanError(err), httpStatusForError(err, 500), errorExtra(err));
+    }
+    const names = Array.isArray(usage?.vmNames) ? usage.vmNames : [];
+    if (names.length > 0) {
+      const shown = names.slice(0, 5).join(', ');
+      const more = names.length > 5 ? ` and ${names.length - 5} more` : '';
+      const message = `Location '${entry.label}' is still used by ${shown}${more}. Delete those VMs first.`;
+      this._auditStorage(user, ip, {
+        action: 'settings.storage-location.remove',
+        target: entry.rootPath,
+        result: 'error',
+        message,
+      });
+      throw new UserError(message, 409, { code: 'CONFLICT' });
+    }
+    this.storageLocations.remove(this._locationKey(), entry.id);
+    const message = `Storage location '${entry.label}' was removed from the list. Files on disk were left untouched.`;
+    this._auditStorage(user, ip, {
+      action: 'settings.storage-location.remove',
+      target: entry.rootPath,
+      detail: `label=${entry.label}`,
+      message,
+    });
+    return { ok: true, message };
+  }
+
+  async startReplicateImage(input, user, ip) {
+    const request = validateImageReplicateInput(input);
+    const source = await this._resolveLocation(request.sourceLocationId);
+    const target = await this._resolveLocation(request.targetLocationId);
+    const targetKey = pathKey(target.rootPath);
+    if (this.replicateTargets.has(targetKey)) {
+      throw new UserError(
+        `An image is already being copied to '${target.label}'. Wait for it to finish.`,
+        409,
+        { code: 'CONFLICT' },
+      );
+    }
+    this.replicateTargets.add(targetKey);
+    const imageName = imageDisplayName(request.imageId);
+    const job = {
+      id: `job-${++this.jobSeq}`,
+      kind: 'image-replicate',
+      hostId: this.hostId || null,
+      vmName: '',
+      imageName,
+      sourceLabel: source.label,
+      targetLabel: target.label,
+      status: 'running',
+      user: user.username,
+      role: user.role,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      message: `Copying image '${imageName}' from ${source.label} to ${target.label}.`,
+      error: null,
+      code: null,
+      indeterminate: false,
+    };
+    this._storeJob(job);
+    const snapshot = () => ({ ...job });
+    this.emit('job', snapshot());
+    const auditTarget = `${request.imageId} -> ${target.rootPath}`;
+    this.service
+      .replicateImage({
+        imageId: request.imageId,
+        sourceRoot: source.rootPath,
+        targetRoot: target.rootPath,
+      })
+      .then(
+        (result) => {
+          job.status = 'done';
+          job.message = result?.message || `Image '${imageName}' was copied to ${target.label}.`;
+          job.finishedAt = new Date().toISOString();
+          this._auditStorage(user, ip, {
+            action: 'image.replicate',
+            target: auditTarget,
+            detail: `from=${source.label}; to=${target.label}`,
+            message: job.message,
+          });
+        },
+        (err) => {
+          job.status = 'error';
+          job.message = cleanError(err) || `Couldn't copy image '${imageName}'.`;
+          job.error = job.message;
+          job.code = err?.code || null;
+          job.indeterminate = Boolean(err?.indeterminate);
+          job.finishedAt = new Date().toISOString();
+          this._auditStorage(user, ip, {
+            action: 'image.replicate',
+            target: auditTarget,
+            detail: `from=${source.label}; to=${target.label}`,
+            result: 'error',
+            message: job.message,
+          });
+        },
+      )
+      .finally(() => {
+        this.replicateTargets.delete(targetKey);
+        this.emit('job', snapshot());
+      });
+    return snapshot();
   }
 
   async updateStorageSettings(input, user, ip) {

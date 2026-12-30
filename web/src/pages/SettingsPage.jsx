@@ -14,6 +14,7 @@ import { api } from '../api.js';
 import { fmtBytes } from '../format.js';
 import { storagePathsForRoot } from '../storagePaths.js';
 import { store } from '../store.js';
+import StorageLocationsCard from '../components/StorageLocationsCard.jsx';
 import { useStoreSelector } from '../components/useStoreState.js';
 
 const selectHostId = (state) => state.selectedHostId || state.state?.hostId || 'local';
@@ -86,6 +87,7 @@ export default function SettingsPage() {
       const next = res?.settings || null;
       setSettings(next);
       setRootPath(next?.rootPath || nextRoot);
+      store.loadStorageLocations();
       store.toast(
         'success',
         'Storage settings saved',
@@ -242,6 +244,8 @@ export default function SettingsPage() {
           )}
         </VStack>
       </Card>
+
+      <StorageLocationsCard />
     </VStack>
   );
 }

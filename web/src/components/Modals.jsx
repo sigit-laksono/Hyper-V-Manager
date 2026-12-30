@@ -13,7 +13,8 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Camera, Plus, Trash2 } from 'lucide-react';
+import { Camera, Copy, Plus, Trash2 } from 'lucide-react';
+import { fmtBytes } from '../format.js';
 import { store } from '../store.js';
 import {
   AUTOMATIC_START_OPTIONS,
@@ -946,6 +947,105 @@ function EditConfigForm({ state, modal, data }) {
     </Dialog>
   );
 }
+function locationOptionLabel(location) {
+  const free = location.volume ? ` · ${fmtBytes(location.volume.free)} free` : '';
+  return `${location.label}${free}`;
+}
+
+function ReplicateImageDialog({ state, modal }) {
+  const busy = state.modalBusy;
+  const locations = state.storageLocations;
+  const targets = (locations.list || []).filter(
+    (item) => item.id !== modal.sourceLocationId && item.isAvailable,
+  );
+  const source = (locations.list || []).find((item) => item.id === modal.sourceLocationId);
+  const [target, setTarget] = useState('');
+  const selected = targets.some((item) => item.id === target) ? target : targets[0]?.id || '';
+
+  function close() {
+    store.closeModal();
+  }
+
+  function handleSubmit(e) {
+    e?.preventDefault();
+    if (busy || !selected) return;
+    store.replicateImage(selected);
+  }
+
+  return (
+    <Dialog
+      isOpen
+      onOpenChange={(open) => {
+        if (!open) close();
+      }}
+      width={460}
+      purpose="form"
+    >
+      <Layout
+        header={
+          <DialogHeader
+            title="Replicate image"
+            onOpenChange={(open) => {
+              if (!open) close();
+            }}
+          />
+        }
+        content={
+          <LayoutContent>
+            <form id="replicate-form" onSubmit={handleSubmit} noValidate>
+              <VStack gap={4}>
+                {modal.error ? <Banner status="error" title={modal.error} /> : null}
+                <Text type="supporting">
+                  {`Copies ${modal.imageName}${source ? ` from ${source.label}` : ''} to the Images folder of another location. The copy is independent of the original and runs in the background.`}
+                </Text>
+                {locations.loading && !locations.loaded ? (
+                  <HStack gap={2} vAlign="center">
+                    <Spinner size="sm" aria-label="Loading locations" />
+                    <Text type="supporting">Loading locations...</Text>
+                  </HStack>
+                ) : targets.length === 0 ? (
+                  <Banner
+                    status="info"
+                    title="No other location available"
+                    description="Add a custom storage location in Settings first."
+                  />
+                ) : (
+                  <Selector
+                    label="Copy to"
+                    value={selected}
+                    onChange={setTarget}
+                    options={targets.map((item) => ({
+                      value: item.id,
+                      label: locationOptionLabel(item),
+                    }))}
+                    width="100%"
+                  />
+                )}
+              </VStack>
+            </form>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="secondary" isDisabled={busy} onClick={close} />
+              <Button
+                type="submit"
+                form="replicate-form"
+                label="Replicate"
+                variant="primary"
+                icon={<Copy size={16} />}
+                isLoading={busy}
+                isDisabled={busy || !selected}
+              />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}
+
 function ModalsContent({ state }) {
   const modal = state.modal;
   if (!modal) return null;
@@ -954,9 +1054,37 @@ function ModalsContent({ state }) {
     return <CheckpointDialog key={`${modal.vmName}`} state={state} modal={modal} />;
   }
   if (modal.kind === 'config') return <EditConfigDialog state={state} modal={modal} />;
+  if (modal.kind === 'replicate') {
+    return <ReplicateImageDialog key={`${modal.imageId}-${modal.sourceLocationId}`} state={state} modal={modal} />;
+  }
   if (modal.kind === 'deleteVm') return <DeleteVmDialog state={state} modal={modal} />;
   if (modal.kind === 'resizeDisk') {
     return <ResizeDiskDialog key={`${modal.vmName}-${modal.disk?.controllerType}-${modal.disk?.controllerNumber}-${modal.disk?.controllerLocation}`} state={state} modal={modal} />;
+  }
+  if (modal.kind === 'makeStandalone') {
+    const diskPath = String(modal.disk?.path || '');
+    const parentPath = String(modal.disk?.parentPath || '');
+    const description =
+      `The disk ${diskPath || ''} of ${modal.vmName} will be merged with its parent image${
+        parentPath ? ` (${parentPath})` : ''
+      } into a single full disk. The VM no longer depends on the image afterwards. This takes ` +
+      'as long as copying a full disk and needs the same free space. The VM must stay off meanwhile.' +
+      (modal.error ? ` Error: ${modal.error}` : '');
+    return (
+      <AlertDialog
+        isOpen
+        onOpenChange={(open) => {
+          if (!open && !state.modalBusy) store.closeModal();
+        }}
+        title="Make disk standalone?"
+        description={description}
+        actionLabel="Make standalone"
+        actionVariant="primary"
+        isActionLoading={state.modalBusy}
+        cancelLabel="Cancel"
+        onAction={() => store.makeDiskStandalone()}
+      />
+    );
   }
   if (modal.kind === 'changePassword') {
     return <ChangePasswordDialog state={state} modal={modal} />;

@@ -1147,10 +1147,44 @@ export function createRequestHandler({
         return;
       }
 
+      if (pathname === '/api/storage/locations' && method === 'GET') {
+        requireAdmin(req);
+        sendJson(res, 200, await mgr.listStorageLocations());
+        return;
+      }
+
+      if (pathname === '/api/storage/locations' && method === 'POST') {
+        const session = requireAdmin(req);
+        const body = await readJsonBody(req);
+        const result = await mgr.addStorageLocation(body, session, getClientIp(req));
+        sendJson(res, 201, result);
+        return;
+      }
+
+      const storageLocationMatch = pathname.match(/^\/api\/storage\/locations\/([^/]+)$/);
+      if (storageLocationMatch && method === 'DELETE') {
+        const session = requireAdmin(req);
+        const result = await mgr.removeStorageLocation(
+          decodeParam(storageLocationMatch[1]),
+          session,
+          getClientIp(req),
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (pathname === '/api/images' && method === 'GET') {
         requireAdmin(req);
-        const catalog = await mgr.getImages();
+        const catalog = await mgr.getImages(url.searchParams.get('location') || '');
         sendJson(res, 200, catalog);
+        return;
+      }
+
+      if (pathname === '/api/images/replicate' && method === 'POST') {
+        const session = requireAdmin(req);
+        const body = await readJsonBody(req);
+        const job = await mgr.startReplicateImage(body, session, getClientIp(req));
+        sendJson(res, 202, { job });
         return;
       }
 
@@ -1303,6 +1337,16 @@ export function createRequestHandler({
         const vmName = decodeParam(m[1]);
         const body = await readJsonBody(req);
         const result = await mgr.resizeDisk(vmName, body, session, getClientIp(req));
+        sendJson(res, 200, result);
+        return;
+      }
+
+      m = pathname.match(/^\/api\/vms\/([^/]+)\/disks\/standalone$/);
+      if (m && method === 'POST') {
+        const session = requireAdmin(req);
+        const vmName = decodeParam(m[1]);
+        const body = await readJsonBody(req);
+        const result = await mgr.makeDiskStandalone(vmName, body, session, getClientIp(req));
         sendJson(res, 200, result);
         return;
       }

@@ -26,6 +26,7 @@ import {
   MEMORY_MIN_MB,
   SECURE_BOOT_TEMPLATE_OPTIONS,
 } from '../constants.js';
+import { fmtBytes } from '../format.js';
 import { dynamicMemoryLimits, validateDynamicMemoryEn } from '../memory.js';
 import { pageHash } from '../navigation.js';
 import { store } from '../store.js';
@@ -77,6 +78,8 @@ function CreateVmForm({ state, modal }) {
   const [secureBoot, setSecureBoot] = useState(true);
   const [secureBootTemplate, setSecureBootTemplate] = useState('MicrosoftWindows');
   const [startAfterCreate, setStartAfterCreate] = useState(true);
+  const [cloneMode, setCloneMode] = useState('copy');
+  const [linkedRiskAck, setLinkedRiskAck] = useState(false);
   const nameRef = useRef(null);
 
   useEffect(() => {
@@ -112,6 +115,15 @@ function CreateVmForm({ state, modal }) {
 
   const sw = state.switches;
   const images = state.images;
+  const locationList = state.storageLocations?.list || [];
+  const hasMultipleLocations = locationList.length > 1;
+  const locationId = images.locationId || 'default';
+  const selectedLocation = locationList.find((item) => item.id === locationId) || null;
+  const locationOptions = locationList.map((item) => ({
+    value: item.id,
+    label: `${item.label}${item.volume ? ` · ${fmtBytes(item.volume.free)} free` : ''}`,
+    disabled: !item.isAvailable,
+  }));
   const selectedImage = images.list.find((image) => image.id === imageId) || null;
   const switchOptions = [
     { value: '', label: 'Not connected' },
@@ -147,8 +159,23 @@ function CreateVmForm({ state, modal }) {
     setHostname(vmName.trim() ? deriveCloudInitHostname(vmName) : '');
   }, [vmName, hostnameTouched]);
 
+  function handleLocationChange(value) {
+    if (!value || value === locationId) return;
+    setImageId('');
+    setCloneMode('copy');
+    setLinkedRiskAck(false);
+    store.loadImages(value);
+  }
+
   function handleImageChange(value) {
     setImageId(value || '');
+    setCloneMode('copy');
+    setLinkedRiskAck(false);
+  }
+
+  function handleCloneModeChange(value) {
+    setCloneMode(value === 'linked' ? 'linked' : 'copy');
+    setLinkedRiskAck(false);
   }
 
   function updateAdapterSwitch(index, value) {
@@ -213,6 +240,10 @@ function CreateVmForm({ state, modal }) {
       store.setModalError(`Disk must be at least ${selectedImage.diskSizeGB} GB for this image.`);
       return;
     }
+    if (selectedImage && cloneMode === 'linked' && !linkedRiskAck) {
+      store.setModalError('Confirm that you understand the risks of a linked clone to continue.');
+      return;
+    }
     const dynamicMessage = dynamicMemory
       ? validateDynamicMemoryEn(startupMB, memoryMinMB, memoryMaxMB)
       : '';
@@ -245,11 +276,16 @@ function CreateVmForm({ state, modal }) {
       diskGB: Number(diskGB),
       dynamicMemory,
       imageId: selectedImage ? selectedImage.id : '',
+      locationId,
       networkAdapters: networkAdapters.map((adapter) => ({ switchName: adapter.switchName || '' })),
       isoPath: selectedImage ? '' : isoPath.trim(),
       startAfterCreate: Boolean(startAfterCreate),
     };
     if (cloudInit) payload.cloudInit = cloudInit;
+    if (selectedImage && cloneMode === 'linked') {
+      payload.cloneMode = 'linked';
+      payload.acknowledgeLinkedRisk = true;
+    }
     if (dynamicMemory) {
       payload.memoryMinMB = DYNAMIC_MEMORY_MIN_MB;
       payload.memoryMaxMB = startupMB;
@@ -331,6 +367,20 @@ function CreateVmForm({ state, modal }) {
             </FormCard>
 
             <FormCard title="Source">
+              {hasMultipleLocations ? (
+                <Selector
+                  label="Storage location"
+                  value={locationId}
+                  onChange={handleLocationChange}
+                  options={locationOptions}
+                  description={
+                    selectedLocation
+                      ? `VM files and disks are stored under ${selectedLocation.rootPath}.`
+                      : undefined
+                  }
+                  width="100%"
+                />
+              ) : null}
               <Selector
                 label="Image"
                 value={imageId}
@@ -339,6 +389,11 @@ function CreateVmForm({ state, modal }) {
                 isLoading={images.loading && !images.loaded}
                 width="100%"
               />
+              {hasMultipleLocations && images.loaded && images.list.length === 0 ? (
+                <Text type="supporting">
+                  {`No images in ${selectedLocation?.label || 'this location'} yet. Use Replicate on the Images page to copy one here, or create from a blank disk.`}
+                </Text>
+              ) : null}
               {images.error ? (
                 <Banner
                   status="error"
@@ -356,9 +411,36 @@ function CreateVmForm({ state, modal }) {
                 />
               ) : null}
               {selectedImage ? (
-                <Text type="supporting">
-                  {`Copies ${selectedImage.name}. The master image stays unchanged.`}
-                </Text>
+                <VStack gap={3}>
+                  <Selector
+                    label="Deploy mode"
+                    value={cloneMode}
+                    onChange={handleCloneModeChange}
+                    options={[
+                      { value: 'copy', label: 'Full copy (independent disk)' },
+                      { value: 'linked', label: 'Fast clone (linked to image)' },
+                    ]}
+                    width="100%"
+                  />
+                  {cloneMode === 'linked' ? (
+                    <VStack gap={3}>
+                      <Banner
+                        status="warning"
+                        title="This VM will depend on the image"
+                        description={`Fast clone creates a small disk that only stores changes and reads the rest from ${selectedImage.name}. If that image is deleted, moved, or modified, this VM and every other VM linked to it can no longer start. Use "Make standalone" on the VM later to remove the dependency.`}
+                      />
+                      <CheckboxInput
+                        label="I understand the risks of a linked clone"
+                        value={linkedRiskAck}
+                        onChange={setLinkedRiskAck}
+                      />
+                    </VStack>
+                  ) : (
+                    <Text type="supporting">
+                      {`Copies ${selectedImage.name}. The master image stays unchanged.`}
+                    </Text>
+                  )}
+                </VStack>
               ) : (
                 <TextInput
                   label="Installer ISO"

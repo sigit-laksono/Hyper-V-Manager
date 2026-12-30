@@ -23,6 +23,7 @@ import {
   Settings,
   Trash2,
   TriangleAlert,
+  Unlink,
 } from 'lucide-react';import {
   ACTION_UI,
   bootDeviceLabel,
@@ -257,6 +258,7 @@ function DiskSection({ data, name, isAdmin, busy, vstate }) {
       size: d.size != null ? fmtBytes(d.size) : '-',
       fileSize: d.exists && d.fileSize != null ? fmtBytes(d.fileSize) : null,
       type: d.vhdType || '-',
+      parent: d.parentPath ? splitPath(d.parentPath).file : '',
       missing: !d.exists,
       disk: d,
     })),
@@ -267,6 +269,7 @@ function DiskSection({ data, name, isAdmin, busy, vstate }) {
       size: '-',
       fileSize: null,
       type: 'ISO',
+      parent: '',
       missing: false,
       disk: null,
     })),
@@ -289,6 +292,11 @@ function DiskSection({ data, name, isAdmin, busy, vstate }) {
           ) : row.dir ? (
             <Text as="span" type="supporting" maxLines={1} className="disk-dir">
               {row.dir}
+            </Text>
+          ) : null}
+          {row.parent ? (
+            <Text as="span" type="supporting" maxLines={1} className="disk-dir">
+              {`Linked to image: ${row.parent}`}
             </Text>
           ) : null}
         </VStack>
@@ -337,24 +345,43 @@ function DiskSection({ data, name, isAdmin, busy, vstate }) {
     columns.push({
       key: 'actions',
       header: '',
-      width: pixel(56),
+      width: pixel(96),
       renderCell: (row) =>
         row.disk && row.disk.size != null ? (
-          <IconButton
-            label={`Resize ${row.file}`}
-            variant="ghost"
-            size="sm"
-            icon={<Maximize2 size={16} />}
-            isDisabled={!canResize}
-            tooltip={
-              vstate !== 'Off'
-                ? 'Turn off the VM to resize the disk'
-                : busy
-                  ? 'A VM operation is in progress'
-                  : 'Resize disk'
-            }
-            onClick={() => store.openResizeDiskModal(name, row.disk)}
-          />
+          <HStack gap={1}>
+            {row.disk.vhdType === 'Differencing' ? (
+              <IconButton
+                label={`Make ${row.file} standalone`}
+                variant="ghost"
+                size="sm"
+                icon={<Unlink size={16} />}
+                isDisabled={!canResize}
+                tooltip={
+                  vstate !== 'Off'
+                    ? 'Turn off the VM to make the disk standalone'
+                    : busy
+                      ? 'A VM operation is in progress'
+                      : 'Make standalone (remove dependency on the parent image)'
+                }
+                onClick={() => store.openMakeStandaloneModal(name, row.disk)}
+              />
+            ) : null}
+            <IconButton
+              label={`Resize ${row.file}`}
+              variant="ghost"
+              size="sm"
+              icon={<Maximize2 size={16} />}
+              isDisabled={!canResize}
+              tooltip={
+                vstate !== 'Off'
+                  ? 'Turn off the VM to resize the disk'
+                  : busy
+                    ? 'A VM operation is in progress'
+                    : 'Resize disk'
+              }
+              onClick={() => store.openResizeDiskModal(name, row.disk)}
+            />
+          </HStack>
         ) : null,
     });
   }

@@ -42,13 +42,16 @@ const emptyState = () => ({
 
 const emptyDetails = () => ({ vmName: null, loading: false, error: null, data: null, seq: 0 });
 const emptySwitches = () => ({ loaded: false, loading: false, error: null, list: [] });
+const DEFAULT_LOCATION_ID = 'default';
 const emptyImages = () => ({
   loaded: false,
   loading: false,
   error: null,
+  locationId: DEFAULT_LOCATION_ID,
   imagePath: '',
   list: [],
 });
+const emptyStorageLocations = () => ({ loaded: false, loading: false, error: null, list: [] });
 // Riwayat metrik: host + per VM. `seq` mencegah respons lama menimpa data baru.
 const emptyHostMetrics = () => ({ loading: false, error: null, points: [], intervalMs: 0, rangeMs: 0, fetchedAt: 0 });
 const emptyVmMetrics = () => ({
@@ -93,6 +96,7 @@ const initialState = () => ({
   bulkBusy: false,
   switches: emptySwitches(),
   images: emptyImages(),
+  storageLocations: emptyStorageLocations(),
   metrics: { host: emptyHostMetrics(), vms: {} },
   lastDrawerSig: '',
   sessionLostFlag: false,
@@ -108,6 +112,8 @@ class AppStore {
     this.retryAttempt = 0;
     this.detailSeq = 0;
     this.metricsSeq = 0;
+    this.imagesSeq = 0;
+    this.locationsSeq = 0;
     this.vmMetricsSeq = new Map();
     this.metricsTimer = null;
     this.showToast = null;
@@ -398,6 +404,7 @@ class AppStore {
       bulkBusy: false,
       switches: emptySwitches(),
       images: emptyImages(),
+      storageLocations: emptyStorageLocations(),
       metrics: { host: emptyHostMetrics(), vms: {} },
       lastDrawerSig: '',
       sessionLostFlag: false,
@@ -483,6 +490,7 @@ class AppStore {
       bulkBusy: false,
       switches: emptySwitches(),
       images: emptyImages(),
+      storageLocations: emptyStorageLocations(),
     });
     this.syncUrl();
   }
@@ -668,6 +676,7 @@ class AppStore {
       modalBusy: false,
       switches: emptySwitches(),
       images: emptyImages(),
+      storageLocations: emptyStorageLocations(),
       metrics: { host: emptyHostMetrics(), vms: {} },
       pending: new Set(),
       activity: this.state.activity,
@@ -818,6 +827,15 @@ class AppStore {
 
   notifyJobFinished(job) {
     if (!job) return;
+    if (job.kind === 'image-replicate') {
+      if (job.status === 'done') {
+        this.toast('success', 'Image copied', job.message || `Image '${job.imageName}' was copied.`);
+        if (this.state.images.loaded && this.jobHostId(job) === this.getHostId()) this.loadImages();
+      } else if (job.status === 'error') {
+        this.toast('error', 'Image copy failed', job.message || `Couldn't copy image '${job.imageName}'.`);
+      }
+      return;
+    }
     if (job.status === 'done') {
       this.toast('success', 'VM created', job.message || `VM '${job.vmName}' was created.`);
     } else if (job.status === 'error') {
@@ -1341,13 +1359,31 @@ class AppStore {
   }
 
   // ---- images --------------------------------------------------------------
-  async loadImages() {
-    if (this.state.images.loading) return;
+  currentImageLocation() {
+    return this.state.images.locationId || DEFAULT_LOCATION_ID;
+  }
+
+  // Memuat katalog image untuk satu lokasi. Tanpa argumen memuat ulang lokasi yang sedang dipilih.
+  async loadImages(locationId) {
     const hostId = this.getHostId();
-    this.set({ images: { ...this.state.images, loading: true, error: null } });
+    const current = this.currentImageLocation();
+    const wanted = locationId === undefined ? current : String(locationId || DEFAULT_LOCATION_ID);
+    const changed = wanted !== current;
+    if (this.state.images.loading && !changed) return;
+    const seq = ++this.imagesSeq;
+    this.set({
+      images: {
+        ...this.state.images,
+        ...(changed ? { list: [], imagePath: '', loaded: false } : {}),
+        locationId: wanted,
+        loading: true,
+        error: null,
+      },
+    });
     try {
-      const res = await api('GET', this.hostApi('/images', hostId));
-      if (this.getHostId() !== hostId) return;
+      const query = wanted === DEFAULT_LOCATION_ID ? '' : `?location=${encodeURIComponent(wanted)}`;
+      const res = await api('GET', this.hostApi(`/images${query}`, hostId));
+      if (seq !== this.imagesSeq || this.getHostId() !== hostId) return;
       this.set({
         images: {
           ...this.state.images,
@@ -1359,6 +1395,7 @@ class AppStore {
         },
       });
     } catch (err) {
+      if (seq !== this.imagesSeq) return;
       if (err.status === 401) {
         this.set({ images: { ...this.state.images, loading: false } });
         return;
@@ -1371,6 +1408,115 @@ class AppStore {
           error: err.message || "Couldn't load images.",
         },
       });
+    }
+  }
+
+  // ---- storage locations ---------------------------------------------------
+  async loadStorageLocations() {
+    const hostId = this.getHostId();
+    const seq = ++this.locationsSeq;
+    this.set({ storageLocations: { ...this.state.storageLocations, loading: true, error: null } });
+    try {
+      const res = await api('GET', this.hostApi('/storage/locations', hostId));
+      if (seq !== this.locationsSeq || this.getHostId() !== hostId) return;
+      const list = Array.isArray(res?.locations) ? res.locations : [];
+      const patch = { storageLocations: { loaded: true, loading: false, error: null, list } };
+      // Lokasi yang dipilih sudah dihapus: kembali ke default.
+      const selected = this.currentImageLocation();
+      const resetImages = selected !== DEFAULT_LOCATION_ID && !list.some((item) => item.id === selected);
+      this.set(patch);
+      if (resetImages) this.loadImages(DEFAULT_LOCATION_ID);
+    } catch (err) {
+      if (seq !== this.locationsSeq) return;
+      if (err.status === 401) {
+        this.set({ storageLocations: { ...this.state.storageLocations, loading: false } });
+        return;
+      }
+      if (this.getHostId() !== hostId) return;
+      this.set({
+        storageLocations: {
+          ...this.state.storageLocations,
+          loading: false,
+          error: err.message || "Couldn't load storage locations.",
+        },
+      });
+    }
+  }
+
+  async addStorageLocation({ label, rootPath }) {
+    const hostId = this.getHostId();
+    const res = await api(
+      'POST',
+      this.hostApi('/storage/locations', hostId),
+      { label, rootPath },
+      { timeoutMs: 130000 },
+    );
+    if (this.getHostId() === hostId) this.loadStorageLocations();
+    return res;
+  }
+
+  async removeStorageLocation(id) {
+    const hostId = this.getHostId();
+    const res = await api(
+      'DELETE',
+      this.hostApi(`/storage/locations/${encodeURIComponent(id)}`, hostId),
+      undefined,
+      { timeoutMs: 90000 },
+    );
+    if (this.getHostId() === hostId) this.loadStorageLocations();
+    return res;
+  }
+
+  openReplicateModal(image) {
+    if (this.state.me?.role !== 'admin' || !image?.id) return;
+    this.set({
+      modal: {
+        kind: 'replicate',
+        error: null,
+        imageId: String(image.id),
+        imageName: String(image.name || image.id),
+        sourceLocationId: this.currentImageLocation(),
+      },
+      modalBusy: false,
+    });
+    if (!this.state.storageLocations.loaded && !this.state.storageLocations.loading) {
+      this.loadStorageLocations();
+    }
+  }
+
+  async replicateImage(targetLocationId) {
+    if (this.state.me?.role !== 'admin') return false;
+    const modal = this.state.modal;
+    if (!modal || modal.kind !== 'replicate' || this.state.modalBusy) return false;
+    const hostId = this.getHostId();
+    this.set({ modalBusy: true, modal: { ...modal, error: null } });
+    try {
+      const res = await api('POST', this.hostApi('/images/replicate', hostId), {
+        imageId: modal.imageId,
+        sourceLocationId: modal.sourceLocationId,
+        targetLocationId,
+      });
+      const job = res?.job || null;
+      if (job) this.upsertJob({ ...job, hostId: job.hostId || hostId }, { notify: false });
+      this.toast(
+        'info',
+        'Image copy started',
+        `'${modal.imageName}' is being copied in the background. You'll be notified when it finishes.`,
+      );
+      this.set({ modal: null, modalBusy: false });
+      return true;
+    } catch (err) {
+      if (err.status === 401) {
+        this.set({ modalBusy: false });
+        return false;
+      }
+      const cur = this.state.modal;
+      if (cur && cur.kind === 'replicate') {
+        this.set({ modal: { ...cur, error: err.message || "Couldn't start the image copy." }, modalBusy: false });
+      } else {
+        this.set({ modalBusy: false });
+      }
+      return false;
     }
   }
 
@@ -1391,7 +1537,12 @@ class AppStore {
       modalBusy: false,
     });
     if (!this.state.switches.loaded && !this.state.switches.loading) this.loadSwitches();
-    if (!this.state.images.loaded && !this.state.images.loading) this.loadImages();
+    // Dari tombol Deploy, lokasi yang sedang dibuka dipertahankan; dari tempat lain mulai dari default.
+    const wantLocation = imageId ? this.currentImageLocation() : DEFAULT_LOCATION_ID;
+    if (wantLocation !== this.currentImageLocation()) this.loadImages(wantLocation);
+    else if (!this.state.images.loaded && !this.state.images.loading) this.loadImages();
+    const locations = this.state.storageLocations;
+    if (locations && !locations.loaded && !locations.loading) this.loadStorageLocations();
   }
 
   openCheckpointModal(vmName) {
@@ -1416,6 +1567,12 @@ class AppStore {
     if (this.state.me?.role !== 'admin') return;
     const name = this.findVm(vmName)?.name || vmName;
     this.set({ modal: { kind: 'resizeDisk', vmName: name, disk, error: null }, modalBusy: false });
+  }
+
+  openMakeStandaloneModal(vmName, disk) {
+    if (this.state.me?.role !== 'admin') return;
+    const name = this.findVm(vmName)?.name || vmName;
+    this.set({ modal: { kind: 'makeStandalone', vmName: name, disk, error: null }, modalBusy: false });
   }
 
   openPasswordModal() {
@@ -1732,6 +1889,47 @@ class AppStore {
       if (cur && cur.kind === 'resizeDisk') {
         this.set({
           modal: { ...cur, error: err.message || "Couldn't resize the disk." },
+          modalBusy: false,
+        });
+      } else {
+        this.set({ modalBusy: false });
+      }
+      return false;
+    }
+  }
+
+  async makeDiskStandalone() {
+    if (this.state.me?.role !== 'admin') return false;
+    const modal = this.state.modal;
+    if (!modal || modal.kind !== 'makeStandalone' || this.state.modalBusy) return false;
+    const { vmName, disk } = modal;
+    const hostId = this.getHostId();
+    this.set({ modalBusy: true, modal: { ...modal, error: null } });
+    try {
+      await api(
+        'POST',
+        this.hostApi(`/vms/${encodeURIComponent(vmName)}/disks/standalone`, hostId),
+        {
+          controllerType: disk.controllerType,
+          controllerNumber: disk.controllerNumber,
+          controllerLocation: disk.controllerLocation,
+        },
+        { timeoutMs: 1800000 },
+      );
+      this.toast('success', 'Disk is now standalone', `Disk on '${vmName}' no longer depends on its image.`);
+      this.set({ modal: null, modalBusy: false });
+      this.refreshDrawerFor(vmName);
+      if (this.state.images.loaded) this.loadImages();
+      return true;
+    } catch (err) {
+      if (err.status === 401) {
+        this.set({ modalBusy: false });
+        return false;
+      }
+      const cur = this.state.modal;
+      if (cur && cur.kind === 'makeStandalone') {
+        this.set({
+          modal: { ...cur, error: err.message || "Couldn't make the disk standalone." },
           modalBusy: false,
         });
       } else {

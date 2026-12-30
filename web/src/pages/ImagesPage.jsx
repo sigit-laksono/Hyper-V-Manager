@@ -8,28 +8,51 @@ import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Text } from '@astryxdesign/core/Text';
-import { HardDrive, Plus, RefreshCw, Settings } from 'lucide-react';
+import { Copy, HardDrive, Plus, RefreshCw, Settings } from 'lucide-react';
 import { fmtBytes, fmtDateTime } from '../format.js';
 import { store } from '../store.js';
 import { useStoreSelector } from '../components/useStoreState.js';
 
 const selectImages = (state) => state.images;
+const selectLocations = (state) => state.storageLocations;
 
 function imageDescription(image) {
   const parts = [];
   if (Number(image.sizeBytes) > 0) parts.push(fmtBytes(image.sizeBytes));
   if (image.updatedAt) parts.push(`Modified ${fmtDateTime(image.updatedAt)}`);
+  const usedBy = Array.isArray(image.usedBy) ? image.usedBy : [];
+  if (usedBy.length > 0) {
+    const shown = usedBy.slice(0, 3).join(', ');
+    const more = usedBy.length > 3 ? ` +${usedBy.length - 3} more` : '';
+    parts.push(`Parent of linked VMs: ${shown}${more}`);
+  }
+  if (image.isReadOnly) parts.push('Read-only');
   return parts.join(' · ');
 }
 
 export default function ImagesPage() {
   const images = useStoreSelector(selectImages);
+  const locations = useStoreSelector(selectLocations);
   const imagePath = images.imagePath || '';
+  const locationList = locations.list || [];
+  const selectedLocation = locationList.find((item) => item.id === images.locationId) || null;
+  const hasMultipleLocations = locationList.length > 1;
 
   useEffect(() => {
     if (!images.loaded && !images.loading && !images.error) store.loadImages();
   }, [images.loaded, images.loading, images.error]);
+
+  useEffect(() => {
+    if (!locations.loaded && !locations.loading && !locations.error) store.loadStorageLocations();
+  }, [locations.loaded, locations.loading, locations.error]);
+
+  // Muat ulang saat halaman dibuka agar daftar "dipakai oleh" dan lokasi tidak usang.
+  useEffect(() => {
+    if (store.state.images.loaded) store.loadImages();
+    if (store.state.storageLocations.loaded) store.loadStorageLocations();
+  }, []);
 
   return (
     <VStack gap={5}>
@@ -55,6 +78,19 @@ export default function ImagesPage() {
         </HStack>
       </HStack>
 
+      {hasMultipleLocations ? (
+        <TabList
+          value={images.locationId}
+          onChange={(value) => store.loadImages(value)}
+          size="sm"
+          hasDivider
+        >
+          {locationList.map((location) => (
+            <Tab key={location.id} value={location.id} label={location.label} />
+          ))}
+        </TabList>
+      ) : null}
+
       <Card padding={5}>
         <VStack gap={4}>
           <VStack gap={1}>
@@ -78,6 +114,14 @@ export default function ImagesPage() {
               </HStack>
             )}
           </VStack>
+
+          {selectedLocation && !selectedLocation.isAvailable && !selectedLocation.isDefault ? (
+            <Banner
+              status="warning"
+              title={`Location '${selectedLocation.label}' is not reachable`}
+              description="The drive or folder could not be read on the host. Check that the drive is connected."
+            />
+          ) : null}
 
           {images.error ? (
             <Banner
@@ -112,7 +156,11 @@ export default function ImagesPage() {
           ) : images.list.length === 0 ? (
             <EmptyState
               title="No images found"
-              description="Place a .vhdx image in the Images folder, then reload this page."
+              description={
+                hasMultipleLocations && selectedLocation
+                  ? `No images in ${selectedLocation.label}. Use Replicate on another tab, or place a .vhdx image in this Images folder and reload.`
+                  : 'Place a .vhdx image in the Images folder, then reload this page.'
+              }
               icon={<HardDrive size={24} />}
               isCompact
             />
@@ -125,12 +173,23 @@ export default function ImagesPage() {
                   description={imageDescription(image)}
                   startContent={<HardDrive size={16} className="image-row-icon" aria-hidden="true" />}
                   endContent={
-                    <Button
-                      label="Deploy"
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => store.openCreateModal(image.id)}
-                    />
+                    <HStack gap={2}>
+                      {hasMultipleLocations ? (
+                        <Button
+                          label="Replicate"
+                          variant="ghost"
+                          size="sm"
+                          icon={<Copy size={16} />}
+                          onClick={() => store.openReplicateModal(image)}
+                        />
+                      ) : null}
+                      <Button
+                        label="Deploy"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => store.openCreateModal(image.id)}
+                      />
+                    </HStack>
                   }
                 />
               ))}

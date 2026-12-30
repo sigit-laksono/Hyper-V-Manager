@@ -29,6 +29,7 @@ $Limits = @{
   DiskMaxGB        = 65536
   StoragePathMax   = 500
   StorageRootMax   = 400
+  StorageLocationMinBytes = 10GB
   ImageIdMax       = 160
   SwitchNameMax    = 100
   AdapterNameMax   = 100
@@ -765,9 +766,57 @@ function Get-VmSnapshotById($vm, [string]$Id) {
   return $snap
 }
 
-function Get-ImageCatalogData {
-  $settings = Get-StorageSettingsData
-  $imagePath = [string]$settings.imagePath
+function Get-VhdParentChain([string]$Path) {
+  # Menelusuri rantai parent differencing disk (disk VM -> checkpoint/child -> image).
+  # Mengembalikan daftar path parent; berhenti bila path kosong, tidak terbaca, atau siklus.
+  $chain = @()
+  $seen = @{}
+  $current = $Path
+  for ($depth = 0; $depth -lt 16; $depth++) {
+    if ([string]::IsNullOrWhiteSpace($current)) { break }
+    $key = $current.ToLowerInvariant()
+    if ($seen.ContainsKey($key)) { break }
+    $seen[$key] = $true
+    try {
+      $info = Get-VHD -Path $current -ErrorAction Stop
+    } catch {
+      break
+    }
+    $parent = [string]$info.ParentPath
+    if ([string]::IsNullOrWhiteSpace($parent)) { break }
+    $chain += $parent
+    $current = $parent
+  }
+  return @($chain)
+}
+
+function Get-ImageUsageMap {
+  # Peta path-image (huruf kecil) -> daftar nama VM yang disknya merujuk image tersebut sebagai parent.
+  $usage = @{}
+  try {
+    foreach ($vm in @(Get-VM -ErrorAction Stop)) {
+      $drives = @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue)
+      foreach ($drive in $drives) {
+        $drivePath = [string]$drive.Path
+        if ([string]::IsNullOrWhiteSpace($drivePath)) { continue }
+        foreach ($parent in @(Get-VhdParentChain -Path $drivePath)) {
+          $key = $parent.ToLowerInvariant()
+          if (-not $usage.ContainsKey($key)) { $usage[$key] = @() }
+          if ($usage[$key] -notcontains [string]$vm.Name) { $usage[$key] += [string]$vm.Name }
+        }
+      }
+    }
+  } catch {}
+  return $usage
+}
+
+function Get-ImageCatalogData([switch]$IncludeUsage, [string]$RootPath = '') {
+  if ([string]::IsNullOrWhiteSpace($RootPath)) {
+    $settings = Get-StorageSettingsData
+    $imagePath = [string]$settings.imagePath
+  } else {
+    $imagePath = Join-Path -Path (Normalize-StorageRoot -Path $RootPath) -ChildPath 'Images'
+  }
   $result = [ordered]@{
     imagePath = $imagePath
     images    = @()
@@ -782,6 +831,8 @@ function Get-ImageCatalogData {
       Sort-Object FullName
   )
   $images = @()
+  $usageMap = @{}
+  if ($IncludeUsage -and $files.Count -gt 0) { $usageMap = Get-ImageUsageMap }
   foreach ($file in $files) {
     try {
       $full = [System.IO.Path]::GetFullPath([string]$file.FullName)
@@ -799,6 +850,8 @@ function Get-ImageCatalogData {
         $vhdInfo = Get-VHD -Path $full -ErrorAction Stop
         $vhdSize = [int64]$vhdInfo.Size
       } catch {}
+      $usedBy = @()
+      if ($usageMap.ContainsKey($full.ToLowerInvariant())) { $usedBy = @($usageMap[$full.ToLowerInvariant()] | Sort-Object) }
       $images += [ordered]@{
         id         = $id
         name       = [string]$name
@@ -806,6 +859,8 @@ function Get-ImageCatalogData {
         sizeBytes  = [int64]$file.Length
         diskSizeGB = $(if ($vhdSize -gt 0) { [int][math]::Ceiling($vhdSize / 1GB) } else { 0 })
         updatedAt  = $file.LastWriteTimeUtc.ToString('o')
+        isReadOnly = [bool]$file.IsReadOnly
+        usedBy     = @($usedBy)
       }
     } catch {}
   }
@@ -813,7 +868,7 @@ function Get-ImageCatalogData {
   return $result
 }
 
-function Resolve-ImageById([string]$Id) {
+function Resolve-ImageById([string]$Id, [string]$RootPath = '') {
   $id = ([string]$Id).Trim()
   if ([string]::IsNullOrWhiteSpace($id)) {
     throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Image wajib dipilih.')
@@ -827,7 +882,7 @@ function Resolve-ImageById([string]$Id) {
   if ($id.StartsWith('/') -or $id.StartsWith('\') -or $id -match '(^|/)\.\.(/|$)' -or $id -notmatch '\.vhdx$') {
     throw (New-OpsError -Code 'INVALID_INPUT' -Message 'ID image tidak valid.')
   }
-  $catalog = Get-ImageCatalogData
+  $catalog = Get-ImageCatalogData -RootPath $RootPath
   $match = @($catalog.images | Where-Object { [string]$_.id -ieq $id } | Select-Object -First 1)
   if ($match.Count -eq 0) {
     throw (New-OpsError -Code 'NOT_FOUND' -Message "Image '$id' tidak ditemukan di folder Images.")
@@ -1119,7 +1174,109 @@ try {
     }
 
     'image-list' {
-      $data = Get-ImageCatalogData
+      $data = Get-ImageCatalogData -IncludeUsage -RootPath ([string]$p.rootPath)
+    }
+
+    'storage-location-prepare' {
+      $rootPath = Normalize-StorageRoot -Path ([string]$p.rootPath)
+      $vmPath = Join-Path -Path $rootPath -ChildPath 'VMs'
+      $vhdPath = Join-Path -Path $rootPath -ChildPath 'Virtual Hard Disks'
+      $imagePath = Join-Path -Path $rootPath -ChildPath 'Images'
+      if ($vmPath.Length -gt $Limits.StoragePathMax -or $vhdPath.Length -gt $Limits.StoragePathMax -or $imagePath.Length -gt $Limits.StoragePathMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Path turunan folder root terlalu panjang (maksimal $($Limits.StoragePathMax) karakter).")
+      }
+      $volume = Get-StorageDriveFacts -Path $rootPath
+      if ([int64]$volume.total -lt [int64]$Limits.StorageLocationMinBytes) {
+        $minGB = [int]([int64]$Limits.StorageLocationMinBytes / 1GB)
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Drive $($volume.name) terlalu kecil untuk lokasi VM (minimal $minGB GB).")
+      }
+      Resolve-StorageDirectory -Path $rootPath
+      Resolve-StorageDirectory -Path $vmPath
+      Resolve-StorageDirectory -Path $vhdPath
+      Resolve-StorageDirectory -Path $imagePath
+      $data = [ordered]@{
+        rootPath = $rootPath
+        volume   = $volume
+      }
+    }
+
+    'storage-location-facts' {
+      $items = @()
+      foreach ($candidate in @($p.rootPaths)) {
+        $raw = [string]$candidate
+        $exists = $false
+        $volume = $null
+        try {
+          $full = Normalize-StorageRoot -Path $raw
+          $exists = [bool](Test-Path -LiteralPath $full -PathType Container)
+          $volume = Get-StorageDriveFacts -Path $full
+        } catch {}
+        $item = [ordered]@{ rootPath = $raw; exists = $exists }
+        if ($null -ne $volume) { $item['volume'] = $volume }
+        $items += $item
+      }
+      $data = [ordered]@{ locations = @($items) }
+    }
+
+    'storage-location-usage' {
+      $rootPath = Normalize-StorageRoot -Path ([string]$p.rootPath)
+      $prefix = $rootPath.TrimEnd('\') + '\'
+      $names = @()
+      foreach ($vm in @(Get-VM -ErrorAction Stop)) {
+        $paths = @([string]$vm.Path)
+        $paths += @(Get-VmAndSnapshotDiskPaths -vm $vm -Strict $true)
+        $inside = $false
+        foreach ($candidate in $paths) {
+          if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+          $normalized = $candidate.TrimEnd('\') + '\'
+          if ($normalized.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { $inside = $true; break }
+        }
+        if ($inside) { $names += [string]$vm.Name }
+      }
+      $data = [ordered]@{ vmNames = @($names | Sort-Object) }
+    }
+
+    'image-replicate' {
+      $sourceRoot = Normalize-StorageRoot -Path ([string]$p.sourceRoot)
+      $targetRoot = Normalize-StorageRoot -Path ([string]$p.targetRoot)
+      if ($sourceRoot -ieq $targetRoot) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Lokasi sumber dan tujuan harus berbeda.')
+      }
+      $image = Resolve-ImageById -Id ([string]$p.imageId) -RootPath $sourceRoot
+      $targetImages = Join-Path -Path $targetRoot -ChildPath 'Images'
+      $targetFull = [System.IO.Path]::GetFullPath((Join-Path -Path $targetImages -ChildPath ([string]$image.id).Replace('/', '\')))
+      $targetPrefix = $targetImages.TrimEnd('\') + '\'
+      if (-not $targetFull.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'ID image tidak valid.')
+      }
+      if (($targetFull.Length + 5) -gt $Limits.StoragePathMax) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Path image tujuan terlalu panjang (maksimal $($Limits.StoragePathMax) karakter).")
+      }
+      if (Test-Path -LiteralPath $targetFull) {
+        throw (New-OpsError -Code 'CONFLICT' -Message "Image '$($image.name)' sudah ada di lokasi tujuan: $targetFull")
+      }
+      $facts = Get-StorageDriveFacts -Path $targetRoot
+      if ([int64]$facts.free -lt [int64]$image.sizeBytes) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message "Ruang kosong di drive $($facts.name) tidak cukup untuk menyalin image ini.")
+      }
+      Resolve-StorageDirectory -Path (Split-Path -Path $targetFull -Parent)
+      # Salin ke nama sementara agar image setengah jadi tidak muncul di katalog atau terpakai.
+      $partFile = $targetFull + '.part'
+      if (Test-Path -LiteralPath $partFile) { Remove-Item -LiteralPath $partFile -Force -ErrorAction Stop }
+      try {
+        Copy-Item -LiteralPath ([string]$image.path) -Destination $partFile -ErrorAction Stop
+        Set-ItemProperty -LiteralPath $partFile -Name IsReadOnly -Value $false -ErrorAction Stop
+        Move-Item -LiteralPath $partFile -Destination $targetFull -ErrorAction Stop
+      } catch {
+        try {
+          if (Test-Path -LiteralPath $partFile) { Remove-Item -LiteralPath $partFile -Force -ErrorAction Stop }
+        } catch {}
+        throw
+      }
+      $data = [ordered]@{
+        message = "Image '$($image.name)' disalin ke '$targetRoot'."
+        path    = $targetFull
+      }
     }
 
     'storage-settings-set' {
@@ -1159,12 +1316,28 @@ try {
       $existing = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ieq $name })
       if ($existing.Count -gt 0) { throw (New-OpsError -Code 'CONFLICT' -Message "VM dengan nama '$name' sudah ada.") }
 
+      $locationRoot = ''
+      if ((Test-HasField $spec 'locationRoot') -and -not [string]::IsNullOrWhiteSpace([string]$spec.locationRoot)) {
+        $locationRoot = Normalize-StorageRoot -Path ([string]$spec.locationRoot)
+        $null = Get-StorageDriveFacts -Path $locationRoot
+      }
+
       $imageId = ([string]$spec.imageId).Trim()
       $image = $null
       if ($imageId) {
-        $image = Resolve-ImageById -Id $imageId
+        $image = Resolve-ImageById -Id $imageId -RootPath $locationRoot
       }
 
+      $cloneMode = 'copy'
+      if ((Test-HasField $spec 'cloneMode') -and -not [string]::IsNullOrWhiteSpace([string]$spec.cloneMode)) {
+        $cloneMode = ([string]$spec.cloneMode).Trim().ToLowerInvariant()
+        if ($cloneMode -notin @('copy', 'linked')) {
+          throw (New-OpsError -Code 'INVALID_INPUT' -Message "Mode deploy harus 'copy' atau 'linked'.")
+        }
+      }
+      if ($cloneMode -eq 'linked' -and -not $image) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Mode linked clone hanya dapat digunakan untuk deployment dari image.')
+      }
       $gen = [int]$spec.generation
       if ($image -and $gen -ne 2) {
         throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Deployment dari image saat ini hanya mendukung VM Generasi 2.')
@@ -1287,6 +1460,13 @@ try {
       if ($dir.Length -gt $Limits.StoragePathMax) {
         throw (New-OpsError -Code 'INVALID_INPUT' -Message "Lokasi penyimpanan terlalu panjang (maksimal $($Limits.StoragePathMax) karakter).")
       }
+      $locationVmDir = ''
+      if ($locationRoot) {
+        $locationVmDir = Join-Path -Path $locationRoot -ChildPath 'VMs'
+        $dir = Join-Path -Path $locationRoot -ChildPath 'Virtual Hard Disks'
+        Resolve-StorageDirectory -Path $locationVmDir
+        Resolve-StorageDirectory -Path $dir
+      }
       if (-not $dir) { $dir = [string]$vmHost.VirtualHardDiskPath }
       if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
         throw (New-OpsError -Code 'NOT_FOUND' -Message "Folder penyimpanan VHD tidak ditemukan di host: $dir")
@@ -1311,11 +1491,20 @@ try {
           $minimumGB = [math]::Ceiling($sourceVhdSize / 1GB)
           throw (New-OpsError -Code 'INVALID_INPUT' -Message "Disk untuk image ini minimal $minimumGB GB.")
         }
+        if ($cloneMode -ne 'linked') {
+          $targetFacts = $null
+          try { $targetFacts = Get-StorageDriveFacts -Path $dir } catch {}
+          if ($null -ne $targetFacts -and [int64]$targetFacts.free -lt [int64]$image.sizeBytes) {
+            throw (New-OpsError -Code 'INVALID_INPUT' -Message "Ruang kosong di drive $($targetFacts.name) tidak cukup untuk menyalin image ini.")
+          }
+        }
       }
 
       $vm = $null
       $vhdCreatedByOperation = $false
       $seedInfo = $null
+      $newVmExtra = @{}
+      if ($locationVmDir) { $newVmExtra['Path'] = $locationVmDir }
       try {
         if ($cloudSeed) {
           $cloudInitRoot = Get-ManagedCloudInitRoot
@@ -1324,15 +1513,23 @@ try {
 
         if ($image) {
           $vhdCreatedByOperation = $true
-          Copy-Item -LiteralPath ([string]$image.path) -Destination $vhdFile -ErrorAction Stop
+          if ($cloneMode -eq 'linked') {
+            # Parent dijadikan Read-Only agar tidak berubah tanpa sengaja; child hanya menyimpan perubahan.
+            Set-ItemProperty -LiteralPath ([string]$image.path) -Name IsReadOnly -Value $true -ErrorAction Stop
+            New-VHD -Path $vhdFile -ParentPath ([string]$image.path) -Differencing -ErrorAction Stop | Out-Null
+          } else {
+            Copy-Item -LiteralPath ([string]$image.path) -Destination $vhdFile -ErrorAction Stop
+            # Image bisa bertanda Read-Only (parent linked clone); salinan penuh harus dapat ditulis.
+            Set-ItemProperty -LiteralPath $vhdFile -Name IsReadOnly -Value $false -ErrorAction Stop
+          }
           if ($sizeBytes -gt [uint64]$sourceVhdSize) {
             Resize-VHD -Path $vhdFile -SizeBytes $sizeBytes -ErrorAction Stop
           }
           $vm = New-VM -Name $name -MemoryStartupBytes $startupBytes -Generation ([int16]$gen) `
-            -VHDPath $vhdFile -ErrorAction Stop
+            -VHDPath $vhdFile @newVmExtra -ErrorAction Stop
         } else {
           $vm = New-VM -Name $name -MemoryStartupBytes $startupBytes -Generation ([int16]$gen) `
-            -NewVHDPath $vhdFile -NewVHDSizeBytes $sizeBytes -ErrorAction Stop
+            -NewVHDPath $vhdFile -NewVHDSizeBytes $sizeBytes @newVmExtra -ErrorAction Stop
         }
         $vhdCreatedByOperation = $true
 
@@ -1434,7 +1631,7 @@ try {
       }
 
       $data = [ordered]@{
-        message  = "VM '$name' berhasil dibuat."
+        message  = $(if ($cloneMode -eq 'linked') { "VM '$name' berhasil dibuat sebagai linked clone dari image '$($image.name)'." } else { "VM '$name' berhasil dibuat." })
         vmName   = $name
         vhdPath  = $vhdFile
       }
@@ -1979,6 +2176,91 @@ try {
         message  = "Disk $ctrlType $ctrlNum`:$ctrlLoc pada VM '$($vm.Name)' di-resize menjadi $sizeGB GB. Perluas partisi/filesystem di dalam guest agar ruang baru terpakai."
         vmName   = [string]$vm.Name
         size     = $newBytes
+        diskPath = $diskPath
+      }
+    }
+
+    'disk-make-standalone' {
+      $vm = Find-Vm -Name ([string]$p.vmName)
+      $state = $vm.State.ToString()
+      if ($state -ne 'Off') {
+        throw (New-OpsError -Code 'CONFLICT' -Message "Disk VM '$($vm.Name)' hanya dapat dijadikan standalone saat VM Off (status: $state).")
+      }
+      $ctrlType = ([string]$p.controllerType).Trim()
+      $ctrlNum = [int]$p.controllerNumber
+      $ctrlLoc = [int]$p.controllerLocation
+      if ($ctrlType -notin @('IDE', 'SCSI') -or $ctrlNum -lt 0 -or $ctrlLoc -lt 0) {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Lokasi controller disk tidak valid.')
+      }
+      if (@(Get-VMSnapshot -VM $vm -ErrorAction Stop).Count -gt 0) {
+        throw (New-OpsError -Code 'CONFLICT' -Message "VM '$($vm.Name)' masih memiliki checkpoint. Hapus checkpoint terlebih dahulu sebelum menjadikan disk standalone.")
+      }
+      $disk = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | Where-Object {
+        $_.ControllerType.ToString() -ieq $ctrlType -and [int]$_.ControllerNumber -eq $ctrlNum -and [int]$_.ControllerLocation -eq $ctrlLoc
+      } | Select-Object -First 1)
+      if ($disk.Count -eq 0) {
+        throw (New-OpsError -Code 'NOT_FOUND' -Message "Disk di $ctrlType ${ctrlNum}:${ctrlLoc} tidak ditemukan pada VM '$($vm.Name)'.")
+      }
+      $diskPath = [string]$disk[0].Path
+      if ([string]::IsNullOrWhiteSpace($diskPath) -or -not (Test-Path -LiteralPath $diskPath -PathType Leaf)) {
+        throw (New-OpsError -Code 'NOT_FOUND' -Message 'File disk virtual tidak ditemukan di host.')
+      }
+      $vhd = Get-VHD -Path $diskPath -ErrorAction Stop
+      if ($vhd.VhdType.ToString() -ne 'Differencing') {
+        throw (New-OpsError -Code 'INVALID_INPUT' -Message 'Disk ini sudah berdiri sendiri (bukan differencing disk).')
+      }
+      # Disk lain pada host tidak boleh bergantung pada child ini (mis. child dipakai sebagai parent).
+      $dependents = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ine $vm.Name } | ForEach-Object {
+        $other = $_
+        foreach ($d in @(Get-VMHardDiskDrive -VM $other -ErrorAction SilentlyContinue)) {
+          $dPath = [string]$d.Path
+          if ($dPath -and (@(Get-VhdParentChain -Path $dPath) | Where-Object { $_ -ieq $diskPath })) { $other.Name; break }
+        }
+      })
+      if ($dependents.Count -gt 0) {
+        throw (New-OpsError -Code 'CONFLICT' -Message "Disk ini menjadi parent bagi VM lain ($($dependents -join ', ')); tidak dapat dijadikan standalone.")
+      }
+
+      # Alur aman: pindahkan child ke nama sementara, konversi ke nama aslinya, hapus child bila sukses,
+      # atau kembalikan child bila gagal. Konfigurasi VM tetap menunjuk path yang sama.
+      $dir = Split-Path -Path $diskPath -Parent
+      $stem = [System.IO.Path]::GetFileNameWithoutExtension($diskPath)
+      $ext = [System.IO.Path]::GetExtension($diskPath)
+      $tempSource = Join-Path -Path $dir -ChildPath ($stem + '.standalone-src' + $ext)
+      if (Test-Path -LiteralPath $tempSource) {
+        throw (New-OpsError -Code 'CONFLICT' -Message "File sementara sudah ada: $tempSource. Periksa dan hapus secara manual.")
+      }
+      $parentBefore = [string]$vhd.ParentPath
+      $childReadOnly = [bool](Get-Item -LiteralPath $diskPath).IsReadOnly
+      if ($childReadOnly) { Set-ItemProperty -LiteralPath $diskPath -Name IsReadOnly -Value $false -ErrorAction Stop }
+      Rename-Item -LiteralPath $diskPath -NewName ([System.IO.Path]::GetFileName($tempSource)) -ErrorAction Stop
+      try {
+        Convert-VHD -Path $tempSource -DestinationPath $diskPath -VHDType Dynamic -ErrorAction Stop
+        $converted = Get-VHD -Path $diskPath -ErrorAction Stop
+        if ($converted.VhdType.ToString() -eq 'Differencing' -or -not [string]::IsNullOrWhiteSpace([string]$converted.ParentPath)) {
+          throw (New-OpsError -Code 'INTERNAL' -Message 'Hasil konversi masih berupa differencing disk.')
+        }
+      } catch {
+        $original = $_.Exception.Message
+        $failureCode = Get-OpsErrorCode -ErrorRecord $_ -Default 'INTERNAL'
+        $rollbackNote = ''
+        try {
+          if (Test-Path -LiteralPath $diskPath) { Remove-Item -LiteralPath $diskPath -Force -ErrorAction Stop }
+          Rename-Item -LiteralPath $tempSource -NewName ([System.IO.Path]::GetFileName($diskPath)) -ErrorAction Stop
+        } catch {
+          $rollbackNote = " Pemulihan otomatis gagal; disk asli ada di '$tempSource'. Periksa dan pulihkan secara manual."
+        }
+        throw (New-OpsError -Code $failureCode -Message "Gagal menjadikan disk standalone: $original$rollbackNote")
+      }
+      $cleanupNote = ''
+      try {
+        Remove-Item -LiteralPath $tempSource -Force -ErrorAction Stop
+      } catch {
+        $cleanupNote = " File child lama '$tempSource' tidak dapat dihapus; hapus secara manual."
+      }
+      $data = [ordered]@{
+        message  = "Disk $ctrlType $ctrlNum`:$ctrlLoc pada VM '$($vm.Name)' kini berdiri sendiri dan tidak lagi bergantung pada '$parentBefore'.$cleanupNote"
+        vmName   = [string]$vm.Name
         diskPath = $diskPath
       }
     }

@@ -520,3 +520,127 @@ test('navigate ke halaman yang sama dan popstate menutup halaman Create VM', (t)
   assert.equal(store.state.modal, null);
   assert.equal(store.state.modalBusy, false);
 });
+
+function freshImagesState(extra = {}) {
+  return {
+    jobs: [],
+    images: { loaded: false, loading: false, error: null, locationId: 'default', imagePath: '', list: [], ...extra },
+    storageLocations: { loaded: true, loading: false, error: null, list: [] },
+  };
+}
+
+test('loadImages memuat katalog per lokasi dan mengabaikan respons lama', async (t) => {
+  installWindow('/');
+  cleanup(t);
+  resetStore();
+  store.set(freshImagesState());
+
+  const urls = [];
+  const resolvers = [];
+  globalThis.fetch = (url) => {
+    urls.push(url);
+    return new Promise((resolve) => {
+      resolvers.push((body) => resolve({ ok: true, status: 200, text: async () => JSON.stringify(body) }));
+    });
+  };
+  t.after(() => {
+    delete globalThis.fetch;
+  });
+
+  const first = store.loadImages('loc-1');
+  const second = store.loadImages('loc-2');
+  assert.equal(store.state.images.locationId, 'loc-2');
+  assert.equal(store.state.images.loaded, false);
+  assert.deepEqual(urls, [
+    '/api/hosts/local/images?location=loc-1',
+    '/api/hosts/local/images?location=loc-2',
+  ]);
+
+  resolvers[1]({ imagePath: 'G:\\H\\Images', images: [{ id: 'b.vhdx', name: 'b' }] });
+  await second;
+  resolvers[0]({ imagePath: 'F:\\H\\Images', images: [{ id: 'a.vhdx', name: 'a' }] });
+  await first;
+  assert.equal(store.state.images.imagePath, 'G:\\H\\Images');
+  assert.deepEqual(store.state.images.list.map((image) => image.id), ['b.vhdx']);
+
+  const third = store.loadImages('default');
+  assert.equal(urls[2], '/api/hosts/local/images');
+  resolvers[2]({ imagePath: 'D:\\H\\Images', images: [] });
+  await third;
+  assert.equal(store.state.images.locationId, 'default');
+  assert.equal(store.state.images.loaded, true);
+});
+
+test('replicateImage mengirim lokasi sumber dan tujuan lalu mencatat job', async (t) => {
+  installWindow('/');
+  cleanup(t);
+  resetStore();
+  const toasts = [];
+  store.setToastFn((toast) => toasts.push(toast));
+  store.set(freshImagesState({ locationId: 'loc-1', loaded: true }));
+  store.openReplicateModal({ id: 'ubuntu/disk.vhdx', name: 'ubuntu' });
+  assert.equal(store.state.modal.kind, 'replicate');
+  assert.equal(store.state.modal.sourceLocationId, 'loc-1');
+
+  const calls = [];
+  const job = {
+    id: 'job-9',
+    kind: 'image-replicate',
+    hostId: 'local',
+    vmName: '',
+    imageName: 'ubuntu',
+    sourceLabel: 'SSD-F',
+    targetLabel: 'G',
+    status: 'running',
+    user: 'Admin',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: null,
+    message: 'Copying',
+  };
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+    return { ok: true, status: 202, text: async () => JSON.stringify({ job }) };
+  };
+  t.after(() => {
+    delete globalThis.fetch;
+  });
+
+  assert.equal(await store.replicateImage('loc-2'), true);
+  assert.equal(calls[0].url, '/api/hosts/local/images/replicate');
+  assert.deepEqual(calls[0].body, {
+    imageId: 'ubuntu/disk.vhdx',
+    sourceLocationId: 'loc-1',
+    targetLocationId: 'loc-2',
+  });
+  assert.equal(store.state.modal, null);
+  assert.equal(store.state.jobs[0].kind, 'image-replicate');
+  assert.equal(toasts[0].type, 'info');
+
+  // Job selesai: toast khusus image, bukan "VM created".
+  store.setToastFn((toast) => toasts.push(toast));
+  store.loadImages = () => {};
+  store.upsertJob({ ...job, status: 'done', message: 'Image copied.', finishedAt: '2026-01-01T00:01:00.000Z' });
+  const last = toasts[toasts.length - 1];
+  assert.equal(last.type, 'info');
+  assert.equal([].concat(last.body.props.children)[0].props.children, 'Image copied');
+});
+
+test('openCreateModal tanpa image kembali ke lokasi default, dengan image mempertahankan lokasi', (t) => {
+  installWindow('/');
+  cleanup(t);
+  resetStore();
+  const loaded = [];
+  store.loadImages = (location) => loaded.push(location);
+  store.loadSwitches = () => {};
+  store.loadStorageLocations = () => {};
+  store.set({
+    switches: { loaded: true, loading: false, error: null, list: [] },
+    ...freshImagesState({ locationId: 'loc-1', loaded: true }),
+  });
+
+  store.openCreateModal('a.vhdx');
+  assert.deepEqual(loaded, []);
+  store.closeModal();
+  store.openCreateModal();
+  assert.deepEqual(loaded, ['default']);
+});

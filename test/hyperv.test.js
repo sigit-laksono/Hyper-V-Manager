@@ -129,6 +129,7 @@ test('normalizeDetails menormalkan disk, DVD, dan checkpoint', () => {
     size: 10737418240,
     fileSize: null,
     vhdType: 'Dynamic',
+    parentPath: null,
   });
   assert.equal(details.dvdDrives.length, 2);
   assert.equal(details.dvdDrives[0].path, 'D:\\ISO\\installer.iso');
