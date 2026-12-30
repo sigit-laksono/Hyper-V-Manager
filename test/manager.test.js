@@ -481,6 +481,104 @@ test('createVm menolak CPU melebihi logical processor host tanpa memanggil servi
   }
 });
 
+test('startCreateVm menjalankan pembuatan VM di latar belakang dan mengirim event job', async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let createCalls = 0;
+  const service = {
+    async snapshot() {
+      return { host: { computerName: 'H' }, vms: [] };
+    },
+    async createVm(spec) {
+      createCalls += 1;
+      await gate;
+      return { message: `VM '${spec.name}' was created.` };
+    },
+  };
+  const audit = makeAudit();
+  const manager = new Manager({ service, audit, config: { pollIntervalMs: 60000 }, hostId: 'local' });
+  const events = [];
+  manager.on('job', (job) => events.push(job));
+  try {
+    const job = manager.startCreateVm(validSpec({ name: 'Lab-01' }), admin, '127.0.0.1');
+    assert.equal(job.status, 'running');
+    assert.equal(job.kind, 'vm-create');
+    assert.equal(job.vmName, 'Lab-01');
+    assert.equal(job.hostId, 'local');
+    assert.equal(job.user, 'admin');
+    assert.equal(createCalls, 1);
+    assert.equal(manager.pendingNames.has('lab-01'), true);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].status, 'running');
+    assert.equal(manager.getJobs().length, 1);
+
+    assert.throws(
+      () => manager.startCreateVm(validSpec({ name: 'LAB-01' }), admin, '127.0.0.1'),
+      (err) => err instanceof UserError && err.status === 409 && /already being created/.test(err.message),
+    );
+    assert.equal(createCalls, 1);
+
+    release();
+    await delay(10);
+    const jobs = manager.getJobs();
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].status, 'done');
+    assert.equal(jobs[0].vmName, 'Lab-01');
+    assert.match(jobs[0].message, /Lab-01/);
+    assert.ok(jobs[0].finishedAt);
+    assert.equal(manager.pendingNames.size, 0);
+    assert.equal(events.length, 2);
+    assert.equal(events[1].status, 'done');
+    assert.deepEqual(
+      audit.entries.map((entry) => [entry.action, entry.target, entry.result]),
+      [['vm.create', 'Lab-01', 'ok']],
+    );
+  } finally {
+    manager.stop();
+  }
+});
+
+test('startCreateVm mencatat kegagalan sebagai job error dan mengembalikan validasi secara sinkron', async () => {
+  const service = {
+    async snapshot() {
+      return { host: { computerName: 'H' }, vms: [] };
+    },
+    async createVm() {
+      throw new AgentError('NOT_FOUND', 'VHD storage folder not found on the host.');
+    },
+  };
+  const audit = makeAudit();
+  const manager = new Manager({ service, audit, config: { pollIntervalMs: 60000 } });
+  const events = [];
+  manager.on('job', (job) => events.push(job));
+  try {
+    assert.throws(
+      () => manager.startCreateVm(validSpec({ name: 'Bad/Name' }), admin, '127.0.0.1'),
+      (err) => err instanceof UserError && err.status === 400,
+    );
+    assert.equal(manager.getJobs().length, 0);
+
+    const job = manager.startCreateVm(validSpec({ name: 'Lab-02' }), admin, '127.0.0.1');
+    assert.equal(job.status, 'running');
+    await delay(10);
+    const [finished] = manager.getJobs();
+    assert.equal(finished.id, job.id);
+    assert.equal(finished.status, 'error');
+    assert.equal(finished.code, 'NOT_FOUND');
+    assert.match(finished.error, /VHD storage folder not found/);
+    assert.equal(manager.pendingNames.size, 0);
+    assert.equal(events.at(-1).status, 'error');
+    assert.deepEqual(
+      audit.entries.map((entry) => [entry.action, entry.target, entry.result]),
+      [['vm.create', 'Lab-02', 'error']],
+    );
+  } finally {
+    manager.stop();
+  }
+});
+
 test('kegagalan menulis audit log ke disk tidak menggagalkan aksi VM', async () => {
   const dir = makeTempDir('hv-manager-');
   try {

@@ -60,6 +60,7 @@ import {
 } from './switch-network.js';
 
 export const ACTIONS = ['start', 'shutdown', 'turnoff', 'restart', 'reset', 'pause', 'resume', 'save'];
+const MAX_JOBS = 50;
 
 export const ACTION_LABELS = {
   start: 'Start',
@@ -1018,6 +1019,8 @@ export class Manager extends EventEmitter {
     this.switchBusy = false;
     this.storageBusy = false;
     this.pendingNames = new Set();
+    this.jobs = new Map();
+    this.jobSeq = 0;
     this.lastFingerprint = '';
     this.pollTimer = null;
     this.pollPromise = null;
@@ -1365,7 +1368,7 @@ export class Manager extends EventEmitter {
     });
   }
 
-  async createVm(input, user, ip) {
+  _prepareCreateVm(input) {
     const spec = validateCreateSpec(input);
     const key = spec.name.toLowerCase();
     if (this.pendingNames.has(key)) {
@@ -1375,6 +1378,11 @@ export class Manager extends EventEmitter {
     if (hostLp > 0 && spec.cpuCount > hostLp) {
       throw new UserError(`Virtual CPU count (${spec.cpuCount}) exceeds the host's logical processors (${hostLp}).`, 400);
     }
+    return spec;
+  }
+
+  async _executeCreateVm(spec, user, ip) {
+    const key = spec.name.toLowerCase();
     this.pendingNames.add(key);
     try {
       let result;
@@ -1411,6 +1419,67 @@ export class Manager extends EventEmitter {
     } finally {
       this.pendingNames.delete(key);
     }
+  }
+
+  async createVm(input, user, ip) {
+    const spec = this._prepareCreateVm(input);
+    return this._executeCreateVm(spec, user, ip);
+  }
+
+  _storeJob(job) {
+    this.jobs.set(job.id, job);
+    for (const [id, entry] of this.jobs) {
+      if (this.jobs.size <= MAX_JOBS) break;
+      if (entry.status === 'running') continue;
+      this.jobs.delete(id);
+    }
+  }
+
+  getJobs() {
+    return [...this.jobs.values()].map((job) => ({ ...job }));
+  }
+
+  startCreateVm(input, user, ip) {
+    const spec = this._prepareCreateVm(input);
+    const job = {
+      id: `job-${++this.jobSeq}`,
+      kind: 'vm-create',
+      hostId: this.hostId || null,
+      vmName: spec.name,
+      status: 'running',
+      user: user.username,
+      role: user.role,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      message: spec.imageId
+        ? `Copying image disk and creating VM '${spec.name}'…`
+        : `Creating VM '${spec.name}'…`,
+      error: null,
+      code: null,
+      indeterminate: false,
+    };
+    this._storeJob(job);
+    const snapshot = () => ({ ...job });
+    this.emit('job', snapshot());
+    this._executeCreateVm(spec, user, ip).then(
+      (result) => {
+        job.status = 'done';
+        job.message = result?.message || `VM '${spec.name}' was created.`;
+        job.error = null;
+        job.finishedAt = new Date().toISOString();
+        this.emit('job', snapshot());
+      },
+      (err) => {
+        job.status = 'error';
+        job.message = err?.message || `Couldn't create VM '${spec.name}'.`;
+        job.error = job.message;
+        job.code = err?.code || null;
+        job.indeterminate = Boolean(err?.indeterminate);
+        job.finishedAt = new Date().toISOString();
+        this.emit('job', snapshot());
+      },
+    );
+    return snapshot();
   }
 
   async deleteVm(vmName, deleteVhds, user, ip) {

@@ -86,6 +86,7 @@ const initialState = () => ({
   details: emptyDetails(),
   modal: null,
   modalBusy: false,
+  jobs: [],
   pending: new Set(),
   selection: new Set(),
   selectMode: false,
@@ -231,7 +232,9 @@ class AppStore {
   navigate(page) {
     if (!this.state.me) return;
     const next = normalizePage(page, this.state.me.role);
+    const createOpen = this.state.modal?.kind === 'create';
     if (next === this.state.page) {
+      if (createOpen) this.set({ modal: null, modalBusy: false });
       if (next === 'vms' && this.state.drawerVm) {
         this.closeDrawer();
         return;
@@ -247,6 +250,7 @@ class AppStore {
       drawerVm: null,
       lastDrawerSig: '',
       details: { ...emptyDetails(), seq: this.detailSeq },
+      ...(createOpen ? { modal: null, modalBusy: false } : {}),
     });
     this.syncUrl({ push: true });
   }
@@ -257,10 +261,12 @@ class AppStore {
     const page = normalizePage(raw, this.state.me.role);
     if (page === this.state.page && raw === page) return;
     const pageChanged = page !== this.state.page;
+    const createOpen = this.state.modal?.kind === 'create';
     this.drawerPushed = false;
     this.set({
       page,
       ...(pageChanged ? { selection: new Set(), selectMode: false } : {}),
+      ...(createOpen ? { modal: null, modalBusy: false } : {}),
       ...(pageChanged && this.state.drawerVm
         ? {
             drawerVm: null,
@@ -281,6 +287,7 @@ class AppStore {
     const rawPage = readPageFromHash(window.location.hash);
     const page = normalizePage(rawPage, this.state.me.role);
     const pageChanged = page !== this.state.page;
+    const createOpen = this.state.modal?.kind === 'create';
     this.set({
       query: url.q,
       filter: url.status,
@@ -289,6 +296,7 @@ class AppStore {
       page,
       selection: new Set(),
       ...(pageChanged ? { selectMode: false } : {}),
+      ...(createOpen ? { modal: null, modalBusy: false } : {}),
     });
 
     if (url.vm) {
@@ -383,6 +391,7 @@ class AppStore {
       details: emptyDetails(),
       modal: null,
       modalBusy: false,
+      jobs: [],
       pending: new Set(),
       selection: new Set(),
       selectMode: false,
@@ -462,6 +471,7 @@ class AppStore {
       state: emptyState(),
       modal: null,
       modalBusy: false,
+      jobs: [],
       drawerVm: null,
       details: emptyDetails(),
       query: '',
@@ -568,6 +578,14 @@ class AppStore {
       if (this.es !== es) return;
       this.parseEvent(e, (d) => this.onVmEvent(d));
     });
+    es.addEventListener('jobs', (e) => {
+      if (this.es !== es) return;
+      this.parseEvent(e, (d) => this.applyJobsList(d?.jobs));
+    });
+    es.addEventListener('job', (e) => {
+      if (this.es !== es) return;
+      this.parseEvent(e, (d) => this.upsertJob(d));
+    });
     es.addEventListener('expired', () => {
       if (this.es !== es) return;
       try {
@@ -656,6 +674,7 @@ class AppStore {
     });
     if (sync) this.syncUrl();
     this.refreshHostState(hostId).catch(() => {});
+    this.refreshJobs(hostId);
     this.fetchHostMetrics();
     return true;
   }
@@ -793,6 +812,71 @@ class AppStore {
     this.set({ activity });
   }
 
+  jobHostId(job) {
+    return job?.hostId || 'local';
+  }
+
+  notifyJobFinished(job) {
+    if (!job) return;
+    if (job.status === 'done') {
+      this.toast('success', 'VM created', job.message || `VM '${job.vmName}' was created.`);
+    } else if (job.status === 'error') {
+      this.toast(
+        'error',
+        job.indeterminate ? 'Status uncertain' : 'VM creation failed',
+        job.message || `Couldn't create VM '${job.vmName}'.`,
+      );
+    }
+  }
+
+  applyJobsList(list) {
+    if (!Array.isArray(list)) return;
+    const prevById = new Map(this.state.jobs.map((job) => [job.id, job]));
+    const next = [];
+    for (const incoming of list) {
+      if (!incoming || !incoming.id) continue;
+      const prev = prevById.get(incoming.id) || null;
+      const transitioned = Boolean(prev && prev.status === 'running' && incoming.status !== 'running');
+      // `live` menandai job yang aktif/berubah selama sesi ini, agar riwayat lama
+      // dari server tidak memenuhi layar dengan banner yang sudah selesai.
+      const live = incoming.status === 'running' || transitioned;
+      next.push({ ...incoming, live });
+      if (transitioned) this.notifyJobFinished(incoming);
+    }
+    this.set({ jobs: next });
+  }
+
+  upsertJob(job, { notify = true } = {}) {
+    if (!job || !job.id) return;
+    const prev = this.state.jobs.find((item) => item.id === job.id) || null;
+    const transitioned = Boolean(prev && prev.status === 'running' && job.status !== 'running');
+    const nextJob = {
+      ...job,
+      live: job.status === 'running' || transitioned || Boolean(prev?.live),
+    };
+    const jobs = prev
+      ? this.state.jobs.map((item) => (item.id === job.id ? nextJob : item))
+      : [...this.state.jobs, nextJob];
+    this.set({ jobs });
+    if (notify && transitioned) this.notifyJobFinished(job);
+  }
+
+  dismissJob(id) {
+    this.set({ jobs: this.state.jobs.filter((job) => job.id !== id) });
+  }
+
+  async refreshJobs(hostId = this.getHostId()) {
+    try {
+      const res = await api('GET', this.hostApi('/vms/jobs', hostId));
+      if (!this.state.me || this.getHostId() !== hostId) return;
+      const incoming = Array.isArray(res?.jobs) ? res.jobs : [];
+      const others = this.state.jobs.filter((job) => this.jobHostId(job) !== hostId);
+      this.applyJobsList([...others, ...incoming]);
+    } catch {
+      // Status job juga datang lewat SSE; kegagalan refresh tidak perlu mengganggu UI.
+    }
+  }
+
   onVmEvent(ev) {
     const vmName = ev?.vmName;
     if (!vmName || !this.state.drawerVm) return;
@@ -811,6 +895,7 @@ class AppStore {
       hostsRes?.defaultHostId || hosts.find((h) => h.isDefault)?.id || hosts[0]?.id || 'local';
     this.applyHosts(hosts, defaultHostId);
     const hostId = this.getHostId();
+    this.refreshJobs(hostId);
     const [st, act] = await Promise.all([
       api('GET', this.hostApi('/state', hostId)),
       api('GET', '/api/activity?limit=100'),
@@ -1542,10 +1627,14 @@ class AppStore {
     const hostId = this.getHostId();
     this.set({ modalBusy: true, modal: { ...modal, error: null } });
     try {
-      await api('POST', this.hostApi('/vms', hostId), payload, {
-        timeoutMs: VM_LONG_OPERATION_TIMEOUT_MS,
-      });
-      this.toast('success', 'VM created', `VM '${payload.name}' was created.`);
+      const res = await api('POST', this.hostApi('/vms/jobs', hostId), payload);
+      const job = res?.job || null;
+      if (job) this.upsertJob({ ...job, hostId: job.hostId || hostId }, { notify: false });
+      this.toast(
+        'info',
+        'VM deployment started',
+        `VM '${payload.name}' is being created in the background. You'll be notified when it finishes.`,
+      );
       this.set({ modal: null, modalBusy: false });
       return true;
     } catch (err) {

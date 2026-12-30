@@ -1119,6 +1119,12 @@ svg.lucide {
   }
 }
 
+/* ---------- create VM page ---------------------------------------------- */
+
+.create-vm-footer {
+  background: var(--color-background-surface);
+}
+
 /* ---------- users page --------------------------------------------------- */
 
 .users-table-card {

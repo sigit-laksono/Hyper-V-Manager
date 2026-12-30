@@ -828,7 +828,7 @@ export class HyperVService {
   }
 
   async createVm(spec) {
-    return this.runOps({ op: 'create-vm', spec }, 600000, { write: true });
+    return this.runOps({ op: 'create-vm', spec }, 1800000, { write: true });
   }
 
   async getStorageSettings() {

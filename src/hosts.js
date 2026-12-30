@@ -111,6 +111,9 @@ export class MultiHostManager extends EventEmitter {
       manager.on('vmChanged', (vmName) =>
         this.emit('vmChanged', { hostId: hostConfig.id, vmName }),
       );
+      manager.on('job', (job) =>
+        this.emit('job', { ...job, hostId: job.hostId || hostConfig.id }),
+      );
       const context = { config: hostConfig, service, manager };
       this.contexts.set(hostConfig.id, context);
       if (!localContext && String(hostConfig.type || 'local').toLowerCase() === 'local') {
@@ -222,6 +225,13 @@ export class MultiHostManager extends EventEmitter {
 
   getAllStates() {
     return [...this.contexts.values()].map(({ manager }) => manager.getState());
+  }
+
+  getJobs(hostId = null) {
+    if (hostId != null && hostId !== '') {
+      return this.managerFor(hostId).getJobs();
+    }
+    return [...this.contexts.values()].flatMap(({ manager }) => manager.getJobs());
   }
 
   async pollAll(force = false) {

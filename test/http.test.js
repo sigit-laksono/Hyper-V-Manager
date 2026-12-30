@@ -1697,6 +1697,78 @@ test('integration HTTP: SSE /api/events mengirim retry, event state, dan presenc
   }
 });
 
+test('integration HTTP: deploy VM berjalan di latar belakang lewat /api/vms/jobs dan SSE', async () => {
+  const ctx = await startTestServer();
+  try {
+    const { cookie } = await login(ctx.port, 'admin', 'AdminPass123');
+    const viewer = await login(ctx.port, 'viewer', 'ViewerPass123');
+    const sse = await openSse(ctx.port, cookie);
+    try {
+      await waitUntil(() => /event: jobs\ndata:/.test(sse.text));
+      assert.match(sse.text, /event: jobs\ndata: \{"jobs":\[\]\}/);
+
+      const spec = {
+        name: 'Background-01',
+        generation: 2,
+        cpuCount: 2,
+        memoryMB: 2048,
+        diskGB: 20,
+        dynamicMemory: false,
+        switchName: 'Default Switch',
+        isoPath: '',
+        startAfterCreate: false,
+      };
+
+      const denied = await request(ctx.port, {
+        method: 'POST',
+        urlPath: '/api/vms/jobs',
+        headers: { ...CSRF, cookie: viewer.cookie },
+        body: spec,
+      });
+      assert.equal(denied.status, 403);
+
+      const unauth = await request(ctx.port, { urlPath: '/api/vms/jobs' });
+      assert.equal(unauth.status, 401);
+
+      const created = await request(ctx.port, {
+        method: 'POST',
+        urlPath: '/api/vms/jobs',
+        headers: { ...CSRF, cookie },
+        body: spec,
+      });
+      assert.equal(created.status, 202);
+      assert.ok(created.json.job.id);
+      assert.equal(created.json.job.kind, 'vm-create');
+      assert.equal(created.json.job.vmName, 'Background-01');
+      assert.equal(created.json.job.status, 'running');
+      assert.equal(created.json.job.user, 'admin');
+
+      await waitUntil(() =>
+        /event: job\ndata: \{.*"vmName":"Background-01".*"status":"done"/.test(sse.text),
+      );
+
+      const viewerList = await request(ctx.port, {
+        urlPath: '/api/vms/jobs',
+        headers: { cookie: viewer.cookie },
+      });
+      assert.equal(viewerList.status, 200);
+      assert.equal(viewerList.json.jobs.length, 1);
+      assert.equal(viewerList.json.jobs[0].status, 'done');
+      assert.match(viewerList.json.jobs[0].message, /Background-01/);
+
+      const details = await request(ctx.port, {
+        urlPath: '/api/vms/Background-01/details',
+        headers: { cookie },
+      });
+      assert.equal(details.status, 200);
+    } finally {
+      sse.close();
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('integration HTTP: aset statis mengirim header CSP dan kompresi gzip/br', async () => {
   const ctx = await startTestServer();
   try {

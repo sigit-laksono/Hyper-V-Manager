@@ -45,7 +45,10 @@ test('cloud-init membentuk seed NoCloud dengan hostname, user, dan SSH key', () 
   assert.match(seed.userData, /name: "ubuntu"/);
   assert.match(seed.userData, /ssh_authorized_keys:/);
   assert.match(seed.userData, /ssh_pwauth: false/);
-  assert.match(seed.userData, /systemctl, enable, --now, ssh/);
+  assert.match(seed.userData, /systemctl cat ssh\.socket/);
+  assert.match(seed.userData, /systemctl enable --now ssh\.socket/);
+  assert.match(seed.userData, /^\s+systemctl enable --now ssh$/m);
+  assert.doesNotMatch(seed.userData, /systemctl, enable, --now, ssh/);
   assert.match(seed.networkConfig, /dhcp4: true/);
 });
 
@@ -239,6 +242,6 @@ test('HyperVService meneruskan seed cloud-init ke operasi create-vm', async () =
   assert.equal(calls.length, 1);
   assert.equal(calls[0].payload.op, 'create-vm');
   assert.equal(calls[0].payload.spec.cloudInit.seed, spec.cloudInit.seed);
-  assert.equal(calls[0].timeoutMs, 600000);
+  assert.equal(calls[0].timeoutMs, 1800000);
   assert.deepEqual(calls[0].options, { write: true });
 });

@@ -7,6 +7,7 @@ import { useStoreSelector } from './useStoreState.js';
 import TopBar from './TopBar.jsx';
 import SideBar from './SideBar.jsx';
 import Banners from './Banners.jsx';
+import JobsPanel from './JobsPanel.jsx';
 import DashboardPage from '../pages/DashboardPage.jsx';
 import VmsPage from '../pages/VmsPage.jsx';
 import NetworkPage from '../pages/NetworkPage.jsx';
@@ -15,12 +16,14 @@ import ImagesPage from '../pages/ImagesPage.jsx';
 import SettingsPage from '../pages/SettingsPage.jsx';
 
 const VmDetailPage = lazy(() => import('../pages/VmDetailPage.jsx'));
+const CreateVmPage = lazy(() => import('../pages/CreateVmPage.jsx'));
 const Modals = lazy(() => import('./Modals.jsx'));
 
 const selectPage = (state) => state.page;
 const selectRole = (state) => state.me?.role || '';
 const selectDetailVm = (state) => state.drawerVm;
-const selectLazyOpen = (state) => Boolean(state.modal);
+const selectCreateOpen = (state) => state.modal?.kind === 'create';
+const selectLazyOpen = (state) => Boolean(state.modal) && state.modal.kind !== 'create';
 
 function LazyFallback() {
   return (
@@ -40,10 +43,20 @@ function DetailFallback() {
   );
 }
 
+function CreateFallback() {
+  return (
+    <HStack className="vm-detail-fallback" hAlign="center" vAlign="center" gap={2}>
+      <Spinner size="sm" label="Loading Create VM form" />
+      <Text type="supporting">Loading form…</Text>
+    </HStack>
+  );
+}
+
 export default function AppShell() {
   const page = useStoreSelector(selectPage);
   const role = useStoreSelector(selectRole);
   const detailVm = useStoreSelector(selectDetailVm);
+  const createOpen = useStoreSelector(selectCreateOpen);
   const lazyOpen = useStoreSelector(selectLazyOpen);
   const isAdmin = role === 'admin';
   const activePage =
@@ -62,20 +75,29 @@ export default function AppShell() {
       >
         <VStack className="page-container" gap={4}>
           <Banners />
-          {activePage === 'dashboard' ? <DashboardPage /> : null}
-          {activePage === 'vms' ? (
-            detailVm ? (
-              <Suspense fallback={<DetailFallback />}>
-                <VmDetailPage />
-              </Suspense>
-            ) : (
-              <VmsPage />
-            )
-          ) : null}
-          {activePage === 'network' ? <NetworkPage /> : null}
-          {activePage === 'images' && isAdmin ? <ImagesPage /> : null}
-          {activePage === 'users' && isAdmin ? <UsersPage /> : null}
-          {activePage === 'settings' && isAdmin ? <SettingsPage /> : null}
+          <JobsPanel />
+          {createOpen && isAdmin ? (
+            <Suspense fallback={<CreateFallback />}>
+              <CreateVmPage />
+            </Suspense>
+          ) : (
+            <>
+              {activePage === 'dashboard' ? <DashboardPage /> : null}
+              {activePage === 'vms' ? (
+                detailVm ? (
+                  <Suspense fallback={<DetailFallback />}>
+                    <VmDetailPage />
+                  </Suspense>
+                ) : (
+                  <VmsPage />
+                )
+              ) : null}
+              {activePage === 'network' ? <NetworkPage /> : null}
+              {activePage === 'images' && isAdmin ? <ImagesPage /> : null}
+              {activePage === 'users' && isAdmin ? <UsersPage /> : null}
+              {activePage === 'settings' && isAdmin ? <SettingsPage /> : null}
+            </>
+          )}
         </VStack>
       </Shell>
       <Suspense fallback={lazyOpen ? <LazyFallback /> : null}>

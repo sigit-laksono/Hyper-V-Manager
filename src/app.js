@@ -409,7 +409,7 @@ export function createRequestHandler({
       if (!sseClients.has(client)) continue;
       if (client.hostFilter && options.scoped !== false) {
         const eventHostId = data?.hostId ?? null;
-        if ((event === 'state' || event === 'vm-event') && eventHostId !== client.hostFilter) continue;
+        if ((event === 'state' || event === 'vm-event' || event === 'job') && eventHostId !== client.hostFilter) continue;
         if (
           event === 'activity' &&
           data?.host != null &&
@@ -464,6 +464,9 @@ export function createRequestHandler({
     } else {
       broadcast('vm-event', { vmName: payload });
     }
+  });
+  manager.on('job', (job) => {
+    if (job && typeof job === 'object') broadcast('job', job);
   });
   audit.on('entry', (entry) => broadcast('activity', entry));
 
@@ -764,6 +767,8 @@ export function createRequestHandler({
     } else {
       send('state', manager.getState());
     }
+    const jobs = typeof manager.getJobs === 'function' ? manager.getJobs(scopedHostId) : [];
+    send('jobs', { jobs });
     send('presence', buildPresence());
     broadcastPresence();
 
@@ -1244,6 +1249,24 @@ export function createRequestHandler({
         const switchName = decodeParam(switchMatch[1]);
         const result = await mgr.deleteSwitch(switchName, session, getClientIp(req));
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/vms/jobs' && method === 'GET') {
+        requireAuth(req);
+        const jobs = typeof mgr.getJobs === 'function' ? mgr.getJobs() : [];
+        sendJson(res, 200, { jobs });
+        return;
+      }
+
+      if (pathname === '/api/vms/jobs' && method === 'POST') {
+        const session = requireAdmin(req);
+        const body = await readJsonBody(req);
+        if (typeof mgr.startCreateVm !== 'function') {
+          throw new HttpError(501, 'Background VM creation is not supported by this server.');
+        }
+        const job = mgr.startCreateVm(body, session, getClientIp(req));
+        sendJson(res, 202, { job });
         return;
       }
 

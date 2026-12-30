@@ -209,7 +209,18 @@ export function renderCloudInitSeed({
     } else {
       userDataLines.push('ssh_pwauth: false');
     }
-    userDataLines.push('runcmd:', '  - [ systemctl, enable, --now, ssh ]');
+    // Ubuntu 22.10+ listens through ssh.socket; enabling ssh.service directly can
+    // leave socket activation stopped. Prefer ssh.socket when it exists.
+    userDataLines.push(
+      'runcmd:',
+      '  - |',
+      '    if systemctl cat ssh.socket >/dev/null 2>&1; then',
+      '      systemctl disable ssh.service >/dev/null 2>&1 || true',
+      '      systemctl enable --now ssh.socket',
+      '    else',
+      '      systemctl enable --now ssh',
+      '    fi',
+    );
   }
   userDataLines.push('');
 

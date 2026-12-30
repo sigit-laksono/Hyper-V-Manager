@@ -350,3 +350,173 @@ test('STATE-04: restoreUrlState VM hilang membersihkan parameter vm', async (t) 
   assert.equal(globalThis.window.location.search, '');
   assert.equal(globalThis.window.location.hash, '#dashboard');
 });
+
+test('createVm mengirim job deploy ke /vms/jobs dan langsung menutup modal', async (t) => {
+  installWindow('/');
+  cleanup(t);
+  resetStore();
+  const toasts = [];
+  store.setToastFn((toast) => toasts.push(toast));
+  store.set({ modal: { kind: 'create', error: null }, modalBusy: false });
+
+  const calls = [];
+  const job = {
+    id: 'job-1',
+    kind: 'vm-create',
+    hostId: 'local',
+    vmName: 'Lab-1',
+    status: 'running',
+    user: 'Admin',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: null,
+    message: "Creating VM 'Lab-1'…",
+  };
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+    return { ok: true, status: 202, text: async () => JSON.stringify({ job }) };
+  };
+  t.after(() => {
+    delete globalThis.fetch;
+  });
+
+  const ok = await store.createVm({ name: 'Lab-1' });
+
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/hosts/local/vms/jobs');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].body.name, 'Lab-1');
+  assert.equal(store.state.modal, null);
+  assert.equal(store.state.modalBusy, false);
+  assert.equal(store.state.jobs.length, 1);
+  assert.equal(store.state.jobs[0].status, 'running');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].type, 'info');
+});
+
+test('event SSE jobs/job memperbarui status dan memberi notifikasi saat selesai', (t) => {
+  installWindow('/');
+  cleanup(t);
+  resetStore();
+  const toasts = [];
+  store.setToastFn((toast) => toasts.push(toast));
+  const running = {
+    id: 'job-1',
+    kind: 'vm-create',
+    hostId: 'local',
+    vmName: 'Lab-1',
+    status: 'running',
+    user: 'admin',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: null,
+    message: "Creating VM 'Lab-1'…",
+  };
+
+  store.applyJobsList([running]);
+  assert.equal(store.state.jobs.length, 1);
+
+  // Event running ulang bukan transisi selesai -> tidak ada toast.
+  store.upsertJob({ ...running });
+  assert.equal(toasts.length, 0);
+
+  store.upsertJob({
+    ...running,
+    status: 'done',
+    finishedAt: '2026-01-01T00:03:00.000Z',
+    message: "VM 'Lab-1' was created.",
+  });
+  assert.equal(store.state.jobs[0].status, 'done');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].type, 'info');
+
+  // Event done berulang tidak menghasilkan toast ganda.
+  store.upsertJob({
+    ...running,
+    status: 'done',
+    finishedAt: '2026-01-01T00:03:00.000Z',
+    message: "VM 'Lab-1' was created.",
+  });
+  assert.equal(toasts.length, 1);
+
+  store.upsertJob({
+    ...running,
+    id: 'job-2',
+    vmName: 'Lab-2',
+    status: 'running',
+  });
+  store.upsertJob({
+    ...running,
+    id: 'job-2',
+    vmName: 'Lab-2',
+    status: 'error',
+    finishedAt: '2026-01-01T00:01:00.000Z',
+    message: 'VHD storage folder not found.',
+  });
+  assert.equal(store.state.jobs.length, 2);
+  assert.equal(toasts.length, 2);
+  assert.equal(toasts[1].type, 'error');
+
+  store.dismissJob('job-1');
+  assert.deepEqual(
+    store.state.jobs.map((job) => job.id),
+    ['job-2'],
+  );
+});
+
+test('STATE-03: event jobs dari EventSource lama diabaikan', (t) => {
+  const { first, current } = connectFakeEventSource(t);
+  store.applyJobsList([]);
+
+  first.emit('jobs', {
+    jobs: [{ id: 'job-old', hostId: 'local', vmName: 'Old', status: 'running' }],
+  });
+  first.emit('job', { id: 'job-old', hostId: 'local', vmName: 'Old', status: 'done' });
+  assert.equal(store.state.jobs.length, 0);
+
+  current.emit('job', {
+    id: 'job-new',
+    hostId: 'local',
+    vmName: 'New',
+    status: 'running',
+    startedAt: '2026-01-01T00:00:00.000Z',
+  });
+  assert.equal(store.state.jobs.length, 1);
+  assert.equal(store.state.jobs[0].id, 'job-new');
+});
+
+test('openCreateModal hanya untuk admin dan navigate menutup halaman Create VM', (t) => {
+  installWindow('/#vms');
+  cleanup(t);
+  resetStore({ page: 'vms', role: 'viewer' });
+  store.openCreateModal();
+  assert.equal(store.state.modal, null);
+
+  resetStore({ page: 'vms', role: 'admin' });
+  store.set({
+    switches: { loaded: true, loading: false, error: null, list: [] },
+    images: { loaded: true, loading: false, error: null, list: [], imagePath: '' },
+  });
+  store.openCreateModal('img-1');
+  assert.equal(store.state.modal.kind, 'create');
+  assert.equal(store.state.modal.imageId, 'img-1');
+
+  store.navigate('dashboard');
+  assert.equal(store.state.page, 'dashboard');
+  assert.equal(store.state.modal, null);
+  assert.equal(store.state.modalBusy, false);
+});
+
+test('navigate ke halaman yang sama dan popstate menutup halaman Create VM', (t) => {
+  installWindow('/#vms');
+  cleanup(t);
+  resetStore({ page: 'vms' });
+  store.set({ modal: { kind: 'create', error: null }, modalBusy: false });
+  store.navigate('vms');
+  assert.equal(store.state.page, 'vms');
+  assert.equal(store.state.modal, null);
+
+  store.set({ page: 'vms', modal: { kind: 'create', error: null }, modalBusy: false });
+  store.onPopState({ state: {} });
+  assert.equal(store.state.modal, null);
+  assert.equal(store.state.modalBusy, false);
+});
